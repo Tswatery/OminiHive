@@ -184,3 +184,53 @@ test('resolveCodexFastTier picks the Fast serviceTier id from model catalog and 
   assert.equal(resolveCodexFastTier(catalog, 'gpt-custom'), 'fast')
   assert.equal(resolveCodexFastTier([], 'gpt-6.2-astra'), 'priority')
 })
+
+test('antigravityEnv injects custom and system proxy variables and supports off mode', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = (await import('node:path')).default
+  const { initProxyConfig, setProxyConfig, antigravityEnv } = await import('../desktop/antigravity-env.mjs')
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'ominihive-proxy-test-'))
+  try {
+    initProxyConfig(dir)
+    setProxyConfig({ mode: 'custom', url: 'http://127.0.0.1:7897/' })
+    const customEnv = await antigravityEnv({ PATH: '/usr/bin' })
+    assert.equal(customEnv.HTTP_PROXY, 'http://127.0.0.1:7897')
+    assert.equal(customEnv.HTTPS_PROXY, 'http://127.0.0.1:7897')
+    assert.equal(customEnv.http_proxy, 'http://127.0.0.1:7897')
+    assert.equal(customEnv.https_proxy, 'http://127.0.0.1:7897')
+    assert.match(customEnv.NO_PROXY, /127\.0\.0\.1/)
+
+    setProxyConfig({ mode: 'off' })
+    const offEnv = await antigravityEnv({ HTTP_PROXY: 'http://127.0.0.1:7897', HTTPS_PROXY: 'http://127.0.0.1:7897' })
+    assert.equal(offEnv.HTTP_PROXY, undefined)
+    assert.equal(offEnv.HTTPS_PROXY, undefined)
+
+    setProxyConfig({ mode: 'system' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('parseKimiModels extracts configured Kimi Code models and default_model from config.toml and provider list json', async () => {
+  const { parseKimiModels } = await import('../desktop/agents.mjs')
+  const toml = [
+    'default_model = "huoshan/kimi-k3.1-pro"',
+    '',
+    '[models."huoshan/kimi-k3.1-pro"]',
+    'model = "kimi-k3.1-pro"',
+    'display_name = "Kimi-K3.1-Pro"',
+    'provider = "huoshan"'
+  ].join('\n')
+  const providerJson = JSON.stringify({
+    models: {
+      'huoshan/kimi-k3.1-pro': { provider: 'huoshan', model: 'kimi-k3.1-pro', displayName: 'Kimi-K3.1-Pro' },
+      'kimi-for-coding': { provider: 'kimi', model: 'kimi-for-coding', displayName: 'Kimi for Coding' }
+    }
+  })
+  const list = parseKimiModels({ tomlTexts: [toml], providerJson })
+  assert.equal(list.length, 2)
+  assert.deepEqual(list[0], { id: 'huoshan/kimi-k3.1-pro', label: 'Kimi-K3.1-Pro', efforts: [], isDefault: true })
+  assert.deepEqual(list[1], { id: 'kimi-for-coding', label: 'Kimi for Coding', efforts: [], isDefault: false })
+})

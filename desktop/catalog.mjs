@@ -16,6 +16,7 @@ function fingerprint(agent){
   if(!Object.hasOwn(names,agent)||!exe)throw Error('未找到本机客户端')
   const configs=agent==='Claude'?[path.join(homedir(),'.claude/settings.json')]:
     agent==='Codex'?[path.join(process.env.CODEX_HOME||path.join(homedir(),'.codex'),'config.toml')]:
+    agent==='Kimi'?[path.join(homedir(),'.kimi-code/config.toml'),path.join(homedir(),'.kimi/config.toml')]:
     agent==='OhMyPi'?[path.join(homedir(),'.omp/agent/config.yml'),path.join(homedir(),'.omp/agent/models.yml')]:
     agent==='DeepSeek'?[path.join(homedir(),'.dsh/profiles/headless/cordis.patch.yml'),path.join(homedir(),'.dsh/profiles/web/cordis.patch.yml')]:[]
   return JSON.stringify([stamp(exe),...configs.map(stamp)])

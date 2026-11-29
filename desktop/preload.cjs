@@ -5,7 +5,7 @@ for (const key of [
   'send', 'stop', 'remove',
   'cachedModels', 'models', 'clients', 'ccSwitch', 'updates', 'upgrade', 'openExternal', 'openPath', 'revealPath', 'resolvePath', 'copyImage', 'copyText',
   'volcQuota', 'volcLogin', 'agentQuota', 'agentQuotaCached', 'contextUsage', 'files', 'gitStatus', 'previewFile', 'agentSkills',
-  'respondInteraction', 'focusAntigravity', 'setTheme'
+  'respondInteraction', 'focusAntigravity', 'setTheme', 'getProxyConfig', 'setProxyConfig'
 ]) {
   api[key] = (...args) => ipcRenderer.invoke(key, ...args)
 }

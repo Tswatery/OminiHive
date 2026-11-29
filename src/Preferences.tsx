@@ -163,9 +163,10 @@ export function ModelEffortPicker({
   hint?: string
 }) {
   const active = models.find(m => m.id === model) || (!model ? models.find(m => m.isDefault) : undefined)
+  const selectableModels = models.filter(m => m.id)
   const steps = active?.efforts || []
   const level = effort || active?.defaultEffort || ''
-  const modelLabel = active?.label || model || '默认模型'
+  const modelLabel = (active?.id ? active.label : '') || model || '默认模型'
   const effortTitle = effort || level || 'auto'
   const canFast = agent === 'Codex' && Boolean(onToggleFast)
   const fastOn = canFast && Boolean(fast)
@@ -206,7 +207,7 @@ export function ModelEffortPicker({
               <span className="option-text">跟随客户端默认模型</span>
               {!model && <Check size={14} />}
             </button>
-            {models.map(m => (
+            {selectableModels.map(m => (
               <button
                 key={m.id}
                 type="button"
@@ -305,6 +306,12 @@ export function Settings({
   const [rows, setRows] = useState<ClientInfo[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [proxyMode, setProxyMode] = useState<'system' | 'custom' | 'off'>('system')
+  const [proxyUrl, setProxyUrl] = useState('')
+  const [effectiveProxy, setEffectiveProxy] = useState('')
+  const [systemProxy, setSystemProxy] = useState('')
+  const [proxySaving, setProxySaving] = useState(false)
+  const [proxyMsg, setProxyMsg] = useState<{ text: string; error?: boolean } | null>(null)
 
   useEffect(() => window.hive.onUpgrade(next => {
     setRows(curr => curr.map(row => row.agent === next.agent ? next : row))
@@ -314,8 +321,36 @@ export function Settings({
     setRows(curr => curr.map(row => row.agent === agent ? { ...row, outcome: { error: true, message } } : row))
   }
 
+  async function loadProxy() {
+    try {
+      const st = await window.hive.getProxyConfig()
+      setProxyMode(st.mode)
+      setProxyUrl(st.url || st.systemProxy || 'http://127.0.0.1:7897')
+      setEffectiveProxy(st.effectiveProxy)
+      setSystemProxy(st.systemProxy)
+    } catch {}
+  }
+
+  async function applyProxy(nextMode: 'system' | 'custom' | 'off', nextUrl = proxyUrl) {
+    setProxySaving(true)
+    setProxyMsg(null)
+    try {
+      const st = await window.hive.setProxyConfig({ mode: nextMode, url: nextMode === 'custom' ? nextUrl.trim() : undefined })
+      setProxyMode(st.mode)
+      if (st.url) setProxyUrl(st.url)
+      setEffectiveProxy(st.effectiveProxy)
+      setSystemProxy(st.systemProxy)
+      setProxyMsg({ text: st.effectiveProxy ? `已生效：${st.effectiveProxy}` : '已切换为直连（无代理）' })
+    } catch (e) {
+      setProxyMsg({ text: cleanError(e), error: true })
+    } finally {
+      setProxySaving(false)
+    }
+  }
+
   async function refresh(remote: boolean) {
     setBusy(true); setError('')
+    void loadProxy()
     try { setRows(await (remote ? window.hive.updates() : window.hive.clients())) }
     catch (e) { setError(cleanError(e)) }
     finally { setBusy(false) }
@@ -355,6 +390,55 @@ export function Settings({
 
         {tab === 'apps' ? (
           <>
+            <div className="proxy-config-card">
+              <div className="proxy-config-head">
+                <div className="proxy-config-title">
+                  <Waypoints size={14} />
+                  <strong>CLI 网络代理</strong>
+                  <span className="proxy-effective-badge">
+                    {effectiveProxy ? `生效中 · ${effectiveProxy}` : '当前直连'}
+                  </span>
+                </div>
+                <Select.Root
+                  size="1"
+                  value={proxyMode}
+                  onValueChange={v => {
+                    const m = v as 'system' | 'custom' | 'off'
+                    setProxyMode(m)
+                    setProxyMsg(null)
+                    if (m !== 'custom') void applyProxy(m)
+                  }}
+                >
+                  <Select.Trigger aria-label="CLI 代理模式" />
+                  <Select.Content position="popper" sideOffset={4}>
+                    <Select.Item value="system">跟随系统代理{systemProxy ? ` (${systemProxy})` : ''}</Select.Item>
+                    <Select.Item value="custom">自定义代理地址</Select.Item>
+                    <Select.Item value="off">直连（不注入代理）</Select.Item>
+                  </Select.Content>
+                </Select.Root>
+              </div>
+              {proxyMode === 'custom' && (
+                <div className="proxy-config-custom">
+                  <input
+                    type="text"
+                    className="proxy-url-input"
+                    placeholder="http://127.0.0.1:7897"
+                    value={proxyUrl}
+                    onChange={e => setProxyUrl(e.target.value)}
+                    onKeyDown={e => { if (e.key === 'Enter') void applyProxy('custom', proxyUrl) }}
+                  />
+                  <Button size="1" variant="soft" loading={proxySaving} onClick={() => void applyProxy('custom', proxyUrl)}>
+                    保存并生效
+                  </Button>
+                </div>
+              )}
+              <p className="proxy-config-note">
+                自动为 Codex、Antigravity 等子进程注入 <code>HTTP_PROXY</code> / <code>HTTPS_PROXY</code>，下一次任务立即生效，无需重启。
+                {proxyMsg && (
+                  <span className={proxyMsg.error ? 'proxy-msg error' : 'proxy-msg ok'}> · {proxyMsg.text}</span>
+                )}
+              </p>
+            </div>
             <div className="app-list">
               {[
                 { label: '已安装', items: rows.filter(r => r.candidates.length > 0) },

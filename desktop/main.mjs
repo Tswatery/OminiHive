@@ -8,7 +8,7 @@ import { createQuotaClient } from './volc-quota.mjs'
 import { createContextUsage } from './context-usage.mjs'
 import { createAgentQuota } from './agent-quota.mjs'
 import { probeClaudeWindow } from './claude-window.mjs'
-import { antigravityEnv } from './antigravity-env.mjs'
+import { antigravityEnv, initProxyConfig, getProxyStatus, setProxyConfig } from './antigravity-env.mjs'
 import { createCatalog } from './catalog.mjs'
 import { readSharedChat } from './shared-chat.mjs'
 import { Store, routeTargets } from './store.mjs'
@@ -177,7 +177,7 @@ async function autoNameRoom(roomId) {
     const exe = binary('Codex')
     if (!exe) return
     const reply = store.get("SELECT body FROM messages WHERE room=? AND author<>'我' AND body<>'' ORDER BY time, rowid LIMIT 1", roomId)
-    const title = await generateTitleWithCodex({ exe, env: { ...process.env, PATH: dirs.join(':') }, task: first.body, reply: reply?.body || '' })
+    const title = await generateTitleWithCodex({ exe, env: await antigravityEnv(agentEnv()), task: first.body, reply: reply?.body || '' })
     if (!title) return
     const now = store.roomTitleState(roomId)
     if (!now || now.title_locked || now.title_auto > 0) return
@@ -444,18 +444,19 @@ else app.whenReady().then(async () => {
       return new Response('Bad Request', { status: 400 })
     }
   })
+  initProxyConfig(app.getPath('userData'))
   await initClients()
   store = new Store(path.join(app.getPath('userData'), 'workspace.sqlite'))
   contextUsage = createContextUsage({
     file: path.join(app.getPath('userData'), 'context-usage.json'),
     readAntigravityContext: id => readDesktopContext(id),
-    probeWindow: (_agent, model) => probeClaudeWindow({ exe: binary('Claude'), env: agentEnv(), model }),
+    probeWindow: async (_agent, model) => probeClaudeWindow({ exe: binary('Claude'), env: await antigravityEnv(agentEnv()), model }),
     onChange: () => changed()
   })
   const agentQuota = createAgentQuota({
     binary,
     file: path.join(app.getPath('userData'), 'agent-quota.json'),
-    env: async agent => agent === 'Antigravity' ? antigravityEnv(agentEnv()) : agentEnv()
+    env: async () => antigravityEnv(agentEnv())
   })
   // Warm the cache before the window asks, so the status bar is filled on first paint.
   void agentQuota.read(false)
@@ -543,6 +544,11 @@ else app.whenReady().then(async () => {
   handle('volcLogin', quota.login)
   handle('clients', inventory)
   handle('ccSwitch', ccSwitchSummary)
+  handle('getProxyConfig', () => getProxyStatus(agentEnv()))
+  handle('setProxyConfig', async cfg => {
+    setProxyConfig(cfg)
+    return getProxyStatus(agentEnv())
+  })
   handle('files', (roomId, relDir = '') => {
     const row = store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId)
     return row ? listFiles(row.dir, relDir) : []

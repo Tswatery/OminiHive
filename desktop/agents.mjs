@@ -156,6 +156,88 @@ export function gravityModels(text){
   return [...families.values()]
 }
 
+export function parseKimiModels({ tomlTexts = [], providerJson = '' } = {}) {
+  let defaultModel = ''
+  const map = new Map()
+  const upsert = (id, label, extraDefault = false) => {
+    const cleanId = String(id || '').trim()
+    if (!cleanId) return
+    const prev = map.get(cleanId)
+    const cleanLabel = String(label || '').trim() || prev?.label || cleanId
+    map.set(cleanId, {
+      id: cleanId,
+      label: cleanLabel,
+      efforts: [],
+      isDefault: Boolean(prev?.isDefault || extraDefault)
+    })
+  }
+
+  for (const raw of tomlTexts) {
+    if (!raw || typeof raw !== 'string') continue
+    const dm = raw.match(/^\s*default_model\s*=\s*['"]([^'"]+)['"]/m)?.[1]?.trim() || ''
+    if (dm && !defaultModel) defaultModel = dm
+    const headerRe = /^\s*\[models\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_./-]+))\]\s*$/gm
+    const matches = [...raw.matchAll(headerRe)]
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i]
+      const key = (m[1] || m[2] || m[3] || '').trim()
+      if (!key) continue
+      const start = (m.index ?? 0) + m[0].length
+      const nextTable = raw.slice(start).search(/^\s*\[/m)
+      const block = nextTable >= 0 ? raw.slice(start, start + nextTable) : raw.slice(start)
+      const display = block.match(/^\s*display_name\s*=\s*['"]([^'"]+)['"]/m)?.[1]?.trim()
+        || block.match(/^\s*model\s*=\s*['"]([^'"]+)['"]/m)?.[1]?.trim()
+        || key
+      upsert(key, display)
+    }
+  }
+
+  if (providerJson) {
+    try {
+      const parsed = JSON.parse(providerJson)
+      const models = parsed?.models && typeof parsed.models === 'object' ? parsed.models : {}
+      for (const [key, info] of Object.entries(models)) {
+        const display = info?.displayName || info?.display_name || info?.model || key
+        upsert(key, display)
+      }
+    } catch {}
+  }
+
+  if (defaultModel && !map.has(defaultModel)) {
+    const shortName = defaultModel.includes('/') ? defaultModel.split('/').slice(1).join('/') : defaultModel
+    upsert(defaultModel, shortName, true)
+  }
+  if (defaultModel && map.has(defaultModel)) {
+    map.get(defaultModel).isDefault = true
+  }
+
+  const out = [...map.values()]
+  if (out.length && !out.some(m => m.isDefault)) out[0].isDefault = true
+  return out
+}
+
+function readKimiTomlFiles() {
+  const paths = [
+    path.join(homedir(), '.kimi-code', 'config.toml'),
+    path.join(homedir(), '.kimi', 'config.toml')
+  ]
+  for (const p of paths) {
+    try {
+      if (existsSync(p)) return [readFileSync(p, 'utf8')]
+    } catch {}
+  }
+  return []
+}
+
+function resolveKimiActiveModelLabel(selectedId = '') {
+  const list = parseKimiModels({ tomlTexts: readKimiTomlFiles() })
+  if (selectedId) {
+    const hit = list.find(m => m.id === selectedId)
+    return hit?.label || selectedId
+  }
+  const def = list.find(m => m.isDefault) || list[0]
+  return def?.label || def?.id || ''
+}
 function claudeModels(env){
   return ['sonnet','opus','fable','haiku'].map(role=>{
     const key='ANTHROPIC_DEFAULT_'+role.toUpperCase()+'_MODEL'
@@ -191,7 +273,16 @@ async function loadRawModelList(agent,cwd){
     }catch{}
     return [{id:'',label:'跟随 OpenCode 默认',efforts:[],isDefault:true}]
   }
-  if(agent==='Kimi')return [{id:'',label:'跟随 Kimi 默认配置',efforts:[],isDefault:true},{id:'kimi-for-coding',label:'Kimi for Coding',efforts:[]}]
+  if(agent==='Kimi'){
+    let providerJson=''
+    try{
+      const {stdout}=await promisify(execFile)(binary(agent),['provider','list','--json'],{timeout:5000,env:{...process.env,PATH:dirs.join(':')}})
+      providerJson=stdout||''
+    }catch{}
+    const list=parseKimiModels({tomlTexts:readKimiTomlFiles(),providerJson})
+    if(list.length)return list
+    return [{id:'kimi-for-coding',label:'Kimi for Coding',efforts:[],isDefault:true}]
+  }
   if(agent==='Qwen')return [{id:'',label:'跟随 Qwen 默认配置',efforts:[],isDefault:true},{id:'qwen3-coder-plus',label:'Qwen3 Coder Plus',efforts:[]}]
   if(agent==='OpenClaw')return [{id:'',label:'跟随 OpenClaw 默认配置',efforts:[],isDefault:true}]
   if(agent==='Grok')return [{id:'',label:'跟随 Grok 默认配置',efforts:[],isDefault:true},{id:'grok-4',label:'Grok 4',efforts:[]}]
@@ -347,7 +438,7 @@ export async function syncCodexProject(cwd, projectName = '') {
     await initClients()
     const exe = binary('Codex')
     if (!exe) return null
-    const env = { ...process.env, PATH: dirs.join(':') }
+    const env = await antigravityEnv({ ...process.env, PATH: dirs.join(':') })
     return await syncCodexProjectStandalone({ exe, cwd, projectName, env })
   } catch {
     return null
@@ -359,7 +450,8 @@ export async function setCodexThreadName(threadId, name) {
     await initClients()
     const exe = binary('Codex')
     if (!exe) return false
-    return await setCodexThreadNameStandalone({ exe, threadId, name, env: { ...process.env, PATH: dirs.join(':') } })
+    const env = await antigravityEnv({ ...process.env, PATH: dirs.join(':') })
+    return await setCodexThreadNameStandalone({ exe, threadId, name, env })
   } catch {
     return false
   }
@@ -421,6 +513,8 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,tit
     args=['-p',imgPrompt,'--output-format','stream-json',write?'--auto':'--plan']
     if(model)args.push('-m',model)
     if(session)args.push('-S',session)
+    const kimiModelLabel=resolveKimiActiveModelLabel(model)
+    if(kimiModelLabel)emit?.('log','模型 · '+kimiModelLabel)
   }
   if(qwen){
     args=['-p',imgPrompt,'--output-format','stream-json']
@@ -480,13 +574,13 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,tit
   const spawnCmd = isMjsExe ? process.execPath : exe
   const spawnArgs = isMjsExe ? [exe, ...args] : args
   if (isMjsExe) env.ELECTRON_RUN_AS_NODE = '1'
-  const child=spawn(spawnCmd,spawnArgs,{cwd,env:agent==='Antigravity'?await antigravityEnv(env):env,stdio:'pipe',detached:true})
+  const child=spawn(spawnCmd,spawnArgs,{cwd,env:await antigravityEnv(env),stdio:'pipe',detached:true})
   liveChildren.add(child)
   child.once('close',()=>liveChildren.delete(child))
   const lines=createInterface({input:child.stdout})
   const pending=new Map()
   const runInteractionIds=new Set()
-  let seq=0, failure, stderr='', finish, output='', currentItem='', deltas='', active=false, thoughtBuf='', lastThoughtEmit=0, closed=false, codexThreadId='', codexTurnId=''
+  let seq=0, failure, stderr='', finish, output='', currentItem='', deltas='', active=false, thoughtBuf='', lastThoughtEmit=0, closed=false, codexThreadId='', codexTurnId='', codexNetRetryActive=false
   const exited=new Promise(resolve=>{child.once('close',()=>{closed=true;resolve()})})
   const done=new Promise((resolve,reject)=>{ finish=err=>err?reject(err):resolve() })
   done.catch(()=>{})
@@ -930,6 +1024,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,tit
     if(codex && e.method==='error' && !isSubThread){
       const errMsg=String(p?.error?.message||p?.message||'网络连接异常').trim().slice(0,180)
       const retrying=Boolean(p?.willRetry)
+      codexNetRetryActive=retrying
       emitStep({
         id:'codex-net-retry',
         kind:'info',
@@ -937,6 +1032,10 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,tit
         status:retrying?'running':'error'
       })
       return
+    }
+    if(codex && codexNetRetryActive && !isSubThread && (e.method==='item/reasoning/summaryTextDelta'||e.method==='item/reasoning/textDelta'||e.method==='item/agentMessage/delta'||e.method==='item/started'||e.method==='item/completed')){
+      codexNetRetryActive=false
+      emitStep({id:'codex-net-retry',kind:'info',title:'网络连接已恢复',status:'done'})
     }
     if(codex && e.method==='thread/tokenUsage/updated' && !isSubThread){
       const usage=readCodexTokenUsage(p)

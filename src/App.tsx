@@ -93,6 +93,8 @@ declare global {
       respondInteraction(req: { cascadeId: string; trajectoryId?: string; stepIndex: number; payload: Record<string, unknown> }): Promise<boolean>
       focusAntigravity(): Promise<boolean>
       setTheme(mode: 'light' | 'dark' | 'system'): Promise<boolean>
+      getProxyConfig(): Promise<{ mode: 'system' | 'custom' | 'off'; url: string; effectiveProxy: string; systemProxy: string }>
+      setProxyConfig(cfg: { mode: 'system' | 'custom' | 'off'; url?: string }): Promise<{ mode: 'system' | 'custom' | 'off'; url: string; effectiveProxy: string; systemProxy: string }>
       listen(fn: () => void): () => void
     }
   }
