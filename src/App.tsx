@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Folder, FolderPlus, FolderOpen, MessageSquare, Plus, Square, Search,
+  Folder, FolderPlus, FolderOpen, MessageSquare, Plus, Square, Search, Pin,
   PanelLeft, Compass, Copy, Check,
   RotateCcw, Sparkles, ChevronRight, ChevronDown, ChevronUp, X, Hash, Users, FileText, UserPlus, ExternalLink, Sun, Moon, Pencil, Eye, FolderSearch, Image as ImageIcon
 } from 'lucide-react'
@@ -35,6 +35,7 @@ import { appendQuotedToDraft, formatQuotedSnippet } from './quoteNotes'
 import { findRoomMessageMatches } from './searchTools'
 import { RoomFindBar } from './RoomFindBar'
 import { QuickJumpModal } from './QuickJumpModal'
+import { RoomBoardPanel, type BoardCategory, type BoardItem, type DistillEngineOption, type DistillPref, type RoomBoard, type RoomFacts } from './RoomBoardPanel'
 import { formatCompactTimeAgo } from './diffTools'
 import { cleanError } from './errors'
 import { loadJson } from './storage'
@@ -84,6 +85,13 @@ declare global {
       files(roomId: string, relDir?: string): Promise<FileEntry[]>
       gitStatus(roomId: string): Promise<GitStatusResult>
       fileDiff(roomId: string, filePath: string): Promise<{ hasDiff: boolean; isUntracked: boolean; rawDiff: string }>
+      boardGet(roomId: string): Promise<RoomBoard>
+      boardSetEnabled(roomId: string, enabled: boolean): Promise<RoomBoard>
+      boardAddItem(roomId: string, item: { category: BoardCategory; content: string; source_agent?: string; source_msg_id?: string; pinned?: boolean }): Promise<{ item: BoardItem | null; board: RoomBoard }>
+      boardUpdateItem(roomId: string, itemId: string, patch: Partial<Pick<BoardItem, 'content' | 'category' | 'status' | 'pinned'>>): Promise<{ item: BoardItem | null; board: RoomBoard }>
+      boardRemoveItem(roomId: string, itemId: string): Promise<RoomBoard>
+      boardDistill(roomId: string, opts?: { agent?: string; model?: string; modelLabel?: string }): Promise<{ board: RoomBoard; engine: string; model?: string; distilledBy?: string; addedCount: number }>
+      roomFacts(roomId: string): Promise<RoomFacts>
       previewFile(roomId: string, filePath: string): Promise<PreviewResult>
       agentSkills(roomId?: string): Promise<Record<Agent, SkillEntry[]>>
       updates(): Promise<ClientInfo[]>
@@ -92,8 +100,8 @@ declare global {
       cachedModels(agent: Agent): Promise<{ list: ModelOption[]; reference: boolean }>
       models(agent: Agent): Promise<ModelOption[]>
       remove(kind: string, id: string): Promise<Pick<Tree, 'rooms' | 'projects'>>
-      send(id: string, text: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents?: Agent | Agent[] | 'all', images?: { name: string; dataUrl: string }[]): Promise<void>
-      resume(id: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents: Agent | Agent[]): Promise<void>
+      send(id: string, text: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents?: Agent | Agent[] | 'all', images?: { name: string; dataUrl: string }[], options?: { contextMode?: 'shared' | 'isolated' }): Promise<void>
+      resume(id: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents: Agent | Agent[], options?: { contextMode?: 'shared' | 'isolated' }): Promise<void>
       stop(id: string, agent?: Agent): Promise<void>
       openExternal(url: string): Promise<void>
       openPath(filePath: string, roomId?: string): Promise<boolean>
@@ -487,7 +495,7 @@ function RunningStatusPill({ startTime, lastActivityAt, hasWaiting }: { startTim
 }
 
 const AgentMessage = React.memo(function AgentMessage({
-  m, roomId, projectDir, isLatest, ctx, lastActivityAt, fallbackSession, onStop, onRetry, onPreviewFile, onOpenLightbox, onFileContextMenu
+  m, roomId, projectDir, isLatest, ctx, lastActivityAt, fallbackSession, onStop, onRetry, onPinToBoard, onPreviewFile, onOpenLightbox, onFileContextMenu
 }: {
   m: Msg
   /** the room's current native session for this agent, for replies saved before messages carried one */
@@ -501,6 +509,7 @@ const AgentMessage = React.memo(function AgentMessage({
   isLatest?: boolean
   onStop: (agent: Agent) => void
   onRetry: (agent: Agent, msgId: string) => void
+  onPinToBoard: (content: string, sourceAgent: string, msgId: string) => void
   onPreviewFile: (targetPath: string) => void
   onOpenLightbox: (items: LightboxImageItem[], index: number) => void
   onFileContextMenu: (e: React.MouseEvent, absPath: string, allowPreview?: boolean) => void
@@ -726,10 +735,20 @@ const AgentMessage = React.memo(function AgentMessage({
         {!isRunning && (m.body || (isIncomplete && agent)) && (
           <div className={'msg-foot' + (isLatest ? ' pinned' : '')}>
             {m.body && (
-              <button type="button" onClick={copyBody} title="复制回复">
-                {copied ? <Check size={13} /> : <Copy size={13} />}
-                <span>{copied ? '已复制' : '复制'}</span>
-              </button>
+              <>
+                <button type="button" onClick={copyBody} title="复制回复">
+                  {copied ? <Check size={13} /> : <Copy size={13} />}
+                  <span>{copied ? '已复制' : '复制'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onPinToBoard(m.body, m.author, m.id)}
+                  title="将核心结论钉入房间共识黑板"
+                >
+                  <Pin size={13} />
+                  <span>钉到共识</span>
+                </button>
+              </>
             )}
             {isIncomplete && agent && (
               <button type="button" onClick={() => onRetry(agent, m.id)} title="重新执行该任务">
@@ -792,6 +811,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [agentSkills, setAgentSkills] = useState<Partial<Record<Agent, SkillEntry[]>>>({})
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
   const [showFiles, setShowFiles] = useState<boolean>(() => localStorage.getItem('ominihive:files') === '1')
+  const [showBoard, setShowBoard] = useState<boolean>(() => localStorage.getItem('ominihive:board') === '1')
+  const [roomBoard, setRoomBoard] = useState<RoomBoard>({ room: '', enabled: true, updatedAt: 0, items: [] })
+  const [roomFacts, setRoomFacts] = useState<RoomFacts | null>(null)
+  const [boardDistilling, setBoardDistilling] = useState(false)
+  const [distillPref, setDistillPref] = useState<DistillPref>(() => loadJson('ominihive:board-distill-pref', { agent: '', model: '', modelLabel: '' }))
+  const [contextModeMap, setContextModeMap] = useState<Record<string, 'shared' | 'isolated'>>(() => loadJson('ominihive:context-mode', {}))
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewData, setPreviewData] = useState<PreviewResult | null>(null)
   const [previewLoading, setPreviewLoading] = useState(false)
@@ -916,6 +941,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   const current = tree?.rooms.find(r => r.id === room)
   const project = tree?.projects.find(p => p.id === current?.project)
+  const contextMode: 'shared' | 'isolated' = (room && contextModeMap[room] === 'isolated') ? 'isolated' : 'shared'
+  const activeBoardItems = useMemo(
+    () => (roomBoard.room === room ? roomBoard.items : []).filter(it => it.status !== 'resolved'),
+    [roomBoard, room]
+  )
   const input = drafts[room] || ''
   const images = draftImages[room] || []
 
@@ -1269,7 +1299,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     }
     messagesLoadedRef.current = false
     void refresh()
-    const off = api.listen(() => void refresh())
+    void refreshBoardAndFacts(room)
+    const off = api.listen(() => {
+      void refresh()
+      void refreshBoardAndFacts(room)
+    })
     return () => { alive = false; off() }
   }, [room])
 
@@ -1511,6 +1545,109 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (focusInput) textarea.current?.focus()
   }
 
+  function toggleContextMode(targetRoom = room) {
+    if (!targetRoom) return
+    setContextModeMap(prev => {
+      const nextMode: 'shared' | 'isolated' = prev[targetRoom] === 'isolated' ? 'shared' : 'isolated'
+      const updated = { ...prev, [targetRoom]: nextMode }
+      localStorage.setItem('ominihive:context-mode', JSON.stringify(updated))
+      showToast(nextMode === 'isolated' ? '已切为盲测独立模式（不带入其他 Agent 与黑板）' : '已切回上下文共享模式')
+      return updated
+    })
+  }
+
+  function setContextModeFor(mode: 'shared' | 'isolated', targetRoom = room) {
+    if (!targetRoom) return
+    setContextModeMap(prev => {
+      if (prev[targetRoom] === mode) return prev
+      const updated = { ...prev, [targetRoom]: mode }
+      localStorage.setItem('ominihive:context-mode', JSON.stringify(updated))
+      return updated
+    })
+  }
+
+  async function refreshBoardAndFacts(targetRoom = room) {
+    if (!targetRoom) return
+    try {
+      const [b, f] = await Promise.all([
+        api.boardGet(targetRoom),
+        api.roomFacts(targetRoom).catch(() => null)
+      ])
+      setRoomBoard(b)
+      setRoomFacts(f)
+    } catch {}
+  }
+
+  function extractPinSnippet(raw: string): string {
+    const clean = String(raw || '')
+      .replace(/```[\s\S]*?```/g, ' ')
+      .split(/\r?\n/)
+      .map(l => l.replace(/^#+\s*/, '').replace(/^[-*•>\s]+/, '').replace(/\s+/g, ' ').trim())
+      .find(l => l.length >= 6)
+    const picked = clean || String(raw || '').replace(/\s+/g, ' ').trim()
+    return picked.slice(0, 180)
+  }
+
+  async function handlePinToBoard(rawText: string, sourceAgent = '', msgId = '', category: BoardCategory = 'decision') {
+    if (!room) return
+    const content = extractPinSnippet(rawText)
+    if (!content) return
+    try {
+      const res = await api.boardAddItem(room, {
+        category,
+        content,
+        source_agent: sourceAgent,
+        source_msg_id: msgId,
+        pinned: true
+      })
+      setRoomBoard(res.board)
+      showToast('已钉入房间共识黑板')
+    } catch (e) {
+      showToast(cleanError(e), 'error')
+    }
+  }
+
+  const distillEngines: DistillEngineOption[] = useMemo(() => {
+    const supported: Array<'Codex' | 'Claude' | 'Kimi'> = ['Codex', 'Claude', 'Kimi']
+    return supported.map(ag => ({
+      agent: ag,
+      available: Boolean(tree?.agents?.[ag]),
+      models: (catalog[ag] || []).map(m => ({ id: m.id, label: m.label, isDefault: m.isDefault }))
+    }))
+  }, [tree?.agents, catalog])
+
+  function updateDistillPref(next: DistillPref) {
+    setDistillPref(next)
+    localStorage.setItem('ominihive:board-distill-pref', JSON.stringify(next))
+  }
+
+  async function handleDistillBoard() {
+    if (!room || boardDistilling) return
+    setBoardDistilling(true)
+    try {
+      const res = await api.boardDistill(room, {
+        agent: distillPref.agent || '',
+        model: distillPref.model || '',
+        modelLabel: distillPref.modelLabel || ''
+      })
+      setRoomBoard(res.board)
+      showToast(`已通过 ${res.distilledBy || res.engine || 'AI'} 提炼 ${res.addedCount} 条共识`)
+    } catch (e) {
+      showToast(cleanError(e), 'error')
+    } finally {
+      setBoardDistilling(false)
+    }
+  }
+
+  function toggleBoardDrawer() {
+    setShowBoard(prev => {
+      const next = !prev
+      localStorage.setItem('ominihive:board', next ? '1' : '0')
+      if (next) setShowFiles(false)
+      return next
+    })
+  }
+
   function buildPrefs(forRoom: string = room, extraAgents: Agent[] = []): AgentPrefs {
     return buildPrefsFor(agents, forRoom, extraAgents)
   }
@@ -1572,7 +1709,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (payload.targetList.length) updateTargets(payload.targetList, payload.room)
     if (payload.room === room) scrollToBottomPending.current = true
     try {
-      await api.send(payload.room, payload.raw, agentWrite, buildPrefs(payload.room, payload.targetList), effort, payload.targets, payload.images)
+      const mode: 'shared' | 'isolated' = contextModeMap[payload.room] === 'isolated' ? 'isolated' : 'shared'
+      await api.send(payload.room, payload.raw, agentWrite, buildPrefs(payload.room, payload.targetList), effort, payload.targets, payload.images, { contextMode: mode })
       setFreshSessions(prev => {
         let changed = false
         const next = { ...prev }
@@ -1720,7 +1858,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     setSlash(null)
     scrollToBottomPending.current = true
     try {
-      await api.resume(room, agentWrite, buildPrefs(room, list), effort, list)
+      await api.resume(room, agentWrite, buildPrefs(room, list), effort, list, { contextMode })
     } catch (e) {
       setError(cleanError(e))
     }
@@ -1823,10 +1961,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   // AgentMessage is memoized and ignores callback identity, so hand it stable wrappers
   // that always call the latest handlers (otherwise retry on an old message
   // would send with stale access modes / models captured at that message's last render).
-  const latestHandlers = useRef({ handleRetry, handlePreviewFile, handleOpenLightbox, handleFileContextMenu })
-  latestHandlers.current = { handleRetry, handlePreviewFile, handleOpenLightbox, handleFileContextMenu }
+  const latestHandlers = useRef({ handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu })
+  latestHandlers.current = { handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu }
   const messageHandlers = useMemo(() => ({
     onRetry: (a: Agent, msgId: string) => latestHandlers.current.handleRetry(a, msgId),
+    onPinToBoard: (content: string, sourceAgent: string, msgId: string) => { void latestHandlers.current.handlePinToBoard(content, sourceAgent, msgId) },
     onPreviewFile: (targetPath: string) => { void latestHandlers.current.handlePreviewFile(targetPath) },
     onOpenLightbox: (items: LightboxImageItem[], index: number) => latestHandlers.current.handleOpenLightbox(items, index),
     onFileContextMenu: (e: React.MouseEvent, absPath: string, allowPreview = true, extra?: { dataUrl?: string }) => latestHandlers.current.handleFileContextMenu(e, absPath, allowPreview, extra)
@@ -2057,8 +2196,18 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             setSyncing(true)
             try { await api.syncRoom(room) } finally { setSyncing(false) }
           }}
+          showBoard={showBoard}
+          boardCount={activeBoardItems.length}
+          boardActive={roomBoard.enabled && contextMode === 'shared'}
+          onToggleBoard={toggleBoardDrawer}
           showFiles={showFiles}
-          onToggleFiles={() => setShowFiles(s => !s)}
+          onToggleFiles={() => {
+            setShowFiles(s => {
+              const next = !s
+              if (next) setShowBoard(false)
+              return next
+            })
+          }}
           onOpenImport={() => setImportOpen(true)}
         />
 
@@ -2185,6 +2334,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                           lastActivityAt={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.lastActivityAt : undefined}
                           onStop={a => void api.stop(room, a)}
                           onRetry={messageHandlers.onRetry}
+                          onPinToBoard={messageHandlers.onPinToBoard}
                           fallbackSession={roomSessions.get(m.author)}
                           onPreviewFile={messageHandlers.onPreviewFile}
                           onOpenLightbox={messageHandlers.onOpenLightbox}
@@ -2205,6 +2355,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           onQuote={selected => {
             const block = formatQuotedSnippet(selected)
             if (block) insertIntoComposer(block)
+          }}
+          onPinToBoard={selected => {
+            void handlePinToBoard(selected, '我', '', 'constraint')
           }}
         />
         <OverlayScrollbar targetRef={scroll} hoverRef={timelineShellRef} variant="timeline" insetTop={8} insetBottom={8} />
@@ -2488,6 +2641,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                   />
                 }
                 access={{ value: agentAccess, onChange: mode => setAccessModes(prev => ({ ...prev, [agent]: mode })) }}
+                contextMode={{
+                  value: contextMode,
+                  onToggle: () => toggleContextMode(),
+                  boardCount: roomBoard.enabled ? activeBoardItems.length : 0
+                }}
                 session={{
                   hasExisting: hasExistingSession,
                   fresh: agentFresh,
@@ -2571,6 +2729,48 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           onOpenInSidePanel={p => void handlePreviewFile(p)}
           onFileContextMenu={messageHandlers.onFileContextMenu}
           onToast={(msg, kind) => showToast(msg, kind || 'ok')}
+        />
+      )}
+
+      {showBoard && project && room && (
+        <RoomBoardPanel
+          board={roomBoard.room === room ? roomBoard : { room, enabled: true, updatedAt: 0, distilledBy: '', distilledAt: 0, items: [] }}
+          facts={roomFacts}
+          contextMode={contextMode}
+          distilling={boardDistilling}
+          hasMessages={roomMessages.length > 0}
+          distillPref={distillPref}
+          distillEngines={distillEngines}
+          onChangeDistillPref={updateDistillPref}
+          onOpenDistillMenu={() => {
+            for (const ag of ['Codex', 'Claude', 'Kimi'] as const) {
+              if (tree?.agents?.[ag]) void loadModels(ag)
+            }
+          }}
+          onClose={() => { setShowBoard(false); localStorage.setItem('ominihive:board', '0') }}
+          onToggleEnabled={async next => {
+            try { setRoomBoard(await api.boardSetEnabled(room, next)) }
+            catch (e) { showToast(cleanError(e), 'error') }
+          }}
+          onSwitchToShared={() => setContextModeFor('shared')}
+          onDistill={() => void handleDistillBoard()}
+          onAddItem={async (category, content) => {
+            try {
+              const res = await api.boardAddItem(room, { category, content, source_agent: '我', pinned: true })
+              setRoomBoard(res.board)
+            } catch (e) { showToast(cleanError(e), 'error') }
+          }}
+          onUpdateItem={async (id, patch) => {
+            try {
+              const res = await api.boardUpdateItem(room, id, patch)
+              setRoomBoard(res.board)
+            } catch (e) { showToast(cleanError(e), 'error') }
+          }}
+          onRemoveItem={async id => {
+            try { setRoomBoard(await api.boardRemoveItem(room, id)) }
+            catch (e) { showToast(cleanError(e), 'error') }
+          }}
+          onPreviewFile={messageHandlers.onPreviewFile}
         />
       )}
 

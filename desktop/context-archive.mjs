@@ -184,7 +184,102 @@ export function roomArchiveRelDir(roomId) {
 // instead of re-reading every archived file and re-parsing every log.
 const archiveCache = new Map()
 
-export function syncRoomArchive(projectDir, roomId, messages = []) {
+const FILLER_LINE_RE = /^(?:好的|收到|明白|没问题|了解|我先|让我先|我来|让我来|先看一下|我看一下|Sure|Okay|OK|Got it|Let me|I'll|I will|Here is|Here's)[，。,.!！:：\s]*$/i
+
+export function extractSmartPreview(body = '', steps = []) {
+  const text = String(body || '').trim()
+  if (!text) return ''
+
+  // Collect touched filenames from steps (up to 3) to anchor archive index entries.
+  const touched = []
+  const seenFiles = new Set()
+  for (const s of steps) {
+    if (!s) continue
+    const title = String(s.title || '')
+    const isFileAct = s.kind === 'file' || /^(?:Edit|Write|MultiEdit|Replace|Patch|修改文件)/i.test(title)
+    if (!isFileAct) continue
+    const detail = String(s.detail || '')
+    for (const line of [title.split('·').slice(1).join('·'), ...detail.split(/\r?\n/)]) {
+      const m = String(line || '').trim().match(/([A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}|[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|css|json|md|py|go|rs|java|sql|yml|yaml|toml))/)
+      if (m?.[1]) {
+        const base = path.basename(m[1])
+        if (base && !seenFiles.has(base)) {
+          seenFiles.add(base)
+          touched.push(base)
+          if (touched.length >= 3) break
+        }
+      }
+    }
+    if (touched.length >= 3) break
+  }
+
+  // Prefer the first substantive paragraph/bullet (skipping conversational filler and code fences).
+  const lines = text
+    .replace(/```[\s\S]*?```/g, ' [代码] ')
+    .split(/\r?\n/)
+    .map(l => l.replace(/^#+\s*/, '').replace(/^[-*•>\s]+/, '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+
+  let picked = ''
+  for (const line of lines) {
+    if (line.length < 4) continue
+    if (FILLER_LINE_RE.test(line)) continue
+    picked = line
+    break
+  }
+  if (!picked) picked = text.replace(/\s+/g, ' ').trim()
+  const maxLen = touched.length ? 84 : 110
+  const clipped = picked.slice(0, maxLen) + (picked.length > maxLen ? '…' : '')
+  return touched.length ? `[改: ${touched.join(', ')}] ${clipped}` : clipped
+}
+
+const BOARD_CAT_LABELS = {
+  constraint: '硬约束 Constraints',
+  decision: '已定决策 Decisions',
+  open: '分歧与待办 Open Items',
+  artifact: '关键产出 Artifacts'
+}
+
+export function renderBoardMarkdown(board) {
+  const items = Array.isArray(board?.items) ? board.items.filter(it => it && it.status !== 'resolved') : []
+  const lines = [
+    '# 房间共享共识黑板（只读镜像）',
+    '',
+    `> 由 OminiHive 维护。同步状态：${board?.enabled === false ? '已暂停' : '启用中'}`,
+    ''
+  ]
+  for (const cat of ['constraint', 'decision', 'open', 'artifact']) {
+    const group = items.filter(it => it.category === cat)
+    if (!group.length) continue
+    lines.push(`## ${BOARD_CAT_LABELS[cat]}`)
+    for (const it of group) {
+      const tag = it.pinned ? '📌 ' : ''
+      const src = it.source_agent ? `（${it.source_agent}）` : ''
+      lines.push(`- ${tag}${it.content}${src}`)
+    }
+    lines.push('')
+  }
+  if (items.length === 0) lines.push('_当前暂无共识条目。_', '')
+  return lines.join('\n')
+}
+
+export function syncRoomBoardFile(projectDir, roomId, board) {
+  if (!projectDir || !roomId || !existsSync(projectDir)) return ''
+  try {
+    ensureGitExcluded(projectDir)
+    const dir = roomArchiveDir(projectDir, roomId)
+    mkdirSync(path.dirname(dir), { recursive: true })
+    unlockDir(dir)
+    mkdirSync(dir, { recursive: true })
+    writeReadOnlyFile(path.join(dir, 'board.md'), renderBoardMarkdown(board))
+    lockDir(dir)
+    return `${roomArchiveRelDir(roomId)}/board.md`
+  } catch {
+    return ''
+  }
+}
+
+export function syncRoomArchive(projectDir, roomId, messages = [], board = null) {
   const map = new Map()
   if (!projectDir || !roomId || !existsSync(projectDir)) return map
 
@@ -214,6 +309,10 @@ export function syncRoomArchive(projectDir, roomId, messages = []) {
       ''
     ]
     const keep = new Set(['index.md'])
+    if (board && Array.isArray(board.items) && board.items.length > 0) {
+      writeReadOnlyFile(path.join(dir, 'board.md'), renderBoardMarkdown(board))
+      keep.add('board.md')
+    }
     const nextCache = new Map()
 
     for (const { m, seq } of valid) {
@@ -232,7 +331,7 @@ export function syncRoomArchive(projectDir, roomId, messages = []) {
           traceFile = `${base}.trace.md`
           writeReadOnlyFile(path.join(dir, traceFile), renderTraceMarkdown(m, steps))
         }
-        const preview = body.replace(/\s+/g, ' ').slice(0, 80) + (body.length > 80 ? '…' : '')
+        const preview = extractSmartPreview(body, steps)
         entry = {
           key,
           files: traceFile ? [msgFile, traceFile] : [msgFile],

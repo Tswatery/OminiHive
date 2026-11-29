@@ -10,6 +10,15 @@ function isSilentResumeText(text) {
   return normalizeText(text) === SILENT_RESUME_PROMPT
 }
 
+const SYNTHETIC_CLAUDE_USER_RE = /^<(?:task-notification|system-reminder|local-command-caveat|local-command-stdout|command-name|command-message|command-args)\b/i
+
+/** Claude Code writes internal notifications (e.g. orphaned background task status) as `type: "user"` without `isMeta`. */
+export function isSyntheticClaudeUserText(text) {
+  const s = String(text || '').trim()
+  if (!s) return true
+  return SYNTHETIC_CLAUDE_USER_RE.test(s)
+}
+
 function normalizeText(raw) {
   let s = String(raw || '').trim()
   // Strip structured <user_task>...</user_task> wrapper
@@ -169,7 +178,7 @@ export function findClaudeTranscript(sessionId, cwd) {
   return null
 }
 
-function parseClaudeTranscript(filePath) {
+export function parseClaudeTranscript(filePath) {
   let raw = ''
   try { raw = readFileSync(filePath, 'utf8') } catch { return [] }
   const turns = []
@@ -187,7 +196,7 @@ function parseClaudeTranscript(filePath) {
         if (hasOnlyToolResult) continue
         text = msg.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n').trim()
       }
-      if (text) turns.push({ role: 'user', text, time: ts })
+      if (text && !isSyntheticClaudeUserText(text)) turns.push({ role: 'user', text, time: ts })
     } else if (rec.type === 'assistant') {
       if (rec.isApiErrorMessage) continue
       const content = Array.isArray(rec.message?.content) ? rec.message.content : []
@@ -438,7 +447,7 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set()) {
     for (let i = startIdx; i < turns.length; i++) {
       const t = turns[i]
       const cleanText = normalizeText(t.text)
-      if (!cleanText || (t.role === 'user' && isSilentResumeText(cleanText)) || isKnownTurn(t.role, cleanText)) continue
+      if (!cleanText || (t.role === 'user' && (isSilentResumeText(cleanText) || isSyntheticClaudeUserText(cleanText))) || isKnownTurn(t.role, cleanText)) continue
       const fp = fingerprint(t.role, cleanText)
       const shortKey = t.role + ':' + cleanText.slice(0, 80)
 

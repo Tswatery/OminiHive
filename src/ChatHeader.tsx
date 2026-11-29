@@ -1,5 +1,5 @@
 import React from 'react'
-import { ChevronRight, Download, FolderTree, PanelLeft, RefreshCw, SquarePen } from 'lucide-react'
+import { BookMarked, ChevronRight, Download, FolderTree, PanelLeft, RefreshCw, SquarePen } from 'lucide-react'
 import { TypewriterTitle, isAutoTitle } from './TypewriterTitle'
 import { Tip } from './Tip'
 
@@ -15,6 +15,10 @@ export type ChatHeaderProps = {
   members?: React.ReactNode
   syncing: boolean
   onSyncRoom: () => void
+  showBoard: boolean
+  boardCount: number
+  boardActive: boolean
+  onToggleBoard: () => void
   showFiles: boolean
   onToggleFiles: () => void
   onOpenImport: () => void
@@ -30,6 +34,10 @@ export function ChatHeader({
   members,
   syncing,
   onSyncRoom,
+  showBoard,
+  boardCount,
+  boardActive,
+  onToggleBoard,
   showFiles,
   onToggleFiles,
   onOpenImport
@@ -74,6 +82,25 @@ export function ChatHeader({
         {project && (
           <>
             {members}
+            <Tip
+              side="bottom"
+              content={
+                showBoard
+                  ? '收起房间共识黑板'
+                  : `打开房间共识黑板${boardCount > 0 ? `（${boardCount} 条活跃共识）` : ''}`
+              }
+            >
+              <button
+                type="button"
+                className={'head-board-btn' + (showBoard ? ' active' : '') + (boardActive && boardCount > 0 ? ' live' : '')}
+                onClick={onToggleBoard}
+                aria-label="房间共识黑板"
+              >
+                <BookMarked size={14} />
+                <span>共识</span>
+                {boardCount > 0 && <em className="head-board-count">{boardCount}</em>}
+              </button>
+            </Tip>
             <Tip side="bottom" allowDisabled content="从客户端同步外部最新对话">
               <button
                 type="button"

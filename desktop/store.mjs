@@ -3,7 +3,70 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, realpathSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
-import { syncRoomArchive, removeRoomArchive, roomArchiveRelDir } from './context-archive.mjs'
+import { syncRoomArchive, syncRoomBoardFile, removeRoomArchive, roomArchiveRelDir } from './context-archive.mjs'
+import { collectWorkspaceFacts, formatWorkspaceFactsBlock } from './context-facts.mjs'
+import { normalizeBoardCategory } from './board-distill.mjs'
+
+const BOARD_PROMPT_LABELS = {
+  constraint: '硬约束',
+  decision: '已定决策',
+  open: '分歧与待办',
+  artifact: '关键产出'
+}
+
+function formatBoardPromptBlock(board) {
+  if (!board || board.enabled === false) return ''
+  const active = (board.items || []).filter(it => it && it.status !== 'resolved' && String(it.content || '').trim())
+  if (!active.length) return ''
+  const lines = ['[房间共享共识黑板（高优先级背景，请严格遵守硬约束与已定决策）]']
+  for (const cat of ['constraint', 'decision', 'open', 'artifact']) {
+    for (const it of active) {
+      if (it.category !== cat) continue
+      const src = it.source_agent ? `（来源：${it.source_agent}）` : ''
+      const pin = it.pinned ? '📌 ' : ''
+      lines.push(`- [${BOARD_PROMPT_LABELS[cat]}] ${pin}${it.content}${src}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+function buildContextMetaLog(contextMeta) {
+  if (!contextMeta) return ''
+  if (contextMeta.mode === 'isolated') {
+    return '::step::' + JSON.stringify({
+      id: 'meta-context',
+      kind: 'info',
+      title: '上下文 · 盲测独立模式（未带入其他 Agent 与黑板）',
+      status: 'done',
+      detail: contextMeta.detail || '当前为独立模式：仅发送本轮任务，不注入其他 Agent 历史、工作区事实或共识黑板。'
+    }) + '\n'
+  }
+  const parts = []
+  if (contextMeta.count > 0) {
+    const who = contextMeta.inlinedAuthor && contextMeta.inlinedAuthor !== '我' ? `（${contextMeta.inlinedAuthor}）` : ''
+    parts.push(`带入最新 ${contextMeta.count} 条${who}`)
+  }
+  if (contextMeta.userPromptCount > 0) {
+    parts.push(`用户指令 ${contextMeta.userPromptCount} 条`)
+  }
+  if (contextMeta.boardCount > 0) {
+    parts.push(`共识黑板 ${contextMeta.boardCount} 条`)
+  }
+  if (contextMeta.hasFacts) {
+    parts.push('事实快照')
+  }
+  if (contextMeta.archivedTotal > 1 && contextMeta.count > 0) {
+    parts.push(`归档 ${contextMeta.archivedTotal} 条`)
+  }
+  if (!parts.length) return ''
+  return '::step::' + JSON.stringify({
+    id: 'meta-context',
+    kind: 'info',
+    title: `上下文 · ${parts.join(' · ')}`,
+    status: 'done',
+    detail: contextMeta.detail
+  }) + '\n'
+}
 
 const KNOWN_AGENTS = ['Codex', 'Claude', 'Antigravity', 'Gemini', 'OpenCode', 'Kimi', 'Qwen', 'OpenClaw', 'Grok', 'Hermes', 'Pi', 'MiniMax', 'DeepSeek', 'OhMyPi', 'WorkBuddy']
 const AGENT_PATTERN = KNOWN_AGENTS.join('|')
@@ -145,6 +208,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS by_room ON messages(room);
       CREATE TABLE IF NOT EXISTS sessions(room TEXT REFERENCES rooms(id),agent TEXT,native TEXT,PRIMARY KEY(room,agent));
       CREATE TABLE IF NOT EXISTS session_seen(room TEXT NOT NULL,agent TEXT NOT NULL,native TEXT NOT NULL,msg_id TEXT NOT NULL,PRIMARY KEY(room,agent,native,msg_id));
+      CREATE TABLE IF NOT EXISTS room_boards(room TEXT PRIMARY KEY REFERENCES rooms(id),enabled INTEGER DEFAULT 1,updated_at INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS board_items(id TEXT PRIMARY KEY,room TEXT NOT NULL REFERENCES rooms(id),category TEXT NOT NULL,content TEXT NOT NULL,source_agent TEXT DEFAULT '',source_msg_id TEXT DEFAULT '',status TEXT DEFAULT 'active',pinned INTEGER DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS by_board_room ON board_items(room);
       UPDATE messages SET status='中断' WHERE status='执行中';`)
     try { this.db.exec('ALTER TABLE messages ADD COLUMN duration INTEGER DEFAULT 0') } catch {}
     try { this.db.exec("ALTER TABLE messages ADD COLUMN attachments TEXT DEFAULT ''") } catch {}
@@ -154,6 +220,8 @@ export class Store {
     try { this.db.exec('ALTER TABLE rooms ADD COLUMN title_locked INTEGER DEFAULT 0') } catch {}
     // 0 = derived from the first message, 1 = synced from a native client, 2 = AI-generated summary.
     try { this.db.exec('ALTER TABLE rooms ADD COLUMN title_auto INTEGER DEFAULT 0') } catch {}
+    try { this.db.exec("ALTER TABLE room_boards ADD COLUMN distilled_by TEXT DEFAULT ''") } catch {}
+    try { this.db.exec('ALTER TABLE room_boards ADD COLUMN distilled_at INTEGER DEFAULT 0') } catch {}
   }
   stmt(sql) {
     let st = this.stmts.get(sql)
@@ -305,7 +373,163 @@ export class Store {
     const project = this.get('SELECT p.dir, p.name FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
     if (!project) return new Map()
     const allMsgs = this.messages(room)
-    return syncRoomArchive(project.dir, room, allMsgs)
+    const board = this.getBoard(room)
+    return syncRoomArchive(project.dir, room, allMsgs, board)
+  }
+
+  _syncBoardFile(room) {
+    const project = this.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
+    if (!project?.dir) return
+    syncRoomBoardFile(project.dir, room, this.getBoard(room))
+  }
+
+  getBoard(room) {
+    if (!room) return { room: '', enabled: true, updatedAt: 0, distilledBy: '', distilledAt: 0, items: [] }
+    const meta = this.get('SELECT enabled, updated_at, COALESCE(distilled_by, \'\') AS distilled_by, COALESCE(distilled_at, 0) AS distilled_at FROM room_boards WHERE room=?', room)
+    const items = this.all(
+      `SELECT id, room, category, content, source_agent, source_msg_id, status, pinned, created_at, updated_at
+       FROM board_items WHERE room=?
+       ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, pinned DESC, created_at ASC`,
+      room
+    ).map(r => ({
+      ...r,
+      pinned: Boolean(r.pinned),
+      created_at: Number(r.created_at) || 0,
+      updated_at: Number(r.updated_at) || 0
+    }))
+    return {
+      room,
+      enabled: meta ? Boolean(meta.enabled) : true,
+      updatedAt: Number(meta?.updated_at) || 0,
+      distilledBy: String(meta?.distilled_by || ''),
+      distilledAt: Number(meta?.distilled_at) || 0,
+      items
+    }
+  }
+
+  _touchBoard(room, enabled = null) {
+    const now = Date.now()
+    if (enabled === null) {
+      this.run(
+        `INSERT INTO room_boards(room,enabled,updated_at) VALUES(?,1,?)
+         ON CONFLICT(room) DO UPDATE SET updated_at=excluded.updated_at`,
+        room, now
+      )
+    } else {
+      this.run(
+        `INSERT INTO room_boards(room,enabled,updated_at) VALUES(?,?,?)
+         ON CONFLICT(room) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at`,
+        room, enabled ? 1 : 0, now
+      )
+    }
+    return now
+  }
+
+  setBoardEnabled(room, enabled) {
+    if (!this.get('SELECT 1 FROM rooms WHERE id=?', room)) throw Error('讨论不存在')
+    this._touchBoard(room, Boolean(enabled))
+    this._syncBoardFile(room)
+    return this.getBoard(room)
+  }
+
+  addBoardItem(room, { category = 'decision', content = '', source_agent = '', source_msg_id = '', pinned = true } = {}) {
+    if (!this.get('SELECT 1 FROM rooms WHERE id=?', room)) throw Error('讨论不存在')
+    const clean = String(content || '').replace(/\s+/g, ' ').trim().slice(0, 240)
+    if (!clean) throw Error('共识条目内容不能为空')
+    const cat = normalizeBoardCategory(category)
+    const id = randomUUID()
+    const now = Date.now()
+    this.run(
+      `INSERT INTO board_items(id,room,category,content,source_agent,source_msg_id,status,pinned,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      id, room, cat, clean, String(source_agent || '').slice(0, 32), String(source_msg_id || '').slice(0, 64), 'active', pinned ? 1 : 0, now, now
+    )
+    this._touchBoard(room)
+    this._syncBoardFile(room)
+    const board = this.getBoard(room)
+    return { item: board.items.find(x => x.id === id) || null, board }
+  }
+
+  updateBoardItem(room, itemId, patch = {}) {
+    const cur = this.get('SELECT * FROM board_items WHERE id=? AND room=?', itemId, room)
+    if (!cur) throw Error('未找到该共识条目')
+    const nextCategory = patch.category != null ? normalizeBoardCategory(patch.category) : cur.category
+    const nextContent = patch.content != null
+      ? String(patch.content).replace(/\s+/g, ' ').trim().slice(0, 240)
+      : cur.content
+    if (!nextContent) throw Error('共识条目内容不能为空')
+    const nextStatus = patch.status === 'resolved' ? 'resolved' : (patch.status === 'active' ? 'active' : cur.status)
+    const nextPinned = typeof patch.pinned === 'boolean' ? (patch.pinned ? 1 : 0) : cur.pinned
+    const now = Date.now()
+    this.run(
+      'UPDATE board_items SET category=?, content=?, status=?, pinned=?, updated_at=? WHERE id=? AND room=?',
+      nextCategory, nextContent, nextStatus, nextPinned, now, itemId, room
+    )
+    this._touchBoard(room)
+    this._syncBoardFile(room)
+    const board = this.getBoard(room)
+    return { item: board.items.find(x => x.id === itemId) || null, board }
+  }
+
+  removeBoardItem(room, itemId) {
+    this.run('DELETE FROM board_items WHERE id=? AND room=?', itemId, room)
+    this._touchBoard(room)
+    this._syncBoardFile(room)
+    return this.getBoard(room)
+  }
+
+  applyDistilledBoard(room, incoming = [], distilledBy = '') {
+    if (!this.get('SELECT 1 FROM rooms WHERE id=?', room)) throw Error('讨论不存在')
+    const now = Date.now()
+    const existingPinned = this.all(
+      "SELECT category, content FROM board_items WHERE room=? AND pinned=1 AND status!='resolved'",
+      room
+    )
+    const norm = s => String(s || '').toLowerCase().replace(/[\s，。,.!?！？:：\-]+/g, '')
+    const pinnedKeys = new Set(existingPinned.map(x => `${x.category}:${norm(x.content)}`))
+
+    let addedCount = 0
+    this.db.exec('BEGIN')
+    try {
+      // Preserve every human-pinned item and resolved archive; replace only prior AI-distilled active entries.
+      this.run("DELETE FROM board_items WHERE room=? AND pinned=0 AND status='active'", room)
+      for (const row of incoming) {
+        if (!row) continue
+        const cat = normalizeBoardCategory(row.category)
+        const content = String(row.content || '').replace(/\s+/g, ' ').trim().slice(0, 240)
+        if (!content) continue
+        const key = `${cat}:${norm(content)}`
+        if (pinnedKeys.has(key)) continue
+        pinnedKeys.add(key)
+        this.run(
+          `INSERT INTO board_items(id,room,category,content,source_agent,source_msg_id,status,pinned,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,0,?,?)`,
+          randomUUID(), room, cat, content, String(row.source_agent || '').slice(0, 32), '', 'active', now + addedCount, now + addedCount
+        )
+        addedCount++
+      }
+      this._touchBoard(room)
+      this.run(
+        'UPDATE room_boards SET distilled_by=?, distilled_at=? WHERE room=?',
+        String(distilledBy || '').slice(0, 80), now, room
+      )
+      this.db.exec('COMMIT')
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+    this._syncBoardFile(room)
+    return { board: this.getBoard(room), addedCount }
+  }
+
+  getRoomFacts(room) {
+    const project = this.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
+    if (!project?.dir) return { git: { isRepo: false, branch: '', files: [], totalChanged: 0 }, agentActivity: [] }
+    const recent = this.all(
+      "SELECT id, author, log FROM messages WHERE room=? AND author!='我' AND status!='执行中' ORDER BY rowid DESC LIMIT 12",
+      room
+    ).reverse()
+    return collectWorkspaceFacts(project.dir, recent)
   }
 
   remove(kind, id) {
@@ -319,6 +543,8 @@ export class Store {
         if (this.get("SELECT 1 FROM messages WHERE room=? AND status='执行中'", room.id)) {
           throw Error('请先停止正在执行的任务')
         }
+        this.run('DELETE FROM board_items WHERE room=?', room.id)
+        this.run('DELETE FROM room_boards WHERE room=?', room.id)
         this.run('DELETE FROM session_seen WHERE room=?', room.id)
         this.run('DELETE FROM sessions WHERE room=?', room.id)
         this.run('DELETE FROM messages WHERE room=?', room.id)
@@ -333,7 +559,7 @@ export class Store {
     }
   }
 
-  buildAgentPrompt(room, agent, task, session = '', sessionKey = agent, archiveMap = null) {
+  buildAgentPrompt(room, agent, task, session = '', sessionKey = agent, archiveMap = null, options = {}) {
     if (agent === 'Antigravity' && /^\s*\/compact(?:\s|$)/i.test(task)) {
       return {
         prompt: String(task || '').trim(),
@@ -341,6 +567,28 @@ export class Store {
         contextMeta: { count: 0, authors: [], omitted: 0, archivedTotal: archiveMap?.size || 0, mode: session ? 'smart' : 'cold', detail: '' }
       }
     }
+    const contextMode = options?.contextMode === 'isolated' ? 'isolated' : 'shared'
+    if (contextMode === 'isolated') {
+      return {
+        prompt: `${PROMPT_TASK_OPEN}\n${task}\n${PROMPT_TASK_CLOSE}`,
+        sentMsgIds: [],
+        contextMeta: {
+          count: 0,
+          unreadTotal: 0,
+          authors: [],
+          inlinedAuthors: [],
+          inlinedAuthor: '',
+          userPromptCount: 0,
+          boardCount: 0,
+          hasFacts: false,
+          omitted: 0,
+          archivedTotal: archiveMap?.size || 0,
+          mode: 'isolated',
+          detail: '独立盲测模式：本轮未向该 Agent 注入其他成员回复、共识黑板或工作区快照，避免思路串味。'
+        }
+      }
+    }
+
     const seenIds = session
       ? new Set(
           this.all(
@@ -352,16 +600,35 @@ export class Store {
 
     // Fetch all valid non-running, non-empty messages from other authors in chronological order
     const rows = this.all(
-      "SELECT rowid,id,author,body FROM messages WHERE room=? AND (author!=? OR log='从分享链接导入') AND status!='执行中' AND length(trim(body))>0 ORDER BY rowid ASC",
+      "SELECT rowid,id,author,body,log FROM messages WHERE room=? AND (author!=? OR log='从分享链接导入') AND status!='执行中' AND length(trim(body))>0 ORDER BY rowid ASC",
       room, agent
     )
 
     const unseen = rows.filter(m => !seenIds.has(m.id))
-    if (!unseen.length) {
+    const board = options?.board ?? this.getBoard(room)
+    const activeBoardItems = board?.enabled !== false ? (board?.items || []).filter(it => it && it.status !== 'resolved') : []
+    const lastSelfRow = session
+      ? this.get("SELECT MAX(time) AS t FROM messages WHERE room=? AND author=? AND status!='执行中'", room, agent)
+      : null
+    const boardChangedSinceSelf = !session || (Number(board?.updatedAt) || 0) > (Number(lastSelfRow?.t) || 0)
+    const shouldIncludeBoard = activeBoardItems.length > 0 && (unseen.length > 0 || boardChangedSinceSelf)
+    const boardBlock = shouldIncludeBoard ? formatBoardPromptBlock(board) : ''
+
+    if (!unseen.length && !boardBlock) {
       return {
         prompt: `${PROMPT_TASK_OPEN}\n${task}\n${PROMPT_TASK_CLOSE}`,
         sentMsgIds: [],
-        contextMeta: { count: 0, authors: [], omitted: 0, archivedTotal: archiveMap?.size || 0, mode: session ? 'smart' : 'cold', detail: '' }
+        contextMeta: {
+          count: 0,
+          authors: [],
+          userPromptCount: 0,
+          boardCount: 0,
+          hasFacts: false,
+          omitted: 0,
+          archivedTotal: archiveMap?.size || 0,
+          mode: session ? 'smart' : 'cold',
+          detail: ''
+        }
       }
     }
 
@@ -369,15 +636,56 @@ export class Store {
     for (const m of unseen) {
       if (m.author !== '我') lastByAgent.set(m.author, m)
     }
-    const inlined = lastByAgent.size > 0
-      ? unseen.filter(m => lastByAgent.get(m.author)?.id === m.id)
-      : [unseen[unseen.length - 1]]
+    const inlined = unseen.length === 0
+      ? []
+      : lastByAgent.size > 0
+        ? unseen.filter(m => lastByAgent.get(m.author)?.id === m.id)
+        : [unseen[unseen.length - 1]]
     const inlinedIds = new Set(inlined.map(m => m.id))
-    const earlierUnseen = unseen.filter(m => !inlinedIds.has(m.id))
+
+    // Preserve unread user instructions/constraints when other agents replied in between,
+    // so downstream agents never see an answer without the user's question & constraints.
+    const unseenUserPrompts = []
+    if (lastByAgent.size > 0) {
+      const seenUserTexts = new Set()
+      let userBudget = 6000
+      const rawUsers = unseen.filter(m => m.author === '我' && !inlinedIds.has(m.id)).slice(-6)
+      for (const um of rawUsers) {
+        const cleanTask = extractTaskFromUserBody(um.body)
+        if (!cleanTask || cleanTask === SILENT_RESUME_PROMPT) continue
+        const dedup = cleanTask.replace(/\s+/g, ' ')
+        if (seenUserTexts.has(dedup)) continue
+        seenUserTexts.add(dedup)
+        const clipped = cleanTask.length > 1500 ? cleanTask.slice(0, 1500) + '…' : cleanTask
+        if (clipped.length > userBudget && unseenUserPrompts.length > 0) break
+        userBudget -= clipped.length
+        unseenUserPrompts.push({ id: um.id, text: clipped })
+      }
+    }
+    const includedUserIds = new Set(unseenUserPrompts.map(u => u.id))
+    const earlierUnseen = unseen.filter(m => !inlinedIds.has(m.id) && !includedUserIds.has(m.id))
     const relDir = roomArchiveRelDir(room)
     const totalArchived = archiveMap?.size || 0
 
     const blocks = []
+    if (boardBlock) blocks.push(boardBlock)
+
+    // Objective workspace ground-truth facts (git working tree + unread agent file/cmd steps)
+    let factsBlock = ''
+    if (unseen.length > 0 || shouldIncludeBoard) {
+      const projectDir = options?.projectDir || this.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)?.dir || ''
+      const facts = collectWorkspaceFacts(projectDir, unseen)
+      factsBlock = formatWorkspaceFactsBlock(facts)
+      if (factsBlock) blocks.push(factsBlock)
+    }
+
+    if (unseenUserPrompts.length > 0) {
+      blocks.push(
+        '[期间用户的指令与约束（请务必一并遵循）]\n' +
+        unseenUserPrompts.map((u, idx) => `${idx + 1}. ${u.text}`).join('\n')
+      )
+    }
+
     let inlineBudget = INLINE_TOTAL_CHARS
     for (const m of inlined) {
       const meta = archiveMap?.get(m.id)
@@ -390,7 +698,7 @@ export class Store {
       blocks.push(block)
     }
 
-    if (totalArchived > 0) {
+    if (totalArchived > 0 && unseen.length > 0) {
       const archiveLines = [
         `[只读历史归档（禁止修改）] 完整目录：${relDir}/index.md（共 ${totalArchived} 条记录）`,
         '如需查阅更早对话、其他成员完整回复或工具执行轨迹，请直接读取 index.md 或对应文件。'
@@ -415,6 +723,15 @@ export class Store {
     const authors = [...new Set(unseen.map(m => m.author))]
     const inlinedAuthors = inlined.map(m => m.author)
     const detailLines = []
+    if (boardBlock) {
+      detailLines.push(`共识黑板：注入 ${activeBoardItems.length} 条活跃共识（硬约束 / 决策 / 待办 / 产出）`)
+    }
+    if (factsBlock) {
+      detailLines.push('客观事实快照：已附带最新代码变更与命令执行结果')
+    }
+    if (unseenUserPrompts.length > 0) {
+      detailLines.push(`用户指令：补全 ${unseenUserPrompts.length} 条未读用户要求，避免遗漏中途约束`)
+    }
     for (const m of inlined) {
       const body = String(m.body || '').trim()
       const meta = archiveMap?.get(m.id)
@@ -424,7 +741,7 @@ export class Store {
     if (earlierUnseen.length > 0) {
       detailLines.push(`其余 ${earlierUnseen.length} 条未读已提供只读文件路径索引`)
     }
-    if (totalArchived > 0) {
+    if (totalArchived > 0 && unseen.length > 0) {
       detailLines.push(`归档目录：${relDir}/index.md（共 ${totalArchived} 条，只读）`)
     }
 
@@ -437,6 +754,9 @@ export class Store {
         authors,
         inlinedAuthors,
         inlinedAuthor: inlinedAuthors.filter(a => a !== '我').join('、') || inlinedAuthors[0] || '',
+        userPromptCount: unseenUserPrompts.length,
+        boardCount: boardBlock ? activeBoardItems.length : 0,
+        hasFacts: Boolean(factsBlock),
         omitted: earlierUnseen.length,
         archivedTotal: totalArchived,
         mode: session ? 'smart' : 'cold',
@@ -445,7 +765,7 @@ export class Store {
     }
   }
 
-  startBatch(room, text, fallbackAgents, explicitAgents, savedImages = [], sessionKeys = {}, freshAgents = null) {
+  startBatch(room, text, fallbackAgents, explicitAgents, savedImages = [], sessionKeys = {}, freshAgents = null, options = {}) {
     const parsed = routeTargets(text, fallbackAgents)
     const agents = Array.isArray(explicitAgents) && explicitAgents.length ? explicitAgents : parsed.agents
     const task = parsed.task
@@ -458,8 +778,10 @@ export class Store {
     const now = Date.now()
     const runs = []
 
-    const archiveMap = syncRoomArchive(project.dir, room, this.messages(room))
+    const board = this.getBoard(room)
+    const archiveMap = syncRoomArchive(project.dir, room, this.messages(room), board)
     const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
+    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: project.dir, board }
 
     const agentPrompts = new Map()
     for (const agent of agents) {
@@ -467,8 +789,8 @@ export class Store {
       const isFresh = freshSet.has(agent)
       const binding = isFresh ? null : this.get('SELECT native FROM sessions WHERE room=? AND agent=?', room, sKey)
       const session = binding?.native || ''
-      const built = this.buildAgentPrompt(room, agent, task, session, sKey, archiveMap)
-      const historyBuilt = agent === 'Antigravity' && session ? this.buildAgentPrompt(room, agent, task, '', sKey, archiveMap) : undefined
+      const built = this.buildAgentPrompt(room, agent, task, session, sKey, archiveMap, promptOpts)
+      const historyBuilt = agent === 'Antigravity' && session ? this.buildAgentPrompt(room, agent, task, '', sKey, archiveMap, promptOpts) : undefined
       agentPrompts.set(agent, {
         session: session || undefined,
         prompt: built.prompt,
@@ -492,18 +814,7 @@ export class Store {
         const agent = agents[i]
         const id = randomUUID()
         const { session, prompt, historyPrompt, contextMeta, sentMsgIds } = agentPrompts.get(agent)
-        let initLog = ''
-        if (contextMeta.count > 0) {
-          const who = contextMeta.inlinedAuthor && contextMeta.inlinedAuthor !== '我' ? `（${contextMeta.inlinedAuthor}）` : ''
-          const archiveNote = contextMeta.archivedTotal > 1 ? ` · 归档 ${contextMeta.archivedTotal} 条` : ''
-          initLog = '::step::' + JSON.stringify({
-            id: 'meta-context',
-            kind: 'info',
-            title: `上下文 · 带入最新 ${contextMeta.count} 条${who}${archiveNote}`,
-            status: 'done',
-            detail: contextMeta.detail
-          }) + '\n'
-        }
+        const initLog = buildContextMetaLog(contextMeta)
         this.run('INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments) VALUES(?,?,?,?,?,?,?,?,?)', id, room, agent, '', initLog, '执行中', now + i + 1, 0, '')
         runs.push({
           id,
@@ -532,7 +843,7 @@ export class Store {
    * an empty-input `turn/start` (`turnTrigger: 'resume_interrupted_task'`), matching Codex Desktop.
    * If an agent was stopped before receiving a native session ID, it replays the last user task instead.
    */
-  startResume(room, explicitAgents, sessionKeys = {}, freshAgents = null) {
+  startResume(room, explicitAgents, sessionKeys = {}, freshAgents = null, options = {}) {
     const agents = [...new Set((Array.isArray(explicitAgents) ? explicitAgents : [explicitAgents]).map(normalizeAgent).filter(Boolean))]
     if (!agents.length) throw Error('未指定可继续的 Agent')
     const project = this.get('SELECT p.dir, p.name FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
@@ -541,8 +852,10 @@ export class Store {
     const now = Date.now()
     const runs = []
     const allMessages = this.messages(room)
-    const archiveMap = syncRoomArchive(project.dir, room, allMessages)
+    const board = this.getBoard(room)
+    const archiveMap = syncRoomArchive(project.dir, room, allMessages, board)
     const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
+    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: project.dir, board }
 
     const lastUserRow = this.get("SELECT rowid, body FROM messages WHERE room=? AND author='我' ORDER BY rowid DESC LIMIT 1", room)
     const fallbackTask = extractTaskFromUserBody(lastUserRow?.body || '') || SILENT_RESUME_PROMPT
@@ -555,15 +868,15 @@ export class Store {
       const binding = isFresh ? null : this.get('SELECT native FROM sessions WHERE room=? AND agent=?', room, sKey)
       const session = binding?.native || ''
       const task = session ? SILENT_RESUME_PROMPT : fallbackTask
-      const built = this.buildAgentPrompt(room, agent, task, session, sKey, archiveMap)
-      const historyBuilt = agent === 'Antigravity' && session ? this.buildAgentPrompt(room, agent, task, '', sKey, archiveMap) : undefined
+      const built = this.buildAgentPrompt(room, agent, task, session, sKey, archiveMap, promptOpts)
+      const historyBuilt = agent === 'Antigravity' && session ? this.buildAgentPrompt(room, agent, task, '', sKey, archiveMap, promptOpts) : undefined
       agentPrompts.set(agent, {
         session: session || undefined,
         prompt: built.prompt,
         sentMsgIds: built.sentMsgIds,
         contextMeta: built.contextMeta,
         historyPrompt: historyBuilt?.prompt,
-        resume: Boolean(session && built.sentMsgIds.length === 0)
+        resume: Boolean(session && built.sentMsgIds.length === 0 && !built.contextMeta?.boardCount)
       })
     }
 
@@ -576,18 +889,7 @@ export class Store {
         const agent = agents[i]
         const id = randomUUID()
         const { session, prompt, historyPrompt, contextMeta, sentMsgIds, resume } = agentPrompts.get(agent)
-        let initLog = ''
-        if (contextMeta.count > 0) {
-          const who = contextMeta.inlinedAuthor && contextMeta.inlinedAuthor !== '我' ? `（${contextMeta.inlinedAuthor}）` : ''
-          const archiveNote = contextMeta.archivedTotal > 1 ? ` · 归档 ${contextMeta.archivedTotal} 条` : ''
-          initLog = '::step::' + JSON.stringify({
-            id: 'meta-context',
-            kind: 'info',
-            title: `上下文 · 带入最新 ${contextMeta.count} 条${who}${archiveNote}`,
-            status: 'done',
-            detail: contextMeta.detail
-          }) + '\n'
-        }
+        const initLog = buildContextMetaLog(contextMeta)
         this.run('INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments) VALUES(?,?,?,?,?,?,?,?,?)', id, room, agent, '', initLog, '执行中', now + i + 1, 0, '')
         runs.push({
           id,

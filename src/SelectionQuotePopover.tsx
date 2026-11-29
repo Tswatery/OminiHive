@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Quote } from 'lucide-react'
+import { Pin, Quote } from 'lucide-react'
 
 const DOUBLE_CLICK_SETTLE_MS = 450
 
@@ -10,25 +10,28 @@ type PopoverState = {
 }
 
 /**
- * Shows a compact floating "引用到输入框" action next to a settled text selection
- * inside `containerRef`, matching Orca's SelectionAddToChatPopover ergonomics
- * (including double-click settle delay so triple-click selection is never intercepted).
+ * Shows a compact floating action bar ("引用" + optional "钉到共识") next to a
+ * settled text selection inside `containerRef`, preserving double-click settle delay.
  */
 export function SelectionQuotePopover({
   containerRef,
   enabled = true,
   label = '引用到输入框',
-  onQuote
+  onQuote,
+  onPinToBoard
 }: {
   containerRef: React.RefObject<HTMLElement | null>
   enabled?: boolean
   label?: string
   onQuote: (selectedText: string) => void
+  onPinToBoard?: (selectedText: string) => void
 }) {
   const [pop, setPop] = useState<PopoverState | null>(null)
-  const btnRef = useRef<HTMLButtonElement>(null)
+  const barRef = useRef<HTMLDivElement>(null)
   const onQuoteRef = useRef(onQuote)
   onQuoteRef.current = onQuote
+  const onPinRef = useRef(onPinToBoard)
+  onPinRef.current = onPinToBoard
 
   useEffect(() => {
     const root = containerRef.current
@@ -59,7 +62,8 @@ export function SelectionQuotePopover({
       if (anchorEl.closest('input, textarea, [contenteditable="true"], button')) return null
       const rect = range.getBoundingClientRect()
       if (rect.width === 0 && rect.height === 0) return null
-      const cx = Math.max(76, Math.min(window.innerWidth - 76, rect.left + rect.width / 2))
+      const halfW = onPinRef.current ? 116 : 76
+      const cx = Math.max(halfW, Math.min(window.innerWidth - halfW, rect.left + rect.width / 2))
       const top = rect.top > 48 ? rect.top - 8 : rect.bottom + 36
       return { text, x: cx, y: top }
     }
@@ -78,13 +82,13 @@ export function SelectionQuotePopover({
     }
 
     const onPointerDown = (e: PointerEvent) => {
-      if (e.target instanceof Node && btnRef.current?.contains(e.target)) return
+      if (e.target instanceof Node && barRef.current?.contains(e.target)) return
       clear()
       selectionDirty = false
     }
 
     const onPointerUp = (e: PointerEvent) => {
-      if (e.target instanceof Node && btnRef.current?.contains(e.target)) return
+      if (e.target instanceof Node && barRef.current?.contains(e.target)) return
       if (!root.contains(e.target as Node)) return
       const delay = e.detail === 2 ? DOUBLE_CLICK_SETTLE_MS : 20
       scheduleRead(delay)
@@ -117,21 +121,43 @@ export function SelectionQuotePopover({
   if (!pop) return null
 
   return (
-    <button
-      ref={btnRef}
-      type="button"
-      className="selection-quote-pop"
+    <div
+      ref={barRef}
+      className="selection-quote-popover"
       style={{ left: pop.x, top: pop.y }}
       onMouseDown={e => e.preventDefault()}
-      onClick={() => {
-        const picked = pop.text
-        setPop(null)
-        window.getSelection()?.removeAllRanges()
-        onQuoteRef.current(picked)
-      }}
     >
-      <Quote size={12} />
-      <span>{label}</span>
-    </button>
+      <button
+        type="button"
+        className="selection-quote-btn"
+        onClick={() => {
+          const text = pop.text
+          window.getSelection()?.removeAllRanges()
+          setPop(null)
+          onQuoteRef.current(text)
+        }}
+      >
+        <Quote size={12} />
+        <span>{onPinToBoard ? '引用' : label}</span>
+      </button>
+      {onPinToBoard && (
+        <>
+          <span className="selection-quote-sep" aria-hidden="true" />
+          <button
+            type="button"
+            className="selection-quote-btn pin"
+            onClick={() => {
+              const text = pop.text
+              window.getSelection()?.removeAllRanges()
+              setPop(null)
+              onPinRef.current?.(text)
+            }}
+          >
+            <Pin size={12} />
+            <span>钉到共识</span>
+          </button>
+        </>
+      )}
+    </div>
   )
 }

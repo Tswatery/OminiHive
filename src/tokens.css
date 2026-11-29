@@ -38,6 +38,10 @@
   --accent-hover: #33312c;
   --accent-ink: #ffffff;
   --accent-soft: rgba(28, 27, 24, 0.07);
+  --link: #2255a4;
+  --link-hover: #163b78;
+  --link-underline: rgba(34, 85, 164, 0.36);
+  --link-bg-hover: rgba(34, 85, 164, 0.08);
   --write-color: #b45309;
   --write-soft: rgba(180, 83, 9, 0.1);
   --danger: #d63b3b;
@@ -107,6 +111,10 @@
   --accent-hover: #ffffff;
   --accent-ink: #141518;
   --accent-soft: rgba(242, 240, 236, 0.1);
+  --link: #7ab3ff;
+  --link-hover: #a6ccff;
+  --link-underline: rgba(122, 179, 255, 0.42);
+  --link-bg-hover: rgba(122, 179, 255, 0.12);
   --write-color: #f59e0b;
   --write-soft: rgba(245, 158, 11, 0.15);
   --danger: #f87171;

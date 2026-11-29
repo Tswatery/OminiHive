@@ -80,6 +80,14 @@ export function formatClaudeSystemStep(e) {
   return null
 }
 
+export function buildKimiArgs({ prompt, model = '', session = '' } = {}) {
+  // Kimi CLI rejects combining --prompt (-p) with interactive mode flags (--auto / --yolo / --plan).
+  const args = ['-p', prompt, '--output-format', 'stream-json']
+  if (model) args.push('-m', model)
+  if (session) args.push('-S', session)
+  return args
+}
+
 export function buildDeepSeekArgs({ prompt, accessMode, write, session, patchFile } = {}) {
   const args = ['headless']
   if (patchFile) args.push('--patch', patchFile)
@@ -510,9 +518,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     args.push('--',imgPrompt)
   }
   if(kimi){
-    args=['-p',imgPrompt,'--output-format','stream-json',write?'--auto':'--plan']
-    if(model)args.push('-m',model)
-    if(session)args.push('-S',session)
+    args=buildKimiArgs({prompt:imgPrompt,model,session})
     const kimiModelLabel=resolveKimiActiveModelLabel(model)
     if(kimiModelLabel)emit?.('log','模型 · '+kimiModelLabel)
   }

@@ -19,6 +19,8 @@ import { ccSwitchSummary } from './ccswitch.mjs'
 import { listFiles, previewFile, listAgentSkills, resolveLocalFilePath, getGitStatus, getFileDiff, opensAsProgram } from './workspace.mjs'
 import { syncRoomExternal, listCodexSessions, listExternalSessions, loadExternalSessionTurns, findClaudeTranscript } from './sync.mjs'
 import { generateTitleWithCodex, looksLikeSmartTitle, appendClaudeTitle } from './auto-title.mjs'
+import { distillRoomBoard } from './board-distill.mjs'
+import { formatWorkspaceFactsBlock } from './context-facts.mjs'
 
 app.setName('OminiHive')
 protocol.registerSchemesAsPrivileged([
@@ -252,24 +254,24 @@ function saveAttachments(images) {
   return saved
 }
 
-async function run(room, text, allowWrite, modelOrPrefs = '', effort = '', targetAgents = '', images = []) {
+async function run(room, text, allowWrite, modelOrPrefs = '', effort = '', targetAgents = '', images = [], options = {}) {
   const { agents: parsedAgents, isAll } = routeTargets(text, targetAgents)
   const avail = availability()
   const roomScope = Array.isArray(targetAgents) && targetAgents.length ? targetAgents : null
   const agents = isAll
     ? parsedAgents.filter(a => avail[a] && (!roomScope || roomScope.includes(a)))
     : parsedAgents
-  return runAgents({ room, text, agents, targetAgents, allowWrite, modelOrPrefs, effort, images, isResume: false })
+  return runAgents({ room, text, agents, targetAgents, allowWrite, modelOrPrefs, effort, images, isResume: false, options })
 }
 
-async function resumeRun(room, allowWrite, modelOrPrefs = '', effort = '', targetAgents = '') {
+async function resumeRun(room, allowWrite, modelOrPrefs = '', effort = '', targetAgents = '', options = {}) {
   const rawList = Array.isArray(targetAgents) ? targetAgents : (targetAgents ? [targetAgents] : [])
   const avail = availability()
   const agents = [...new Set(rawList.filter(a => avail[a]))]
-  return runAgents({ room, text: '', agents, targetAgents, allowWrite, modelOrPrefs, effort, images: [], isResume: true })
+  return runAgents({ room, text: '', agents, targetAgents, allowWrite, modelOrPrefs, effort, images: [], isResume: true, options })
 }
 
-async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOrPrefs = '', effort = '', images = [], isResume = false }) {
+async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOrPrefs = '', effort = '', images = [], isResume = false, options = {} }) {
   const avail = availability()
   if (!agents.length) throw Error('未找到可用的 Agent CLI')
   const prefs = typeof modelOrPrefs === 'object' && modelOrPrefs !== null ? modelOrPrefs : null
@@ -320,9 +322,10 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
     }
     if (prefs?.[agent]?.fresh) freshAgents.add(agent)
   }
+    const promptOptions = { contextMode: options?.contextMode === 'isolated' ? 'isolated' : 'shared' }
     runs = isResume
-      ? store.startResume(room, agents, sessionKeys, freshAgents)
-      : store.startBatch(room, text, targetAgents, agents, savedImages, sessionKeys, freshAgents)
+      ? store.startResume(room, agents, sessionKeys, freshAgents, promptOptions)
+      : store.startBatch(room, text, targetAgents, agents, savedImages, sessionKeys, freshAgents, promptOptions)
     // Name the room right away from the message; it doesn't need to wait for a reply.
     if (!isResume) void autoNameRoom(room)
   } catch (e) {
@@ -575,6 +578,54 @@ else app.whenReady().then(async () => {
     const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
     return row ? getFileDiff(row.dir, filePath) : { hasDiff: false, isUntracked: false, rawDiff: '' }
   })
+  handle('boardGet', roomId => store.getBoard(String(roomId || '')))
+  handle('boardSetEnabled', (roomId, enabled) => {
+    const board = store.setBoardEnabled(String(roomId || ''), Boolean(enabled))
+    changed()
+    return board
+  })
+  handle('boardAddItem', (roomId, item) => {
+    const res = store.addBoardItem(String(roomId || ''), item || {})
+    changed()
+    return res
+  })
+  handle('boardUpdateItem', (roomId, itemId, patch) => {
+    const res = store.updateBoardItem(String(roomId || ''), String(itemId || ''), patch || {})
+    changed()
+    return res
+  })
+  handle('boardRemoveItem', (roomId, itemId) => {
+    const board = store.removeBoardItem(String(roomId || ''), String(itemId || ''))
+    changed()
+    return board
+  })
+  handle('boardDistill', async (roomId, opts = {}) => {
+    const rid = String(roomId || '')
+    const msgs = store.messages(rid).filter(m => m.status !== '执行中' && String(m.body || '').trim())
+    if (!msgs.length) throw Error('当前讨论尚无足够对话可供提炼')
+    await initClients()
+    const binaries = { Codex: binary('Codex'), Claude: binary('Claude'), Kimi: binary('Kimi') }
+    if (!binaries.Codex && !binaries.Claude && !binaries.Kimi) {
+      throw Error('未检测到可用的本地 CLI（Codex / Claude / Kimi），请手动添加共识条目')
+    }
+    const existing = store.getBoard(rid)
+    const factsBlock = formatWorkspaceFactsBlock(store.getRoomFacts(rid))
+    const { items, engine, model, distilledBy } = await distillRoomBoard({
+      binaries,
+      env: await antigravityEnv(agentEnv()),
+      messages: msgs,
+      existingItems: existing.items,
+      factsBlock,
+      preferredAgent: String(opts?.agent || ''),
+      preferredModel: String(opts?.model || ''),
+      preferredModelLabel: String(opts?.modelLabel || '')
+    })
+    if (!items.length) throw Error('未能从当前对话提炼出结构化共识，请稍后重试或手动钉选')
+    const { board, addedCount } = store.applyDistilledBoard(rid, items, distilledBy)
+    changed()
+    return { board, engine, model, distilledBy, addedCount }
+  })
+  handle('roomFacts', roomId => store.getRoomFacts(String(roomId || '')))
   handle('previewFile', async (roomId, filePath) => {
     const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
     const res = await previewFile(row?.dir || '', filePath)

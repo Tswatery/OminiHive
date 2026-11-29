@@ -420,3 +420,130 @@ test('Store.startResume 静默续接不插入用户气泡，并在无原生会�
     rmSync(base, { recursive: true, force: true })
   }
 })
+
+test('Kimi CLI 参数不与 --prompt 冲突，且支持模型与会话续接', async () => {
+  const { buildKimiArgs } = await import('../desktop/agents.mjs')
+  const a1 = buildKimiArgs({ prompt: 'hello' })
+  assert.deepEqual(a1, ['-p', 'hello', '--output-format', 'stream-json'])
+  assert.equal(a1.includes('--auto'), false)
+  assert.equal(a1.includes('--yolo'), false)
+  assert.equal(a1.includes('--plan'), false)
+
+  const a2 = buildKimiArgs({ prompt: 'follow up', model: 'kimi-for-coding', session: 'session_123' })
+  assert.deepEqual(a2, ['-p', 'follow up', '--output-format', 'stream-json', '-m', 'kimi-for-coding', '-S', 'session_123'])
+})
+
+test('阶段 1 共享上下文：补全未读用户中途约束、注入客观事实快照、支持盲测独立模式与智能归档摘要', async () => {
+  const { extractSmartPreview } = await import('../desktop/context-archive.mjs')
+  const { parseDistilledBoardItems } = await import('../desktop/board-distill.mjs')
+
+  // 智能归档摘要应跳过废话开头，附带修改文件
+  const preview = extractSmartPreview(
+    '好的\n\n已修复 Kimi CLI 参数冲突并新增单测验证。',
+    [{ kind: 'tool', title: 'Edit · desktop/agents.mjs', status: 'done' }]
+  )
+  assert.match(preview, /\[改: agents\.mjs\]/)
+  assert.match(preview, /已修复 Kimi CLI 参数冲突/)
+  assert.doesNotMatch(preview, /^好的/)
+
+  // AI 提炼结果解析与去重、分类归一化
+  const distilled = parseDistilledBoardItems('```json\n{"items":[{"category":"硬约束","content":"不要加入麦克风功能","source_agent":"我"},{"category":"decision","content":"采用共享黑板同步机制","source_agent":"Codex"},{"category":"decision","content":"采用共享黑板同步机制","source_agent":"Claude"}]}\n```')
+  assert.equal(distilled.length, 2)
+  assert.equal(distilled[0].category, 'constraint')
+  assert.equal(distilled[1].category, 'decision')
+
+  const base = mkdtempSync(path.join(tmpdir(), 'hive-stage12-'))
+  try {
+    const folder = path.join(base, 'project'); mkdirSync(folder)
+    const store = new Store(path.join(base, 'hive.sqlite'))
+    const p = store.project(folder)
+    const r = store.tree().rooms[0].id
+
+    // 用户先给 Codex 下达带明确约束的指令，Codex 改动文件并跑测试
+    const c1 = store.start(r, '@Codex 必须禁止添加终端面板和麦克风，重构配置加载逻辑')
+    store.record(c1.id, r, 'Codex', 'log', '::step::' + JSON.stringify({ id: 'e1', kind: 'tool', title: 'Edit · src/config.ts', status: 'done' }))
+    store.record(c1.id, r, 'Codex', 'log', '::step::' + JSON.stringify({ id: 'c1', kind: 'cmd', title: 'npm test', status: 'done' }))
+    store.record(c1.id, r, 'Codex', 'text', '重构已完成。')
+    store.finish(c1.id, '完成')
+
+    // 添加一条人工钉选的共识黑板条目
+    const added = store.addBoardItem(r, { category: 'constraint', content: '所有改动交付前必须执行 npm run package', source_agent: '我', pinned: true })
+    assert.equal(added.board.items.length, 1)
+    assert.equal(existsSync(path.join(roomArchiveDir(folder, r), 'board.md')), true)
+
+    // 共享模式下 @Claude 应同时拿到：黑板约束 + 工作区客观事实（改动文件/命令结果）+ 未读用户中途约束 + Codex 最新回复
+    const [clShared] = store.startBatch(r, '@Claude 评审一下改动', 'Claude', ['Claude'], [], {}, null, { contextMode: 'shared' })
+    assert.match(clShared.prompt, /房间共享共识黑板/)
+    assert.match(clShared.prompt, /所有改动交付前必须执行 npm run package/)
+    assert.match(clShared.prompt, /工作区客观事实快照/)
+    assert.match(clShared.prompt, /src\/config\.ts/)
+    assert.match(clShared.prompt, /`npm test`\(通过\)/)
+    assert.match(clShared.prompt, /期间用户的指令与约束/)
+    assert.match(clShared.prompt, /必须禁止添加终端面板和麦克风/)
+    assert.match(clShared.prompt, /重构已完成/)
+    store.finish(clShared.id, '完成')
+
+    // 盲测独立模式下 @Gemini 不应看到黑板、客观事实或任何其他 Agent 回复
+    const [gmIso] = store.startBatch(r, '@Gemini 独立评估一下', 'Gemini', ['Gemini'], [], {}, null, { contextMode: 'isolated' })
+    assert.doesNotMatch(gmIso.prompt, /<group_context>/)
+    assert.doesNotMatch(gmIso.prompt, /房间共享共识黑板/)
+    assert.doesNotMatch(gmIso.prompt, /重构已完成/)
+    const gmMsg = store.messages(r).find(m => m.id === gmIso.id)
+    assert.match(gmMsg.log, /盲测独立模式/)
+    store.finish(gmIso.id, '完成')
+
+    // AI 提炼合并写入时，必须永久保留人工 pinned 条目，仅替换非 pinned 条目，且持久化 distilledBy 来源模型
+    const firstDistill = store.applyDistilledBoard(r, [
+      { category: 'decision', content: '旧的 AI 自动决策', source_agent: 'Codex' }
+    ], 'Codex · gpt-6.2-astra')
+    assert.equal(firstDistill.board.items.length, 2)
+    assert.equal(firstDistill.board.distilledBy, 'Codex · gpt-6.2-astra')
+    const secondDistill = store.applyDistilledBoard(r, [
+      { category: 'decision', content: '新的 AI 自动决策', source_agent: 'Claude' },
+      { category: 'constraint', content: '所有改动交付前必须执行 npm run package', source_agent: '我' }
+    ], 'Kimi · Kimi-K3.1-Pro')
+    assert.equal(secondDistill.addedCount, 1, 'duplicate of pinned constraint must be deduplicated')
+    assert.equal(secondDistill.board.distilledBy, 'Kimi · Kimi-K3.1-Pro')
+    assert.equal(secondDistill.board.items.length, 2)
+    assert.equal(secondDistill.board.items.some(i => i.pinned && i.content.includes('npm run package')), true)
+    assert.equal(secondDistill.board.items.some(i => !i.pinned && i.content === '新的 AI 自动决策'), true)
+    assert.equal(secondDistill.board.items.some(i => i.content === '旧的 AI 自动决策'), false)
+
+    // 关闭黑板同步后，新提问不再注入黑板内容
+    store.setBoardEnabled(r, false)
+    const [k1] = store.startBatch(r, '@Kimi 看一下', 'Kimi', ['Kimi'], [], {}, null, { contextMode: 'shared' })
+    assert.doesNotMatch(k1.prompt, /房间共享共识黑板/)
+    store.finish(k1.id, '完成')
+
+    store.remove('project', p)
+    store.db.close()
+  } finally {
+    try { const d = path.join(base, 'project', '.ominihive', 'context'); chmodSync(d, 0o755); for (const n of readdirSync(d)) chmodSync(path.join(d, n), 0o755) } catch {}
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('Claude 外部转录解析跳过 <task-notification> 等系统合成伪 user 消息', async () => {
+  const { parseClaudeTranscript, isSyntheticClaudeUserText } = await import('../desktop/sync.mjs')
+  assert.equal(isSyntheticClaudeUserText('<task-notification>\n<task-id>baux0muku</task-id>\n</task-notification>'), true)
+  assert.equal(isSyntheticClaudeUserText('<system-reminder>check</system-reminder>'), true)
+  assert.equal(isSyntheticClaudeUserText('你看看？gemini什么看法？'), false)
+
+  const base = mkdtempSync(path.join(tmpdir(), 'hive-claude-sync-'))
+  try {
+    const file = path.join(base, 'sess.jsonl')
+    writeFileSync(file, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '你看看？gemini什么看法？' }, timestamp: '2026-11-29T14:35:00.000Z' }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: '我同意主线清晰。' }] }, timestamp: '2026-11-29T14:35:10.000Z' }),
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '<task-notification>\n<task-id>baux0muku</task-id>\n<status>stopped</status>\n</task-notification>' }, timestamp: '2026-11-29T14:39:50.000Z' })
+    ].join('\n') + '\n', 'utf8')
+    const turns = parseClaudeTranscript(file)
+    assert.equal(turns.length, 2)
+    assert.equal(turns[0].role, 'user')
+    assert.equal(turns[0].text, '你看看？gemini什么看法？')
+    assert.equal(turns[1].role, 'assistant')
+    assert.equal(turns[1].text, '我同意主线清晰。')
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})

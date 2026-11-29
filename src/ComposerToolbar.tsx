@@ -1,6 +1,6 @@
 import React from 'react'
 import { DropdownMenu } from '@radix-ui/themes'
-import { ArrowUp, Check, ListPlus, Plus, RotateCcw, Shield, ShieldAlert, Sparkles, Square, Terminal, Zap } from 'lucide-react'
+import { ArrowUp, Check, EyeOff, Layers, ListPlus, Plus, RotateCcw, Shield, ShieldAlert, Sparkles, Square, Terminal, Zap } from 'lucide-react'
 import type { Agent } from './agentMeta'
 import { Tip } from './Tip'
 import { ContextChip } from './ContextMeter'
@@ -74,6 +74,8 @@ export type ComposerToolbarProps = {
   /** slot: model + effort picker for the inspected agent */
   modelPicker: React.ReactNode
   access: { value: AccessMode; onChange: (mode: AccessMode) => void }
+  /** shared context vs. blind isolated mode */
+  contextMode?: { value: 'shared' | 'isolated'; onToggle: () => void; boardCount?: number }
   /** live context window / session file reading for the inspected agent */
   context?: ContextUsage
   /** resume the agent's native session vs. start a clean one */
@@ -102,19 +104,39 @@ export function ComposerToolbar({
   targetPicker,
   modelPicker,
   access,
+  contextMode,
   context,
   session,
   onPickFiles,
   skills,
-  batch,
   send
 }: ComposerToolbarProps) {
+  const isIsolated = contextMode?.value === 'isolated'
   return (
     <div className="toolbar">
       <div className="toolbar-left">
         {targetPicker}
         {modelPicker}
         <AccessModePicker agent={inspectedAgent} value={access.value} onChange={access.onChange} />
+        {contextMode && (
+          <Tip
+            content={
+              isIsolated
+                ? '盲测独立模式：本轮不注入其他 Agent 回复、共识黑板与工作区事实（点击切回共享）'
+                : `上下文共享模式：自动同步共识黑板${contextMode.boardCount ? `（${contextMode.boardCount} 条）` : ''}、工作区实况与未读对话（点击切为盲测独立）`
+            }
+          >
+            <button
+              type="button"
+              className={'tool-chip ctx-mode-btn ' + (isIsolated ? 'isolated' : 'shared')}
+              onClick={contextMode.onToggle}
+              aria-label={isIsolated ? '当前为独立盲测模式，点击切回共享' : '当前为共享上下文模式，点击切为独立盲测'}
+            >
+              {isIsolated ? <EyeOff size={13} /> : <Layers size={13} />}
+              <span>{isIsolated ? '独立' : '共享'}</span>
+            </button>
+          </Tip>
+        )}
       </div>
 
       <div className="toolbar-right">
@@ -161,14 +183,6 @@ export function ComposerToolbar({
               <Sparkles size={12} />
               <span><em className="skills-word">Skills </em>{skills.count}</span>
             </button>
-          </Tip>
-        )}
-
-        {batch.targets.length > 1 && (
-          <Tip content={'将同时发送给：' + batch.targets.join('、')}>
-            <span className="batch-pill">
-              {batch.isAll ? `@all · ${batch.targets.length}` : `群发 · ${batch.targets.length}`}
-            </span>
           </Tip>
         )}
 
