@@ -6846,3 +6846,421 @@ main {
 .preview-diff-row.del .preview-diff-sign {
   color: var(--danger);
 }
+
+
+/* ============================================================================
+ * Atelier Design System Overhaul (Original Craftsmanship Theme)
+ * Canvas-in-Shell architecture, quiet editorial transcript, unified porcelain
+ * composer, tactile micro-interactions, and high-contrast monochrome anchors.
+ * ============================================================================ */
+
+html, body, #root {
+  letter-spacing: -0.008em;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+/* === 1. Canvas-in-Shell Window Architecture === */
+.app-frame {
+  background: var(--bg-shell);
+}
+
+.app-frame > .shell {
+  padding: 6px 6px 6px 0;
+  gap: 6px;
+  background: transparent;
+}
+
+aside {
+  padding: 36px 10px 10px;
+  background: transparent;
+}
+
+main {
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  background: var(--bg-main);
+  box-shadow: var(--shadow-canvas);
+}
+
+.preview-drawer,
+.file-drawer {
+  border-radius: 12px;
+  border: 1px solid var(--border-subtle) !important;
+  box-shadow: var(--shadow-canvas);
+  background: var(--bg-main);
+  overflow: hidden;
+}
+
+/* === 2. Elevated Card Selection in Sidebar === */
+.sidebar-top {
+  padding: 0 6px 10px;
+}
+
+.brand {
+  font-size: 14.5px;
+  font-weight: 640;
+  letter-spacing: -0.025em;
+  color: var(--text-primary);
+}
+
+.sidebar-search-btn {
+  background: rgba(255, 255, 255, 0.62);
+  border-color: var(--border-subtle);
+  box-shadow: 0 1px 2px rgba(20, 18, 14, 0.03);
+}
+
+:root[data-theme="dark"] .sidebar-search-btn {
+  background: rgba(255, 255, 255, 0.045);
+  box-shadow: none;
+}
+
+.sidebar-search-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.navrow {
+  border-radius: 8px;
+  min-height: 30px;
+}
+
+.navrow.active {
+  background: var(--bg-active);
+  box-shadow: var(--shadow-card-active);
+}
+
+.navrow.active .roomlink {
+  color: var(--text-primary);
+  font-weight: 560;
+}
+
+.project {
+  font-size: 13px;
+  font-weight: 520;
+  color: var(--text-secondary);
+}
+
+.navrow.projectrow.current .project {
+  color: var(--text-primary);
+}
+
+.roomlink {
+  font-size: 12.75px;
+  color: var(--text-secondary);
+}
+
+/* === 3. Quiet Frosted Header === */
+.chathead {
+  height: 46px;
+  padding: 0 16px;
+  background: color-mix(in srgb, var(--bg-main) 86%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.head-title strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.head-proj {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.head-proj:hover {
+  color: var(--text-primary);
+}
+
+/* === 4. Editorial Message Flow (Zero Vertical Rail, Quiet Metadata) === */
+.transcript {
+  padding: 28px 0 36px;
+}
+
+.msg-user-row {
+  margin-bottom: 22px;
+}
+
+.mine {
+  padding: 10px 15px;
+  border-radius: 16px 16px 4px 16px;
+  background: var(--bg-user-bubble);
+  border: 1px solid transparent;
+  font-size: 14px;
+  line-height: 1.65;
+  letter-spacing: -0.006em;
+}
+
+.msg-agent,
+.msg-agent.codex,
+.msg-agent.claude,
+.msg-agent.antigravity,
+.msg-agent.agent-tinted {
+  border-left: none !important;
+  padding-left: 0 !important;
+  gap: 12px;
+  margin-bottom: 30px;
+}
+
+.msg-avatar,
+.msg-agent.codex .msg-avatar,
+.msg-agent.claude .msg-avatar,
+.msg-agent.antigravity .msg-avatar,
+.msg-agent.agent-tinted .msg-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--bg-elevated) !important;
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 1px 2px rgba(20, 18, 14, 0.05);
+  margin-top: 0;
+}
+
+.msg-avatar .agent-icon {
+  width: 16px !important;
+  height: 16px !important;
+}
+
+.msg-head {
+  gap: 7px;
+  min-height: 24px;
+  margin-bottom: 6px;
+}
+
+.msg-author {
+  font-size: 13.5px;
+  font-weight: 620;
+  letter-spacing: -0.014em;
+  color: var(--text-primary);
+}
+
+.msg-head time {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+/* Progressive disclosure: secondary engineering telemetry recedes until hovered */
+.msg-head > .msg-meta,
+.msg-head > .ctx-inline {
+  opacity: 0.48;
+  transition: opacity 0.16s ease;
+}
+
+.msg-agent:hover .msg-head > .msg-meta,
+.msg-agent:focus-within .msg-head > .msg-meta,
+.msg-agent:hover .msg-head > .ctx-inline,
+.msg-agent:focus-within .msg-head > .ctx-inline,
+.msg-agent.running .msg-head > .ctx-inline {
+  opacity: 1;
+}
+
+.msg-stop-btn {
+  background: transparent;
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 11px;
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.msg-stop-btn:hover {
+  background: var(--danger-soft);
+  border-color: transparent;
+  color: var(--danger);
+}
+
+/* Editorial Markdown Typography */
+.markdown {
+  font-size: 14.25px;
+  line-height: 1.72;
+  letter-spacing: -0.006em;
+  color: var(--text-primary);
+}
+
+.markdown p {
+  margin: 0 0 11px;
+}
+
+.markdown p:last-child {
+  margin-bottom: 0;
+}
+
+.markdown h1, .markdown h2, .markdown h3 {
+  letter-spacing: -0.02em;
+  font-weight: 640;
+}
+
+.markdown pre,
+.code-block {
+  border-radius: 10px;
+  border-color: var(--border-subtle);
+}
+
+/* === 5. Unified Porcelain Floating Composer === */
+.composer-wrap {
+  padding: 4px var(--chat-gutter) 16px;
+  background: linear-gradient(to bottom, transparent, var(--bg-main) 26%);
+}
+
+.composer {
+  border-radius: 18px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-composer);
+  padding: 12px 14px 10px;
+}
+
+/* Remove harsh colored left rail & yellow focus halo */
+.composer::before,
+.composer.mode-workspace::before,
+.composer.mode-full::before {
+  display: none !important;
+}
+
+.composer.write-mode,
+.composer.mode-workspace,
+.composer.mode-full {
+  border-color: var(--border-strong);
+}
+
+.composer:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: var(--shadow-composer), 0 0 0 3px var(--accent-soft);
+}
+
+.composer textarea {
+  font-size: 14px;
+  line-height: 1.58;
+  padding: 2px 8px 10px 2px;
+}
+
+/* Unified surface: no hard horizontal divider splitting input and toolbar */
+.toolbar {
+  border-top: none;
+  padding-top: 2px;
+  gap: 4px;
+}
+
+.send {
+  width: 31px;
+  height: 31px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  transition: background 0.14s ease, color 0.14s ease, transform 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.send.ready,
+.send.resume {
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: 0 1px 2px rgba(20, 18, 14, 0.18);
+}
+
+.send.ready:hover,
+.send.resume:hover {
+  background: var(--accent-hover);
+  transform: translateY(-0.5px);
+}
+
+.send:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.send.stop {
+  background: var(--danger);
+  color: #ffffff;
+}
+
+.send.stop:hover {
+  filter: brightness(0.94);
+}
+
+/* === 6. Quiet Bottom Statusbar Blended with Shell === */
+.bottom-statusbar {
+  height: 26px;
+  background: transparent;
+  border-top: none;
+  padding: 0 14px 2px;
+}
+
+/* === 7. Refined Welcome Empty State === */
+.welcome {
+  max-width: 620px;
+}
+
+.welcome .symbol {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-canvas);
+  color: var(--text-primary);
+}
+
+.welcome h1 {
+  font-size: 21px;
+  font-weight: 640;
+  letter-spacing: -0.028em;
+  color: var(--text-primary);
+}
+
+.quick-agent-card,
+.starter-card {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  box-shadow: 0 1px 2px rgba(20, 18, 14, 0.03);
+  transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1), border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.quick-agent-card:hover,
+.starter-card:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+  box-shadow: 0 4px 12px -4px rgba(20, 18, 14, 0.08);
+  transform: translateY(-1px);
+}
+
+.quick-agent-card.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* === 8. Tactile Micro-Motion === */
+@keyframes atelier-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.quick-jump-panel,
+.room-find-bar,
+.mention-menu {
+  animation: atelier-pop-in 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.icon-btn:active:not(:disabled),
+.toolbar .tool-chip:active:not(:disabled),
+.preview-notes-btn:active:not(:disabled),
+.inline-note-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quick-jump-panel,
+  .room-find-bar,
+  .mention-menu {
+    animation: none;
+  }
+}
