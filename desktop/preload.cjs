@@ -2,9 +2,9 @@ const { contextBridge, ipcRenderer } = require('electron')
 const api = {}
 for (const key of [
   'tree', 'messages', 'messagesDelta', 'syncRoom', 'add', 'room', 'renameProject', 'renameRoom', 'externalSessions', 'searchCodexSessions', 'importSharedChat', 'importSession',
-  'send', 'stop', 'remove',
+  'send', 'resume', 'stop', 'remove',
   'cachedModels', 'models', 'clients', 'ccSwitch', 'updates', 'upgrade', 'openExternal', 'openPath', 'revealPath', 'resolvePath', 'copyImage', 'copyText',
-  'volcQuota', 'volcLogin', 'agentQuota', 'agentQuotaCached', 'contextUsage', 'files', 'gitStatus', 'previewFile', 'agentSkills',
+  'volcQuota', 'volcLogin', 'agentQuota', 'agentQuotaCached', 'contextUsage', 'files', 'gitStatus', 'fileDiff', 'previewFile', 'agentSkills',
   'respondInteraction', 'focusAntigravity', 'setTheme', 'getProxyConfig', 'setProxyConfig'
 ]) {
   api[key] = (...args) => ipcRenderer.invoke(key, ...args)

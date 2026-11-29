@@ -1,8 +1,9 @@
 import React, { createContext, useContext, useEffect, useState } from 'react'
-import { Check, ChevronRight, ExternalLink, Images, ShieldAlert } from 'lucide-react'
+import { Check, ChevronRight, ExternalLink, FileCode2, Images, ShieldAlert } from 'lucide-react'
 import { cleanError } from './errors'
 import { LocalImageThumb, type LightboxImageItem } from './ImageLightbox'
 import { shortenPathsInText } from './filePresentation'
+import { extractTurnEditedFiles } from './diffTools'
 
 /** Project root of the current room, used to show step paths relative to it. */
 export const ProjectDirContext = createContext<string>('')
@@ -330,10 +331,8 @@ export function ExecutionTimeline({
         ) : (
           <div className={'step-row ' + (connected ? 'done' : 'info') + ' info live-progress-row'}>
             <button type="button" className="step-row-head" disabled>
-              <span className={'step-dot ' + (connected ? 'done' : 'running')}>
-                {connected ? '✓' : <span className="pulse-dot mini" />}
-              </span>
-              <span className="step-title">
+              <span className="live-spinner" aria-hidden="true" />
+              <span className="step-title shimmer-text">
                 {connected ? '已连接客户端，模型思考中…' : '正在准备上下文并连接客户端…'}
               </span>
             </button>
@@ -453,6 +452,53 @@ export function InlineStepGroup({
         </div>
       </details>
       <StepImageGallery steps={steps} roomId={roomId} onOpenLightbox={onOpenLightbox} onFileContextMenu={onFileContextMenu} />
+    </div>
+  )
+}
+
+/** Orca-style compact rollup of files edited during this agent turn; clicking opens the side preview/Diff panel. */
+export function TurnChangedFilesBar({
+  steps,
+  projectDir,
+  onOpenFile
+}: {
+  steps: StepBlock[]
+  projectDir?: string
+  onOpenFile?: (targetPath: string) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const files = extractTurnEditedFiles(steps, projectDir)
+  if (!files.length) return null
+
+  return (
+    <div className="turn-files-rollup">
+      <button
+        type="button"
+        className="turn-files-head"
+        aria-expanded={open}
+        onClick={() => setOpen(v => !v)}
+      >
+        <ChevronRight size={12} className={'step-caret ' + (open ? 'open' : '')} />
+        <FileCode2 size={13} className="turn-files-ico" />
+        <span>本轮修改了 {files.length} 个文件</span>
+      </button>
+      {open && (
+        <div className="turn-files-list">
+          {files.map(f => (
+            <button
+              key={f.path}
+              type="button"
+              className="turn-file-row"
+              title={`点击预览并查看 ${f.path} 的 Diff`}
+              onClick={() => onOpenFile?.(f.path)}
+            >
+              <span className="turn-file-name">{f.name}</span>
+              {f.dir && <span className="turn-file-dir">{f.dir}</span>}
+              {f.edits > 1 && <span className="turn-file-count">×{f.edits}</span>}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

@@ -321,3 +321,42 @@ export function extractStepImages(steps: StepBlock[]): Array<{ path: string; nam
   }
   return out
 }
+
+export type PendingInteractionItem = {
+  key: string
+  msgId: string
+  agent: string
+  stepId: string
+  stepTitle: string
+  interaction: StepInteraction
+}
+
+/**
+ * Collects all currently waiting agent interactions in the room so they can be surfaced
+ * in a fixed dock above the composer without scrolling through the transcript.
+ */
+export function collectPendingInteractions(
+  messages: readonly { id: string; author: string; status: string; log: string }[]
+): PendingInteractionItem[] {
+  const out: PendingInteractionItem[] = []
+  const seen = new Set<string>()
+  for (const m of messages) {
+    if (m.author === '我' || m.status !== '执行中' || !m.log) continue
+    const { steps } = parseStepsWithMeta(m.log, false)
+    for (const step of steps) {
+      if (step.status !== 'waiting' || !step.interaction) continue
+      const key = `${m.id}:${step.id}:${step.interaction.cascadeId}:${step.interaction.stepIndex}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({
+        key,
+        msgId: m.id,
+        agent: m.author,
+        stepId: step.id,
+        stepTitle: step.title,
+        interaction: step.interaction
+      })
+    }
+  }
+  return out
+}

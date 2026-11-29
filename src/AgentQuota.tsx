@@ -77,8 +77,14 @@ function ProviderCard({ q, mode, expanded, onToggle, loading }: {
   )
 }
 
-/** Sidebar status row with Codex / Antigravity quota; click for the condensed panel. */
-export function AgentQuota({ enabled }: { enabled: Record<Provider, boolean> }) {
+/** Bottom status bar (or sidebar) quota strip with thin progress bars; click for the detailed popover. */
+export function AgentQuota({
+  enabled,
+  variant = 'statusbar'
+}: {
+  enabled: Record<Provider, boolean>
+  variant?: 'sidebar' | 'statusbar'
+}) {
   const [quotas, setQuotas] = useState<Partial<Record<Provider, ProviderQuota>>>({})
   const [loading, setLoading] = useState<Partial<Record<Provider, boolean>>>({})
   const [open, setOpen] = useState(false)
@@ -125,19 +131,41 @@ export function AgentQuota({ enabled }: { enabled: Record<Provider, boolean> }) 
   const credits = quotas.Codex?.state === 'ready' ? quotas.Codex.resetCredits || 0 : 0
 
   return (
-    <div className="quota-bar">
+    <div className={'quota-bar' + (variant === 'statusbar' ? ' statusbar' : '')}>
       <Popover.Root open={open} onOpenChange={next => { setOpen(next); if (next) load(false) }}>
         <Popover.Trigger>
           <button type="button" className="quota-bar-btn" aria-label="查看 Agent 额度">
-            <span className="quota-bar-label">{mode === 'remaining' ? '剩余' : '已用'}</span>
+            {variant !== 'statusbar' && <span className="quota-bar-label">{mode === 'remaining' ? '剩余' : '已用'}</span>}
             {providers.map(p => {
               const q = quotas[p]
               const tight = q?.state === 'ready' ? tightestBucket(q) : null
+              const allBuckets = q?.state === 'ready'
+                ? q.groups.flatMap(g => g.buckets)
+                : []
+              const summaryBuckets = allBuckets.length > 0 ? allBuckets.slice(0, 2) : (tight ? [tight.bucket] : [])
+              const primaryBucket = tight?.bucket || summaryBuckets[0]
+              const barPct = primaryBucket ? Math.max(2, shown(primaryBucket, mode)) : 0
               return (
-                <span key={p} className={'quota-bar-item ' + (tight ? tone(tight.bucket) : 'muted')}>
+                <span key={p} className={'quota-bar-item ' + (primaryBucket ? tone(primaryBucket) : 'muted')}>
                   <AgentIcon name={p} size={12} />
-                  <b>{tight ? shown(tight.bucket, mode) + '%' : q ? '—' : '…'}</b>
-                  {tight?.bucket.resetsAt ? <span className="quota-bar-reset">{formatResetCompact(tight.bucket.resetsAt)}</span> : null}
+                  {variant === 'statusbar' && primaryBucket && (
+                    <span className={'quota-mini-track ' + tone(primaryBucket)} aria-hidden="true">
+                      <i style={{ width: barPct + '%' }} />
+                    </span>
+                  )}
+                  {summaryBuckets.length > 0 ? (
+                    <span className="quota-bar-windows">
+                      {summaryBuckets.map((b, idx) => (
+                        <span key={b.id || idx} className="quota-bar-win">
+                          {idx > 0 && <span className="quota-bar-sep">·</span>}
+                          <b>{shown(b, mode)}%</b>
+                          {b.resetsAt ? <span className="quota-bar-reset">{formatResetCompact(b.resetsAt)}</span> : null}
+                        </span>
+                      ))}
+                    </span>
+                  ) : (
+                    <b>{q ? '—' : '…'}</b>
+                  )}
                 </span>
               )
             })}

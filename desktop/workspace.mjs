@@ -352,6 +352,60 @@ export async function getGitStatus(rootDir) {
   }
 }
 
+const MAX_DIFF_BYTES = 256 * 1024
+
+/** Returns git unified diff for a file inside `rootDir` (including synthetic add-diff for untracked text files). */
+export async function getFileDiff(rootDir, filePath) {
+  if (!rootDir || !filePath || !existsSync(rootDir)) {
+    return { hasDiff: false, isUntracked: false, rawDiff: '' }
+  }
+  const resolved = resolveLocalFilePath(rootDir, filePath)
+  if (!resolved || isSensitivePath(resolved)) {
+    return { hasDiff: false, isUntracked: false, rawDiff: '' }
+  }
+  let rootReal = rootDir
+  let targetReal = resolved
+  try { rootReal = realpathSync(rootDir) } catch {}
+  try { targetReal = realpathSync(resolved) } catch {}
+  const rel = path.relative(rootReal, targetReal).replace(/\\/g, '/')
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return { hasDiff: false, isUntracked: false, rawDiff: '' }
+  }
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-C', rootReal, '-c', 'core.quotepath=false', 'diff', 'HEAD', '--unified=3', '--', rel],
+      { timeout: 3000, maxBuffer: 2 * 1024 * 1024 }
+    )
+    if (stdout && stdout.trim()) {
+      const capped = stdout.length > MAX_DIFF_BYTES ? stdout.slice(0, MAX_DIFF_BYTES) : stdout
+      return { hasDiff: true, isUntracked: false, rawDiff: capped }
+    }
+    // Check if the file is untracked; if so, render its lines as a clean all-added diff.
+    const { stdout: stOut } = await execFileAsync(
+      'git',
+      ['-C', rootReal, 'status', '--porcelain', '--', rel],
+      { timeout: 1500 }
+    )
+    if (stOut.startsWith('??') && existsSync(targetReal)) {
+      const st = statSync(targetReal)
+      if (st.isFile() && st.size > 0 && st.size <= MAX_DIFF_BYTES) {
+        const buf = readHead(targetReal, MAX_DIFF_BYTES)
+        if (!buf.includes(0)) {
+          const lines = buf.toString('utf8').replace(/\r\n/g, '\n').split('\n')
+          const body = lines.map(l => '+' + l).join('\n')
+          return {
+            hasDiff: true,
+            isUntracked: true,
+            rawDiff: `@@ -0,0 +1,${lines.length} @@ (新文件)\n${body}`
+          }
+        }
+      }
+    }
+  } catch {}
+  return { hasDiff: false, isUntracked: false, rawDiff: '' }
+}
+
 function parseSkillMeta(skillMdPath, fallbackName) {
   try {
     const raw = readFileSync(skillMdPath, 'utf8').slice(0, 4096)
@@ -421,12 +475,30 @@ function scanAntigravityPlugins() {
   return items
 }
 
+const ANTIGRAVITY_BUILTIN_SLASH_COMMANDS = [
+  { id: 'slash:compact', name: 'compact', kind: 'slash', source: '内置命令', description: '立即压缩并总结当前会话历史，释放上下文窗口 (Compact conversation)', path: '' },
+  { id: 'slash:plan', name: 'plan', kind: 'slash', source: '内置命令', description: '执行前先深度调研并制定实施方案供确认', path: '' },
+  { id: 'slash:boost', name: 'boost', kind: 'slash', source: '内置命令', description: '启用 Boost 多子代理深度协同编排复杂任务', path: '' },
+  { id: 'slash:goal', name: 'goal', kind: 'slash', source: '内置命令', description: '长时自主持续执行，直到目标彻底达成', path: '' },
+  { id: 'slash:grill-me', name: 'grill-me', kind: 'slash', source: '内置命令', description: '通过逐项提问对齐需求细节与设计决策', path: '' },
+  { id: 'slash:teamwork', name: 'teamwork', kind: 'slash', source: '内置命令', description: '拉起多 Agent 自治团队协作处理大型项目', path: '' },
+  { id: 'slash:browser', name: 'browser', kind: 'slash', source: '内置命令', description: '调用内置浏览器子代理完成网页浏览与交互', path: '' },
+  { id: 'slash:learn', name: 'learn', kind: 'slash', source: '内置命令', description: '复盘近期对话与纠偏经验，沉淀为可复用 Skill 或 Rule', path: '' },
+  { id: 'slash:schedule', name: 'schedule', kind: 'slash', source: '内置命令', description: '创建定时或周期性执行的任务计划', path: '' }
+]
+
 function dedupSkills(lists) {
   const seen = new Map()
   for (const item of lists.flat()) {
     if (!seen.has(item.name)) seen.set(item.name, item)
   }
-  return [...seen.values()].sort((a, b) => a.name.localeCompare(b.name))
+  return [...seen.values()].sort((a, b) => {
+    const aSlash = a.kind === 'slash' ? 0 : 1
+    const bSlash = b.kind === 'slash' ? 0 : 1
+    if (aSlash !== bSlash) return aSlash - bSlash
+    if (aSlash === 0) return 0
+    return a.name.localeCompare(b.name)
+  })
 }
 
 export function listAgentSkills(projectDir = '') {
@@ -447,6 +519,7 @@ export function listAgentSkills(projectDir = '') {
       scanSkillsDir(path.join(home, '.claude', 'commands'), 'Claude命令')
     ]),
     Antigravity: dedupSkills([
+      ANTIGRAVITY_BUILTIN_SLASH_COMMANDS,
       proj ? scanSkillsDir(path.join(proj, '.agent', 'skills'), '项目') : [],
       scanSkillsDir(path.join(home, '.gemini', 'antigravity', 'skills'), 'Antigravity'),
       scanSkillsDir(path.join(home, '.gemini', 'antigravity', 'builtin', 'skills'), '内置'),

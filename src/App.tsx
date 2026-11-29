@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  Folder, FolderPlus, FolderOpen, MessageSquare, Plus, ArrowUp, Square,
+  Folder, FolderPlus, FolderOpen, MessageSquare, Plus, Square, Search,
   PanelLeft, Compass, Copy, Check,
   RotateCcw, Sparkles, ChevronRight, ChevronDown, ChevronUp, X, Hash, Users, FileText, UserPlus, ExternalLink, Sun, Moon, Pencil, Eye, FolderSearch, Image as ImageIcon
 } from 'lucide-react'
@@ -20,13 +20,22 @@ import { FilePreviewPanel } from './FilePreviewPanel'
 import { ImageLightbox, copyImageToClipboard, loadLocalImage, type LightboxImageItem } from './ImageLightbox'
 import { ImportSessionModal, type ExternalSessionItem } from './ImportSessionModal'
 import { OverlayScrollbar, ScrollArea } from './OverlayScrollbar'
-import { ExecutionTimeline, InlineStepGroup, ProjectDirContext, buildTimelineSegments, formatDuration, parseStepsWithMeta } from './ExecutionTimeline'
+import { ExecutionTimeline, InlineStepGroup, TurnChangedFilesBar, ProjectDirContext, buildTimelineSegments, formatDuration, parseStepsWithMeta } from './ExecutionTimeline'
 import { ChatHeader } from './ChatHeader'
 import { Tip } from './Tip'
 import { AgentQuota } from './AgentQuota'
 import { ContextInline } from './ContextMeter'
 import type { ContextUsage, ProviderQuota } from './usageFormat'
 import { ComposerToolbar, type AccessMode } from './ComposerToolbar'
+import { findResumableTargets, resolveComposerButtonMode, shouldStopOnEscape } from './composerAction'
+import { collectPendingInteractions } from './steps'
+import { ApprovalDock } from './ApprovalDock'
+import { SelectionQuotePopover } from './SelectionQuotePopover'
+import { appendQuotedToDraft, formatQuotedSnippet } from './quoteNotes'
+import { findRoomMessageMatches } from './searchTools'
+import { RoomFindBar } from './RoomFindBar'
+import { QuickJumpModal } from './QuickJumpModal'
+import { formatCompactTimeAgo } from './diffTools'
 import { cleanError } from './errors'
 import { loadJson } from './storage'
 import { useAgentPrefs, type AgentPrefs } from './useAgentPrefs'
@@ -38,7 +47,7 @@ import './style.css'
 import { writeClipboardText } from './clipboard'
 
 type Project = { id: string; name: string; dir: string }
-type Room = { id: string; project: string; title: string; title_locked?: number; title_auto?: number }
+type Room = { id: string; project: string; title: string; title_locked?: number; title_auto?: number; last_time?: number; last_agent?: string }
 type Msg = { id: string; author: string; body: string; log: string; status: string; time: number; duration?: number; attachments?: string; session?: string }
 type ImageDraft = { id: string; name: string; dataUrl: string; isImage: boolean }
 type RunningJob = { room: string; agent: Agent; startedAt?: number; lastActivityAt?: number }
@@ -49,7 +58,7 @@ const isJobStalled = (j: RunningJob, now: number) => {
 }
 type SessionBinding = { room: string; agent: string; native?: string }
 type Tree = { projects: Project[]; rooms: Room[]; agents: Record<Agent, boolean>; running?: RunningJob[]; sessions?: SessionBinding[] }
-type SkillEntry = { id: string; name: string; description: string; source: string; path: string }
+type SkillEntry = { id: string; name: string; description: string; source: string; path: string; kind?: 'slash' | 'skill' }
 declare global {
   interface Window {
     hive: {
@@ -74,6 +83,7 @@ declare global {
       ccSwitch(): Promise<CCSwitchSummary>
       files(roomId: string, relDir?: string): Promise<FileEntry[]>
       gitStatus(roomId: string): Promise<GitStatusResult>
+      fileDiff(roomId: string, filePath: string): Promise<{ hasDiff: boolean; isUntracked: boolean; rawDiff: string }>
       previewFile(roomId: string, filePath: string): Promise<PreviewResult>
       agentSkills(roomId?: string): Promise<Record<Agent, SkillEntry[]>>
       updates(): Promise<ClientInfo[]>
@@ -83,6 +93,7 @@ declare global {
       models(agent: Agent): Promise<ModelOption[]>
       remove(kind: string, id: string): Promise<Pick<Tree, 'rooms' | 'projects'>>
       send(id: string, text: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents?: Agent | Agent[] | 'all', images?: { name: string; dataUrl: string }[]): Promise<void>
+      resume(id: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents: Agent | Agent[]): Promise<void>
       stop(id: string, agent?: Agent): Promise<void>
       openExternal(url: string): Promise<void>
       openPath(filePath: string, roomId?: string): Promise<boolean>
@@ -476,7 +487,7 @@ function RunningStatusPill({ startTime, lastActivityAt, hasWaiting }: { startTim
 }
 
 const AgentMessage = React.memo(function AgentMessage({
-  m, roomId, projectDir, isLatest, ctx, lastActivityAt, fallbackSession, onStop, onRetry, onContinue, onPreviewFile, onOpenLightbox, onFileContextMenu
+  m, roomId, projectDir, isLatest, ctx, lastActivityAt, fallbackSession, onStop, onRetry, onPreviewFile, onOpenLightbox, onFileContextMenu
 }: {
   m: Msg
   /** the room's current native session for this agent, for replies saved before messages carried one */
@@ -490,7 +501,6 @@ const AgentMessage = React.memo(function AgentMessage({
   isLatest?: boolean
   onStop: (agent: Agent) => void
   onRetry: (agent: Agent, msgId: string) => void
-  onContinue: (agent: Agent) => void
   onPreviewFile: (targetPath: string) => void
   onOpenLightbox: (items: LightboxImageItem[], index: number) => void
   onFileContextMenu: (e: React.MouseEvent, absPath: string, allowPreview?: boolean) => void
@@ -647,7 +657,6 @@ const AgentMessage = React.memo(function AgentMessage({
             {!m.body.trim() && !isRunning && agent && (
               <div className="incomplete-bar">
                 <span>未返回正文内容</span>
-                <button type="button" onClick={() => onContinue(agent)}><ArrowUp size={12} /> 继续</button>
                 <button type="button" onClick={() => onRetry(agent, m.id)}><RotateCcw size={12} /> 重试</button>
               </div>
             )}
@@ -692,16 +701,26 @@ const AgentMessage = React.memo(function AgentMessage({
               </div>
             ) : (
               isRunning ? (
-                <div className="typing-skeleton"><span /><span /><span /></div>
+                <div className="typing-live-line">
+                  <span className="live-spinner" aria-hidden="true" />
+                  <span className="shimmer-text">思考中…</span>
+                </div>
               ) : agent && (
                 <div className="incomplete-bar">
                   <span>未返回正文内容</span>
-                  <button type="button" onClick={() => onContinue(agent)}><ArrowUp size={12} /> 继续</button>
                   <button type="button" onClick={() => onRetry(agent, m.id)}><RotateCcw size={12} /> 重试</button>
                 </div>
               )
             )}
           </>
+        )}
+
+        {!isRunning && steps.length > 0 && (
+          <TurnChangedFilesBar
+            steps={steps}
+            projectDir={projectDir}
+            onOpenFile={onPreviewFile}
+          />
         )}
 
         {!isRunning && (m.body || (isIncomplete && agent)) && (
@@ -713,16 +732,10 @@ const AgentMessage = React.memo(function AgentMessage({
               </button>
             )}
             {isIncomplete && agent && (
-              <>
-                <button type="button" onClick={() => onContinue(agent)} title="恢复会话继续执行">
-                  <ArrowUp size={13} />
-                  <span>继续</span>
-                </button>
-                <button type="button" onClick={() => onRetry(agent, m.id)} title="重新执行该任务">
-                  <RotateCcw size={13} />
-                  <span>重试</span>
-                </button>
-              </>
+              <button type="button" onClick={() => onRetry(agent, m.id)} title="重新执行该任务">
+                <RotateCcw size={13} />
+                <span>重试</span>
+              </button>
             )}
           </div>
         )}
@@ -792,6 +805,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [roomMembersMap, setRoomMembersMap] = useState<Record<string, Agent[]>>(() => loadJson('ominihive:room-members', {}))
   const [membersOpen, setMembersOpen] = useState(false)
   const [syncing, setSyncing] = useState(false)
+  const [findOpen, setFindOpen] = useState(false)
+  const [findQuery, setFindQuery] = useState('')
+  const [findIdx, setFindIdx] = useState(0)
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false)
   // auto-sends each room's head once its target agents are idle (dispatchPayload is hoisted)
   const sendQueue = useSendQueue<Agent>(tree?.running, item => dispatchPayload({ ...item, restoreOnFail: false }))
   const queuedByRoom = sendQueue.queuedByRoom
@@ -984,6 +1001,21 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   ])
   const anyBusy = busyAgents.size > 0
   const targetBusy = activeTargets.some(a => busyAgents.has(a))
+  const freshAgents = new Set<Agent>(
+    activeTargets.filter(a => Boolean(freshSessions[room + ':' + a]))
+  )
+  const roomQueue = room ? (queuedByRoom[room] || []) : []
+  const resumableTargets = findResumableTargets(roomMessages, activeTargets, busyAgents, freshAgents, roomQueue)
+  const hasDraft = Boolean(input.trim() || images.length)
+  const composerButtonMode = resolveComposerButtonMode({
+    targetBusy,
+    hasDraft,
+    resumableCount: resumableTargets.length
+  })
+  const pendingInteractions = useMemo(() => collectPendingInteractions(roomMessages), [roomMessages])
+  const findMatches = useMemo(() => (findOpen ? findRoomMessageMatches(roomMessages, findQuery) : []), [findOpen, roomMessages, findQuery])
+  const findMatchSet = useMemo(() => new Set(findMatches), [findMatches])
+  const activeFindMsgId = findMatches.length > 0 ? findMatches[Math.min(findIdx, findMatches.length - 1)] : ''
 
   const mentionOptions: Array<{ id: 'all' | Agent; label: string; desc: string; invite?: boolean }> = (() => {
     const q = mention?.query || ''
@@ -1152,7 +1184,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       searchTitle: s.name,
       searchDesc: s.description || '',
       desc: s.source + (s.description ? ' · ' + s.description : ''),
-      text: agent === 'Antigravity' ? `请加载并使用技能 ${s.name}：\n` : `$${s.name} `
+      text: s.kind === 'slash'
+        ? `/${s.name} `
+        : (agent === 'Antigravity' ? `请加载并使用技能 ${s.name}：\n` : `$${s.name} `)
     })),
     ...(ccSwitch?.prompts || []).map(p => ({
       id: 'p:' + p.id,
@@ -1243,9 +1277,22 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     localStorage.setItem('room', room)
     setMention(null)
     setSlash(null)
+    setFindOpen(false)
+    setFindQuery('')
+    setFindIdx(0)
     setError('')
     scrollToBottomPending.current = true
   }, [room])
+
+  useEffect(() => {
+    setFindIdx(0)
+  }, [findQuery])
+
+  useEffect(() => {
+    if (!findOpen || !activeFindMsgId || !scroll.current) return
+    const targetEl = scroll.current.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(activeFindMsgId)}"]`)
+    targetEl?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [findOpen, activeFindMsgId, findIdx])
 
   useEffect(() => {
     if (scrollToBottomPending.current && messagesRoom === room && scroll.current) {
@@ -1254,13 +1301,62 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     }
   }, [messages, messagesRoom, room])
 
+  function stopActiveTargets() {
+    if (!room) return
+    const busySelected = activeTargets.filter(a => busyAgents.has(a))
+    if (busySelected.length === 1) {
+      void api.stop(room, busySelected[0])
+    } else if (busySelected.length > 1) {
+      for (const a of busySelected) void api.stop(room, a)
+    } else if (anyBusy) {
+      void api.stop(room)
+    }
+  }
+
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        const hasBlockingOverlay = Boolean(
+          fileMenu ||
+          lightbox ||
+          membersOpen ||
+          importOpen ||
+          findOpen ||
+          quickJumpOpen ||
+          editingProject ||
+          editingRoom ||
+          mention ||
+          slash ||
+          document.querySelector('[role="dialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]')
+        )
+        if (shouldStopOnEscape({
+          key: e.key,
+          metaKey: e.metaKey,
+          ctrlKey: e.ctrlKey,
+          altKey: e.altKey,
+          shiftKey: e.shiftKey,
+          defaultPrevented: e.defaultPrevented,
+          isComposing: e.isComposing,
+          keyCode: e.keyCode,
+          inChatView: Boolean(room),
+          hasRoom: Boolean(room),
+          canStop: anyBusy,
+          hasBlockingOverlay
+        })) {
+          e.preventDefault()
+          stopActiveTargets()
+        }
+        return
+      }
       if (!e.metaKey || e.ctrlKey || e.altKey) return
-      if (e.key === 'n' || e.key === 'N') { e.preventDefault(); void newRoom() }
+      if (e.key === 'k' || e.key === 'K') { e.preventDefault(); setQuickJumpOpen(v => !v) }
+      else if (e.key === 'f' || e.key === 'F') {
+        if (room) { e.preventDefault(); setFindOpen(true) }
+      }
+      else if (e.key === 'n' || e.key === 'N') { e.preventDefault(); void newRoom() }
       else if (e.key === 'o' || e.key === 'O') { e.preventDefault(); void add() }
       else if (e.key === '/') { e.preventDefault(); setCollapsed(c => !c) }
-      else if (e.key === '.') { e.preventDefault(); if (room && anyBusy) void api.stop(room) }
+      else if (e.key === '.') { e.preventDefault(); if (room && anyBusy) stopActiveTargets() }
       else if (e.key === '1') { e.preventDefault(); updateTargets(['Codex']) }
       else if (e.key === '2') { e.preventDefault(); updateTargets(['Claude']) }
       else if (e.key === '3') { e.preventDefault(); updateTargets(['Antigravity']) }
@@ -1443,8 +1539,6 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     }
   }
 
-  const roomQueue = room ? (queuedByRoom[room] || []) : []
-
   function resolveCurrentDraft() {
     const defaultAttText = images.length && images.every(i => i.isImage) ? '请查看附带的图片' : '请查看附带的文件'
     const raw = input || (images.length ? defaultAttText : '')
@@ -1601,8 +1695,35 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (task) void send('@' + a + ' ' + task, a)
   }
 
-  function handleContinue(a: Agent) {
-    void send('@' + a + ' 请继续完成刚才中断或未完成的任务，并给出完整结果。', a)
+  function insertIntoComposer(snippet: string) {
+    if (!room || !snippet) return
+    setDrafts(prev => ({
+      ...prev,
+      [room]: appendQuotedToDraft(prev[room] || '', snippet)
+    }))
+    requestAnimationFrame(() => {
+      const el = textarea.current
+      if (!el) return
+      el.focus()
+      const end = el.value.length
+      el.setSelectionRange(end, end)
+    })
+  }
+
+  async function handleResume(overrideTargets?: Agent[]) {
+    if (!room) return
+    const list = (overrideTargets && overrideTargets.length ? overrideTargets : resumableTargets)
+      .filter(a => !busyAgents.has(a))
+    if (!list.length) return
+    setError('')
+    setMention(null)
+    setSlash(null)
+    scrollToBottomPending.current = true
+    try {
+      await api.resume(room, agentWrite, buildPrefs(room, list), effort, list)
+    } catch (e) {
+      setError(cleanError(e))
+    }
   }
 
   const hasAnyRunning = Boolean(tree?.running?.length)
@@ -1700,13 +1821,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   }
 
   // AgentMessage is memoized and ignores callback identity, so hand it stable wrappers
-  // that always call the latest handlers (otherwise retry/continue on an old message
+  // that always call the latest handlers (otherwise retry on an old message
   // would send with stale access modes / models captured at that message's last render).
-  const latestHandlers = useRef({ handleRetry, handleContinue, handlePreviewFile, handleOpenLightbox, handleFileContextMenu })
-  latestHandlers.current = { handleRetry, handleContinue, handlePreviewFile, handleOpenLightbox, handleFileContextMenu }
+  const latestHandlers = useRef({ handleRetry, handlePreviewFile, handleOpenLightbox, handleFileContextMenu })
+  latestHandlers.current = { handleRetry, handlePreviewFile, handleOpenLightbox, handleFileContextMenu }
   const messageHandlers = useMemo(() => ({
     onRetry: (a: Agent, msgId: string) => latestHandlers.current.handleRetry(a, msgId),
-    onContinue: (a: Agent) => latestHandlers.current.handleContinue(a),
     onPreviewFile: (targetPath: string) => { void latestHandlers.current.handlePreviewFile(targetPath) },
     onOpenLightbox: (items: LightboxImageItem[], index: number) => latestHandlers.current.handleOpenLightbox(items, index),
     onFileContextMenu: (e: React.MouseEvent, absPath: string, allowPreview = true, extra?: { dataUrl?: string }) => latestHandlers.current.handleFileContextMenu(e, absPath, allowPreview, extra)
@@ -1715,6 +1835,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const missingCount = tree ? agents.filter(a => !tree.agents[a]).length : 0
 
   return (
+    <div className="app-frame">
     <div className="shell">
       {!collapsed && (
         <aside>
@@ -1735,6 +1856,18 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                 </button>
               </Tip>
             </div>
+          </div>
+
+          <div className="sidebar-search-wrap">
+            <button
+              type="button"
+              className="sidebar-search-btn"
+              onClick={() => setQuickJumpOpen(true)}
+            >
+              <Search size={13} />
+              <span>搜索项目或讨论…</span>
+              <kbd>⌘K</kbd>
+            </button>
           </div>
 
           <ScrollArea className="sidebar-scroll" insetTop={4} insetBottom={4}>
@@ -1837,7 +1970,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                                   className="roomlink"
                                   onClick={() => setRoom(r.id)}
                                 >
-                                  <MessageSquare size={13} />
+                                  {r.last_agent && allAgents.includes(r.last_agent as Agent)
+                                    ? <Icon name={r.last_agent} size={13} />
+                                    : <MessageSquare size={13} />}
                                   <TypewriterTitle text={r.title} animate={isAutoTitle(r)} />
                                   <AgentStatusDots
                                     running={roomJobs.map(j => j.agent)}
@@ -1845,6 +1980,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                                     done={roomDoneAgents}
                                     justDone={roomJustDone}
                                   />
+                                  {!roomJobs.length && r.last_time ? (
+                                    <span className="room-age">{formatCompactTimeAgo(r.last_time, stallNow)}</span>
+                                  ) : null}
                                 </button>
                                 <div className="row-actions">
                                   <button
@@ -1871,7 +2009,6 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           </nav>
           </ScrollArea>
 
-          <AgentQuota enabled={{ Codex: enabledAgents.Codex !== false && !!tree?.agents?.Codex, Antigravity: enabledAgents.Antigravity !== false && !!tree?.agents?.Antigravity }} />
           <div className="sidebar-foot">
             <Settings
               missingCount={missingCount}
@@ -1926,6 +2063,16 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         />
 
         <div className="timeline-shell" ref={timelineShellRef}>
+        <RoomFindBar
+          open={findOpen}
+          query={findQuery}
+          matchCount={findMatches.length}
+          activeIndex={findIdx}
+          onQueryChange={setFindQuery}
+          onNext={() => { if (findMatches.length) setFindIdx(i => (i + 1) % findMatches.length) }}
+          onPrev={() => { if (findMatches.length) setFindIdx(i => (i - 1 + findMatches.length) % findMatches.length) }}
+          onClose={() => { setFindOpen(false); setFindQuery(''); setFindIdx(0) }}
+        />
         <div
           className="timeline"
           ref={scroll}
@@ -2011,42 +2158,55 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                   const base = b.agent.split(':')[0]
                   if (b.agent === base || !roomSessions.has(base)) roomSessions.set(base, b.native)
                 }
-                return roomMessages.map(m =>
-                  m.author === '我'
-                    ? (
-                      <UserBubble
-                        key={m.id}
-                        body={m.body}
-                        attachments={m.attachments}
-                        log={m.log}
-                        onPreviewFile={messageHandlers.onPreviewFile}
-                        onOpenLightbox={messageHandlers.onOpenLightbox}
-                        onFileContextMenu={messageHandlers.onFileContextMenu}
-                      />
-                    ) : (
-                      <AgentMessage
-                        key={m.id}
-                        m={m}
-                        roomId={room}
-                        projectDir={project?.dir}
-                        isLatest={m.id === lastAgentMsgId}
-                        ctx={lastByAgent.get(m.author) === m.id ? ctxUsage[m.author] : undefined}
-                        lastActivityAt={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.lastActivityAt : undefined}
-                        onStop={a => void api.stop(room, a)}
-                        onRetry={messageHandlers.onRetry}
-                        onContinue={messageHandlers.onContinue}
-                        fallbackSession={roomSessions.get(m.author)}
-                        onPreviewFile={messageHandlers.onPreviewFile}
-                        onOpenLightbox={messageHandlers.onOpenLightbox}
-                        onFileContextMenu={messageHandlers.onFileContextMenu}
-                      />
-                    )
-                )
+                return roomMessages.map(m => {
+                  const matchCls = activeFindMsgId === m.id
+                    ? 'msg-search-slot search-current'
+                    : findMatchSet.has(m.id)
+                      ? 'msg-search-slot search-match'
+                      : 'msg-search-slot'
+                  return (
+                    <div key={m.id} data-msg-id={m.id} className={matchCls}>
+                      {m.author === '我' ? (
+                        <UserBubble
+                          body={m.body}
+                          attachments={m.attachments}
+                          log={m.log}
+                          onPreviewFile={messageHandlers.onPreviewFile}
+                          onOpenLightbox={messageHandlers.onOpenLightbox}
+                          onFileContextMenu={messageHandlers.onFileContextMenu}
+                        />
+                      ) : (
+                        <AgentMessage
+                          m={m}
+                          roomId={room}
+                          projectDir={project?.dir}
+                          isLatest={m.id === lastAgentMsgId}
+                          ctx={lastByAgent.get(m.author) === m.id ? ctxUsage[m.author] : undefined}
+                          lastActivityAt={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.lastActivityAt : undefined}
+                          onStop={a => void api.stop(room, a)}
+                          onRetry={messageHandlers.onRetry}
+                          fallbackSession={roomSessions.get(m.author)}
+                          onPreviewFile={messageHandlers.onPreviewFile}
+                          onOpenLightbox={messageHandlers.onOpenLightbox}
+                          onFileContextMenu={messageHandlers.onFileContextMenu}
+                        />
+                      )}
+                    </div>
+                  )
+                })
               })()}
             </div>
             </ProjectDirContext.Provider>
           )}
         </div>
+        <SelectionQuotePopover
+          containerRef={scroll}
+          enabled={Boolean(project && roomMessages.length > 0)}
+          onQuote={selected => {
+            const block = formatQuotedSnippet(selected)
+            if (block) insertIntoComposer(block)
+          }}
+        />
         <OverlayScrollbar targetRef={scroll} hoverRef={timelineShellRef} variant="timeline" insetTop={8} insetBottom={8} />
         </div>
 
@@ -2074,10 +2234,16 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                 if (e.dataTransfer.files?.length) void addImageFiles(e.dataTransfer.files)
               }}
             >
+              <ApprovalDock
+                items={pendingInteractions}
+                onRespondInteraction={payload => api.respondInteraction(payload)}
+                onFocusAntigravity={() => api.focusAntigravity()}
+              />
               <SendQueueBar
                 items={roomQueue}
                 onSendNow={q => void interruptAndSend(q)}
                 onWithdraw={q => cancelQueued(q.room, q.id, true)}
+                onEdit={(q, nextRaw) => sendQueue.updateText(q.room, q.id, nextRaw)}
               />
               {images.length > 0 && (
                 <div className="draft-imgs">
@@ -2214,10 +2380,15 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                       return
                     }
                     if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing)) {
-                      e.preventDefault()
                       const chosen = slashOptions[slashIdx] || slashOptions[0]
-                      if (chosen) insertSlash(chosen.text)
-                      return
+                      const typedToken = input.slice(slash.start, slash.end).toLowerCase()
+                      const isExactCompact = e.key === 'Enter' && chosen?.title === 'compact' && typedToken === '/compact' && !input.slice(slash.end).trim()
+                      if (!isExactCompact) {
+                        e.preventDefault()
+                        if (chosen) insertSlash(chosen.text)
+                        return
+                      }
+                      setSlash(null)
                     }
                   }
                   if (!e.nativeEvent.isComposing && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -2261,7 +2432,15 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                       return
                     }
                   }
-                  if (e.key === 'Escape') { setMention(null); setSlash(null); return }
+                  if (e.key === 'Escape') {
+                    if (mention || slash) {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      setMention(null)
+                      setSlash(null)
+                    }
+                    return
+                  }
                   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
                     e.preventDefault()
                     if (targetBusy) void interruptAndSend()
@@ -2338,10 +2517,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                 }}
                 batch={{ targets: activeTargets, isAll: isAllMode }}
                 send={{
-                  showStop: Boolean(targetBusy && !input.trim() && !images.length),
+                  showStop: composerButtonMode === 'stop',
+                  showResume: composerButtonMode === 'resume',
                   targetBusy,
-                  canSend: Boolean(input.trim() || images.length),
-                  onStop: () => void api.stop(room, activeTargets.length === 1 ? agent : undefined),
+                  canSend: hasDraft,
+                  onStop: () => stopActiveTargets(),
+                  onResume: () => void handleResume(),
                   onSend: () => void send(),
                   onQueue: () => enqueueCurrent(),
                   onInterrupt: () => void interruptAndSend()
@@ -2369,10 +2550,13 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           error={previewErr}
           roomId={room}
           projectDir={project?.dir}
+          targetLabel={isAllMode ? '全部 Agent' : activeTargets.join('、')}
           onClose={() => { setPreviewOpen(false); setPreviewData(null); setPreviewErr('') }}
           onPreviewFile={messageHandlers.onPreviewFile}
           onOpenLightbox={messageHandlers.onOpenLightbox}
           onFileContextMenu={messageHandlers.onFileContextMenu}
+          onInsertPrompt={text => insertIntoComposer(text)}
+          onSendPrompt={text => { void send(text, isAllMode ? 'all' : activeTargets) }}
         />
       )}
 
@@ -2450,6 +2634,20 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         </div>
       )}
 
+      <QuickJumpModal
+        open={quickJumpOpen}
+        projects={tree?.projects || []}
+        rooms={tree?.rooms || []}
+        running={tree?.running || []}
+        currentRoomId={room}
+        onSelectRoom={(nextRoomId, nextProjectId) => {
+          setExpandedProjects(prev => ({ ...prev, [nextProjectId]: true }))
+          setRoom(nextRoomId)
+          requestAnimationFrame(() => textarea.current?.focus())
+        }}
+        onClose={() => setQuickJumpOpen(false)}
+      />
+
       {project && (
         <ImportSessionModal
           open={importOpen}
@@ -2462,6 +2660,28 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           }}
         />
       )}
+    </div>
+    <footer className="bottom-statusbar" aria-label="状态与额度栏">
+      <div className="bottom-statusbar-left">
+        <AgentQuota
+          variant="statusbar"
+          enabled={{
+            Codex: enabledAgents.Codex !== false && !!tree?.agents?.Codex,
+            Antigravity: enabledAgents.Antigravity !== false && !!tree?.agents?.Antigravity
+          }}
+        />
+      </div>
+      <div className="bottom-statusbar-right">
+        <button type="button" className="statusbar-hint-btn" onClick={() => setQuickJumpOpen(true)} title="快速切换项目或讨论">
+          <kbd>⌘K</kbd> 快跳
+        </button>
+        {room && (
+          <button type="button" className="statusbar-hint-btn" onClick={() => setFindOpen(true)} title="在当前讨论中搜索">
+            <kbd>⌘F</kbd> 搜索
+          </button>
+        )}
+      </div>
+    </footer>
     </div>
   )
 }

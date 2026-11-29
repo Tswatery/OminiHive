@@ -6,6 +6,18 @@ import { Tip } from './Tip'
 import { ContextChip } from './ContextMeter'
 import type { ContextUsage } from './usageFormat'
 
+/** Rounded play triangle matching Codex Desktop's resume button geometry (optical center). */
+function PlayTriangleIcon({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 20 20" fill="none" aria-hidden="true">
+      <path
+        d="M6 14.7227V5.27693C6 4.29057 7.08894 3.6928 7.9211 4.22235L15.3428 8.94526C16.1147 9.43645 16.1147 10.5632 15.3428 11.0544L7.92109 15.7773C7.08894 16.3069 6 15.7091 6 14.7227Z"
+        fill="currentColor"
+      />
+    </svg>
+  )
+}
+
 export type AccessMode = 'read-only' | 'workspace' | 'full'
 
 const ACCESS_OPTIONS: Array<{
@@ -73,9 +85,12 @@ export type ComposerToolbarProps = {
   send: {
     /** nothing typed and a target is running → the main button stops it */
     showStop: boolean
+    /** nothing typed, idle, and target's latest turn was stopped → play triangle resumes silently */
+    showResume: boolean
     targetBusy: boolean
     canSend: boolean
     onStop: () => void
+    onResume: () => void
     onSend: () => void
     onQueue: () => void
     onInterrupt: () => void
@@ -180,8 +195,17 @@ export function ComposerToolbar({
               </button>
             </Tip>
           </div>
+        ) : send.showResume ? (
+          <button
+            type="button"
+            className="send resume"
+            aria-label="继续"
+            onClick={send.onResume}
+          >
+            <PlayTriangleIcon size={15} />
+          </button>
         ) : (
-          <Tip allowDisabled content={send.showStop ? '停止当前运行 (⌘.)' : '发送 (Enter)'}>
+          <Tip allowDisabled content={send.showStop ? '停止 (Esc)' : '发送 (Enter)'}>
             <button
               type="button"
               className={'send ' + (send.showStop ? 'stop' : '') + (send.canSend ? ' ready' : '')}

@@ -314,3 +314,177 @@ test('remarkHtmlBr renders <br> tags in tables and paragraphs while keeping code
   assert.match(safeCode, /&lt;span&gt;raw&lt;\/span&gt;/)
   assert.doesNotMatch(safeCode, /<br\s*\/>/)
 })
+
+test('composer action state machine: stopped targets become resumable play button and Esc stops once', async () => {
+  const { findResumableTargets, resolveComposerButtonMode, shouldStopOnEscape } = await import('../src/composerAction.ts')
+
+  const msgs = [
+    { author: '我', status: '完成' },
+    { author: 'Claude', status: '已停止' },
+    { author: 'Codex', status: '完成' },
+    { author: 'Antigravity', status: '中断' }
+  ]
+
+  assert.deepEqual(
+    findResumableTargets(msgs, ['Claude'], new Set(), new Set()),
+    ['Claude']
+  )
+  assert.deepEqual(
+    findResumableTargets(msgs, ['Antigravity'], new Set(), new Set()),
+    ['Antigravity']
+  )
+  assert.deepEqual(
+    findResumableTargets(msgs, ['Codex'], new Set(), new Set()),
+    []
+  )
+  // Busy, fresh-session, or queued agents must not show resume
+  assert.deepEqual(findResumableTargets(msgs, ['Claude'], new Set(['Claude']), new Set()), [])
+  assert.deepEqual(findResumableTargets(msgs, ['Claude'], new Set(), new Set(['Claude'])), [])
+  assert.deepEqual(findResumableTargets(msgs, ['Claude'], new Set(), new Set(), [{ targetList: ['Claude'] }]), [])
+  assert.deepEqual(findResumableTargets(msgs, ['Claude', 'Codex'], new Set(), new Set()), ['Claude'])
+
+  // Button mode transitions
+  assert.equal(resolveComposerButtonMode({ targetBusy: true, hasDraft: false, resumableCount: 0 }), 'stop')
+  assert.equal(resolveComposerButtonMode({ targetBusy: true, hasDraft: true, resumableCount: 1 }), 'busy-send')
+  assert.equal(resolveComposerButtonMode({ targetBusy: false, hasDraft: false, resumableCount: 1 }), 'resume')
+  assert.equal(resolveComposerButtonMode({ targetBusy: false, hasDraft: true, resumableCount: 1 }), 'send')
+  assert.equal(resolveComposerButtonMode({ targetBusy: false, hasDraft: false, resumableCount: 0 }), 'send')
+
+  // Single-press Escape stops only when idle of overlays & IME
+  const baseEsc = { key: 'Escape', inChatView: true, hasRoom: true, canStop: true, hasBlockingOverlay: false }
+  assert.equal(shouldStopOnEscape(baseEsc), true)
+  assert.equal(shouldStopOnEscape({ ...baseEsc, key: 'Enter' }), false)
+  assert.equal(shouldStopOnEscape({ ...baseEsc, isComposing: true }), false)
+  assert.equal(shouldStopOnEscape({ ...baseEsc, keyCode: 229 }), false)
+  assert.equal(shouldStopOnEscape({ ...baseEsc, defaultPrevented: true }), false)
+  assert.equal(shouldStopOnEscape({ ...baseEsc, hasBlockingOverlay: true }), false)
+  assert.equal(shouldStopOnEscape({ ...baseEsc, canStop: false }), false)
+  assert.equal(shouldStopOnEscape({ ...baseEsc, metaKey: true }), false)
+})
+
+test('selection quote & inline file notes formatting produce clean actionable prompts', async () => {
+  const { formatQuotedSnippet, appendQuotedToDraft, formatInlineNotesPrompt } = await import('../src/quoteNotes.ts')
+  assert.equal(formatQuotedSnippet('第一行\n\n第二行'), '> 第一行\n>\n> 第二行\n\n')
+  assert.equal(formatQuotedSnippet('const x = 1', 'src/App.tsx'), '> [src/App.tsx]\n> const x = 1\n\n')
+  assert.equal(appendQuotedToDraft('已有草稿', '> 引用\n\n'), '已有草稿\n\n> 引用\n\n')
+  assert.equal(appendQuotedToDraft('', '> 引用\n\n'), '> 引用\n\n')
+
+  const prompt = formatInlineNotesPrompt(
+    '/repo/src/App.tsx',
+    [
+      { id: '2', startLine: 40, endLine: 42, codeSnippet: 'line40\nline41\nline42', comment: '抽成工具函数' },
+      { id: '1', startLine: 10, endLine: 10, codeSnippet: 'const a = 1', comment: '改个清晰命名' }
+    ],
+    '/repo'
+  )
+  assert.match(prompt, /请根据以下文件批注修改 `src\/App\.tsx`/)
+  assert.ok(prompt.indexOf('L10') < prompt.indexOf('L40-L42'), 'notes sorted by line order')
+  assert.match(prompt, /批注：改个清晰命名/)
+  assert.match(prompt, /批注：抽成工具函数/)
+})
+
+test('approval dock extracts only live waiting interactions and deduplicates keys', async () => {
+  const { collectPendingInteractions } = await import('../src/steps.ts')
+  const interact = {
+    provider: 'Codex',
+    cascadeId: 'c1',
+    stepIndex: 0,
+    kind: 'permission',
+    title: 'Codex 请求执行命令',
+    target: 'npm test',
+    options: [{ id: 'accept', label: '允许本次', payload: { decision: 'accept' } }]
+  }
+  const msgs = [
+    { id: 'm1', author: 'Codex', status: '执行中', log: step({ id: 's1', kind: 'cmd', title: 'Bash', status: 'waiting', interaction: interact }) },
+    { id: 'm2', author: 'Claude', status: '完成', log: step({ id: 's2', kind: 'cmd', title: 'Bash', status: 'waiting', interaction: interact }) },
+    { id: 'm3', author: '我', status: '完成', log: '' }
+  ]
+  const items = collectPendingInteractions(msgs)
+  assert.equal(items.length, 1)
+  assert.equal(items[0].agent, 'Codex')
+  assert.equal(items[0].interaction.title, 'Codex 请求执行命令')
+})
+
+test('room search, quick jump ranking, and inline queue editing behave consistently', async () => {
+  const { findRoomMessageMatches, filterQuickJumpItems } = await import('../src/searchTools.ts')
+  const { updateItemText } = await import('../src/sendQueue.ts')
+
+  const matches = findRoomMessageMatches(
+    [
+      { id: '1', author: '我', body: '检查 DriverBench 第五章' },
+      { id: '2', author: 'Claude', body: '已完成 fifth chapter 表格' },
+      { id: '3', author: 'Codex', body: 'DriverBench 表格与第五章对齐' }
+    ],
+    'driverbench 第五章'
+  )
+  assert.deepEqual(matches, ['1', '3'])
+
+  const jumped = filterQuickJumpItems(
+    [{ id: 'p1', name: 'OminiHive', dir: '/a' }, { id: 'p2', name: 'DriverBench', dir: '/b' }],
+    [
+      { id: 'r1', project: 'p1', title: '新功能设计' },
+      { id: 'r2', project: 'p2', title: '第五章撰写' }
+    ],
+    [{ room: 'r2', agent: 'Claude' }],
+    'r1',
+    ''
+  )
+  assert.equal(jumped[0].roomId, 'r2', 'running room floats to top')
+  const filtered = filterQuickJumpItems(
+    [{ id: 'p1', name: 'OminiHive', dir: '/a' }, { id: 'p2', name: 'DriverBench', dir: '/b' }],
+    [
+      { id: 'r1', project: 'p1', title: '新功能设计' },
+      { id: 'r2', project: 'p2', title: '第五章撰写' }
+    ],
+    [],
+    'r1',
+    'oh'
+  )
+  assert.deepEqual(filtered.map(x => x.roomId), ['r1'])
+
+  let qs = { r1: [{ id: 'q1', room: 'r1', raw: '旧内容', targets: ['Claude'], targetList: ['Claude'], images: [], error: '失败' }] }
+  qs = updateItemText(qs, 'r1', 'q1', '  新内容  ')
+  assert.equal(qs.r1[0].raw, '新内容')
+  assert.equal(qs.r1[0].error, undefined)
+})
+
+test('diffTools parses unified diffs, extracts edited files from steps, and formats compact relative ages', async () => {
+  const { parseUnifiedDiff, extractTurnEditedFiles, formatCompactTimeAgo } = await import('../src/diffTools.ts')
+
+  const sampleDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -10,3 +10,4 @@ function demo() {',
+    ' const a = 1',
+    '-const b = 2',
+    '+const b = 3',
+    '+const c = 4',
+    ' return a + b'
+  ].join('\n')
+  const parsed = parseUnifiedDiff(sampleDiff)
+  assert.equal(parsed.added, 2)
+  assert.equal(parsed.removed, 1)
+  assert.deepEqual(parsed.rows.map(r => r.type), ['hunk', 'ctx', 'del', 'add', 'add', 'ctx'])
+  assert.equal(parsed.rows[2].oldLine, 11)
+  assert.equal(parsed.rows[3].newLine, 11)
+  assert.equal(parsed.rows[4].newLine, 12)
+
+  const edited = extractTurnEditedFiles([
+    { id: '1', kind: 'tool', title: 'Edit · /repo/src/App.tsx', status: 'done' },
+    { id: '2', kind: 'tool', title: 'Edit · /repo/src/App.tsx', status: 'done' },
+    { id: '3', kind: 'file', title: '修改文件 · 2 个', status: 'done', detail: '/repo/src/style.css\n/repo/src/diffTools.ts' },
+    { id: '4', kind: 'tool', title: 'Read · /repo/package.json', status: 'done' }
+  ], '/repo')
+  assert.deepEqual(edited.map(f => [f.path, f.edits]), [
+    ['src/App.tsx', 2],
+    ['src/style.css', 1],
+    ['src/diffTools.ts', 1]
+  ])
+
+  const now = 1_700_000_000_000
+  assert.equal(formatCompactTimeAgo(now - 20_000, now), '刚刚')
+  assert.equal(formatCompactTimeAgo(now - 12 * 60_000, now), '12m')
+  assert.equal(formatCompactTimeAgo(now - 3 * 3600_000, now), '3h')
+  assert.equal(formatCompactTimeAgo(now - 2 * 86400_000, now), '2d')
+})

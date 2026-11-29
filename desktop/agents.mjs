@@ -465,7 +465,7 @@ export function resolveCodexFastTier(catalogData, modelId) {
   return matched?.id || 'priority'
 }
 
-export async function execute({agent,cwd,projectName='',prompt,historyPrompt,title,titleLocked=false,images=[],session,write=false,access='',signal,emit,model='',effort='',fast=false,providerId='',catalogOnly=false}) {
+export async function execute({agent,cwd,projectName='',prompt,historyPrompt,resume=false,title,titleLocked=false,images=[],session,write=false,access='',signal,emit,model='',effort='',fast=false,providerId='',catalogOnly=false}) {
   const accessMode = (access === 'read-only' || access === 'workspace' || access === 'full') ? access : (write ? 'workspace' : 'read-only')
   write = accessMode !== 'read-only'
   await initClients()
@@ -580,13 +580,20 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,tit
   const lines=createInterface({input:child.stdout})
   const pending=new Map()
   const runInteractionIds=new Set()
-  let seq=0, failure, stderr='', finish, output='', currentItem='', deltas='', active=false, thoughtBuf='', lastThoughtEmit=0, closed=false, codexThreadId='', codexTurnId='', codexNetRetryActive=false
+  let seq=0, failure, stderr='', finish, output='', currentItem='', deltas='', active=false, thoughtBuf='', lastThoughtEmit=0, closed=false, codexThreadId='', codexTurnId='', codexNetRetryActive=false, codexInterruptSent=false
   const exited=new Promise(resolve=>{child.once('close',()=>{closed=true;resolve()})})
   const done=new Promise((resolve,reject)=>{ finish=err=>err?reject(err):resolve() })
   done.catch(()=>{})
   function fail(e){failure=e;finish(e);for(const p of pending.values())p.reject(e);pending.clear()}
   function stop(){try{process.kill(-child.pid,'SIGTERM')}catch{}}
-  const aborted=()=>{fail(Error('运行已停止'));if(!codex)stop()}
+  const aborted=()=>{
+    if(codex && !closed && codexThreadId && codexTurnId && !codexInterruptSent){
+      codexInterruptSent=true
+      try{send({id:++seq,method:'turn/interrupt',params:{threadId:codexThreadId,turnId:codexTurnId}})}catch{}
+    }
+    fail(Error('运行已停止'))
+    if(!codex)stop()
+  }
   signal.addEventListener('abort',aborted,{once:true})
   child.stderr.on('data',data=>{stderr=(stderr+data).slice(-1500)})
   child.on('error',fail)
@@ -1206,7 +1213,18 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,tit
       const codexText=codexFiles.length?prompt+'\n\n[用户附带了以下文件，请按需读取：\n'+codexFiles.map(f=>`${f.name}: ${f.path}`).join('\n')+'\n]':prompt
       const codexInput=[{type:'text',text:codexText,text_elements:[]},...codexImages.map(i=>({type:'localImage',path:i.path}))]
       const turnTier=codexFastTier?{serviceTier:codexFastTier}:{serviceTierForTurn:'default'}
-      const turnRes=await request('turn/start',{threadId:id,cwd,...(turnEffort?{effort:turnEffort}:{}),...(defaultModel?{model:defaultModel}:{}),...turnTier,approvalPolicy:'never',sandboxPolicy,input:codexInput})
+      const baseTurnParams={threadId:id,cwd,...(turnEffort?{effort:turnEffort}:{}),...(defaultModel?{model:defaultModel}:{}),...turnTier,approvalPolicy:'never',sandboxPolicy}
+      let turnRes
+      if(resume && session && !images.length){
+        try{
+          turnRes=await request('turn/start',{...baseTurnParams,turnTrigger:'resume_interrupted_task',input:[]})
+        }catch(e){
+          if(!/empty|input/i.test(String(e?.message||'')))throw e
+          turnRes=await request('turn/start',{...baseTurnParams,input:codexInput})
+        }
+      }else{
+        turnRes=await request('turn/start',{...baseTurnParams,input:codexInput})
+      }
       codexTurnId=turnRes?.turn?.id||turnRes?.turnId||''
       await done
     }else{
@@ -1252,6 +1270,9 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,tit
         Promise.resolve(p).then(doneWait,doneWait)
       })
       if(!closed && codexThreadId){
+        if(codexInterruptSent){
+          await wait(new Promise(r=>setTimeout(r,150)),150)
+        }
         if(!failure)await wait(request('thread/unsubscribe',{threadId:codexThreadId}).catch(()=>{}),800)
         else{ try{send({id:++seq,method:'thread/unsubscribe',params:{threadId:codexThreadId}})}catch{} }
       }

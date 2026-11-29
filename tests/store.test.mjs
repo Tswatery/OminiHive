@@ -385,3 +385,38 @@ test('回复消息记录原生会话 ID，便于去客户端查找',()=>{
     rmSync(base,{recursive:true,force:true})
   }
 })
+
+test('Store.startResume 静默续接不插入用户气泡，并在无原生会话时回放原任务', () => {
+  const base = mkdtempSync(path.join(tmpdir(), 'hive-resume-'))
+  try {
+    const folder = path.join(base, 'project'); mkdirSync(folder)
+    const store = new Store(path.join(base, 'hive.sqlite'))
+    store.project(folder)
+    const room = store.tree().rooms[0].id
+
+    // 1. Stopped before receiving a native session -> replays last user task without adding a user bubble
+    const [first] = store.startBatch(room, '@Claude 整理第五章实验表格', 'Claude')
+    store.finish(first.id, '已停止')
+    assert.equal(store.messages(room).filter(m => m.author === '我').length, 1)
+
+    const [resumedNoSession] = store.startResume(room, ['Claude'])
+    assert.equal(resumedNoSession.resume, false)
+    assert.match(resumedNoSession.prompt, /整理第五章实验表格/)
+    assert.equal(store.messages(room).filter(m => m.author === '我').length, 1, 'must not insert a "继续" user message')
+    store.record(resumedNoSession.id, room, 'Claude', 'session', 'claude-sess-1')
+    store.markDelivered(room, 'Claude', first.deliveredIds)
+    store.finish(resumedNoSession.id, '已停止')
+
+    // 2. Stopped after receiving a native session -> sets resume=true (empty-input turn/start for Codex) & no user bubble
+    const [resumedWithSession] = store.startResume(room, ['Claude'])
+    assert.equal(resumedWithSession.session, 'claude-sess-1')
+    assert.equal(resumedWithSession.resume, true)
+    assert.equal(store.messages(room).filter(m => m.author === '我').length, 1, 'still no extra user message')
+    store.finish(resumedWithSession.id, '完成')
+
+    store.db.close()
+  } finally {
+    try { const d = path.join(base, 'project', '.ominihive', 'context'); chmodSync(d, 0o755); for (const n of readdirSync(d)) chmodSync(path.join(d, n), 0o755) } catch {}
+    rmSync(base, { recursive: true, force: true })
+  }
+})

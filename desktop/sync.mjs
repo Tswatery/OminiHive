@@ -3,8 +3,12 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { listDesktopSessions, readDesktopHistory, readDesktopTitle } from './antigravity-desktop.mjs'
-import { PROMPT_TASK_MARKER, PROMPT_TASK_OPEN, PROMPT_TASK_CLOSE, summarizeTitle } from './store.mjs'
+import { PROMPT_TASK_MARKER, PROMPT_TASK_OPEN, PROMPT_TASK_CLOSE, SILENT_RESUME_PROMPT, summarizeTitle } from './store.mjs'
 import { looksLikeSmartTitle } from './auto-title.mjs'
+
+function isSilentResumeText(text) {
+  return normalizeText(text) === SILENT_RESUME_PROMPT
+}
 
 function normalizeText(raw) {
   let s = String(raw || '').trim()
@@ -346,7 +350,7 @@ export async function loadExternalSessionTurns(agent, nativeId, cwd = '') {
       text: t.role === 'user' ? normalizeText(t.text) : String(t.text || '').trim(),
       time: t.time || Date.now()
     }))
-    .filter(t => t.text.length > 0)
+    .filter(t => t.text.length > 0 && !(t.role === 'user' && isSilentResumeText(t.text)))
 }
 
 export async function syncRoomExternal(store, roomId, busyAgents = new Set()) {
@@ -434,7 +438,7 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set()) {
     for (let i = startIdx; i < turns.length; i++) {
       const t = turns[i]
       const cleanText = normalizeText(t.text)
-      if (!cleanText || isKnownTurn(t.role, cleanText)) continue
+      if (!cleanText || (t.role === 'user' && isSilentResumeText(cleanText)) || isKnownTurn(t.role, cleanText)) continue
       const fp = fingerprint(t.role, cleanText)
       const shortKey = t.role + ':' + cleanText.slice(0, 80)
 

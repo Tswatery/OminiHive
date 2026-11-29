@@ -15,6 +15,19 @@ export const PROMPT_CONTEXT_CLOSE = '</group_context>'
 export const PROMPT_TASK_OPEN = '<user_task>'
 export const PROMPT_TASK_CLOSE = '</user_task>'
 export const PROMPT_TASK_MARKER = '本轮用户请求：'
+export const SILENT_RESUME_PROMPT = '请继续完成刚才中断或未完成的任务，并给出完整结果。'
+
+function extractTaskFromUserBody(raw) {
+  let s = String(raw || '').trim()
+  const openIdx = s.lastIndexOf(PROMPT_TASK_OPEN)
+  if (openIdx !== -1) {
+    let inner = s.slice(openIdx + PROMPT_TASK_OPEN.length)
+    const closeIdx = inner.indexOf(PROMPT_TASK_CLOSE)
+    if (closeIdx !== -1) inner = inner.slice(0, closeIdx)
+    s = inner.trim()
+  }
+  return s.replace(new RegExp(`^(?:@(?:${AGENT_PATTERN}|all)\\s+)+`, 'i'), '').trim()
+}
 
 // Inlined context must stay bounded: several CLIs receive the prompt through argv
 // (macOS ARG_MAX is 1MB) and huge prompts also waste the target model's context.
@@ -250,7 +263,13 @@ export class Store {
   tree() {
     return {
       projects: this.all('SELECT * FROM projects ORDER BY rowid'),
-      rooms: this.all('SELECT * FROM rooms ORDER BY rowid DESC'),
+      rooms: this.all(`
+        SELECT r.*,
+               (SELECT MAX(m.time) FROM messages m WHERE m.room = r.id) AS last_time,
+               (SELECT m.author FROM messages m WHERE m.room = r.id AND m.author != '我' ORDER BY m.rowid DESC LIMIT 1) AS last_agent
+        FROM rooms r
+        ORDER BY r.rowid DESC
+      `),
       sessions: this.all('SELECT room, agent, native FROM sessions')
     }
   }
@@ -315,6 +334,13 @@ export class Store {
   }
 
   buildAgentPrompt(room, agent, task, session = '', sessionKey = agent, archiveMap = null) {
+    if (agent === 'Antigravity' && /^\s*\/compact(?:\s|$)/i.test(task)) {
+      return {
+        prompt: String(task || '').trim(),
+        sentMsgIds: [],
+        contextMeta: { count: 0, authors: [], omitted: 0, archivedTotal: archiveMap?.size || 0, mode: session ? 'smart' : 'cold', detail: '' }
+      }
+    }
     const seenIds = session
       ? new Set(
           this.all(
@@ -492,6 +518,91 @@ export class Store {
           sessionKey: sessionKeys[agent] || agent,
           seenRowid,
           deliveredIds: [...sentMsgIds, userMsgId]
+        })
+      }
+      this.db.exec('COMMIT')
+    } catch (e) { this.db.exec('ROLLBACK'); throw e }
+
+    return runs
+  }
+
+  /**
+   * Starts a silent resume turn for stopped agents without inserting a "continue" user message bubble.
+   * For Codex with an existing native session and no unread room messages, `resume: true` signals
+   * an empty-input `turn/start` (`turnTrigger: 'resume_interrupted_task'`), matching Codex Desktop.
+   * If an agent was stopped before receiving a native session ID, it replays the last user task instead.
+   */
+  startResume(room, explicitAgents, sessionKeys = {}, freshAgents = null) {
+    const agents = [...new Set((Array.isArray(explicitAgents) ? explicitAgents : [explicitAgents]).map(normalizeAgent).filter(Boolean))]
+    if (!agents.length) throw Error('未指定可继续的 Agent')
+    const project = this.get('SELECT p.dir, p.name FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
+    if (!project || canonical(project.dir) !== project.dir) throw Error('项目目录已变化，请重新选择')
+
+    const now = Date.now()
+    const runs = []
+    const allMessages = this.messages(room)
+    const archiveMap = syncRoomArchive(project.dir, room, allMessages)
+    const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
+
+    const lastUserRow = this.get("SELECT rowid, body FROM messages WHERE room=? AND author='我' ORDER BY rowid DESC LIMIT 1", room)
+    const fallbackTask = extractTaskFromUserBody(lastUserRow?.body || '') || SILENT_RESUME_PROMPT
+    const seenRowid = Number(lastUserRow?.rowid) || 0
+
+    const agentPrompts = new Map()
+    for (const agent of agents) {
+      const sKey = sessionKeys[agent] || agent
+      const isFresh = freshSet.has(agent)
+      const binding = isFresh ? null : this.get('SELECT native FROM sessions WHERE room=? AND agent=?', room, sKey)
+      const session = binding?.native || ''
+      const task = session ? SILENT_RESUME_PROMPT : fallbackTask
+      const built = this.buildAgentPrompt(room, agent, task, session, sKey, archiveMap)
+      const historyBuilt = agent === 'Antigravity' && session ? this.buildAgentPrompt(room, agent, task, '', sKey, archiveMap) : undefined
+      agentPrompts.set(agent, {
+        session: session || undefined,
+        prompt: built.prompt,
+        sentMsgIds: built.sentMsgIds,
+        contextMeta: built.contextMeta,
+        historyPrompt: historyBuilt?.prompt,
+        resume: Boolean(session && built.sentMsgIds.length === 0)
+      })
+    }
+
+    this.db.exec('BEGIN')
+    try {
+      const roomMeta = this.get('SELECT title, COALESCE(title_locked, 0) AS title_locked FROM rooms WHERE id=?', room)
+      const title = roomMeta?.title || ''
+      const titleLocked = Boolean(roomMeta?.title_locked)
+      for (let i = 0; i < agents.length; i++) {
+        const agent = agents[i]
+        const id = randomUUID()
+        const { session, prompt, historyPrompt, contextMeta, sentMsgIds, resume } = agentPrompts.get(agent)
+        let initLog = ''
+        if (contextMeta.count > 0) {
+          const who = contextMeta.inlinedAuthor && contextMeta.inlinedAuthor !== '我' ? `（${contextMeta.inlinedAuthor}）` : ''
+          const archiveNote = contextMeta.archivedTotal > 1 ? ` · 归档 ${contextMeta.archivedTotal} 条` : ''
+          initLog = '::step::' + JSON.stringify({
+            id: 'meta-context',
+            kind: 'info',
+            title: `上下文 · 带入最新 ${contextMeta.count} 条${who}${archiveNote}`,
+            status: 'done',
+            detail: contextMeta.detail
+          }) + '\n'
+        }
+        this.run('INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments) VALUES(?,?,?,?,?,?,?,?,?)', id, room, agent, '', initLog, '执行中', now + i + 1, 0, '')
+        runs.push({
+          id,
+          agent,
+          session,
+          cwd: project.dir,
+          projectName: project.name,
+          prompt,
+          historyPrompt,
+          resume,
+          title,
+          titleLocked,
+          sessionKey: sessionKeys[agent] || agent,
+          seenRowid,
+          deliveredIds: [...sentMsgIds]
         })
       }
       this.db.exec('COMMIT')

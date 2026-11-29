@@ -16,7 +16,7 @@ import { execute, availability, respondAgentInteraction, killAllAgentProcesses, 
 import { respondDesktopInteraction, focusDesktopApp, cancelDesktopBackground, ensureDesktopProject, readDesktopTitle, setDesktopTitle, readDesktopContext } from './antigravity-desktop.mjs'
 import { initClients, inventory, updates, upgrade, isUpgrading, binary, dirs } from './clients.mjs'
 import { ccSwitchSummary } from './ccswitch.mjs'
-import { listFiles, previewFile, listAgentSkills, resolveLocalFilePath, getGitStatus, opensAsProgram } from './workspace.mjs'
+import { listFiles, previewFile, listAgentSkills, resolveLocalFilePath, getGitStatus, getFileDiff, opensAsProgram } from './workspace.mjs'
 import { syncRoomExternal, listCodexSessions, listExternalSessions, loadExternalSessionTurns, findClaudeTranscript } from './sync.mjs'
 import { generateTitleWithCodex, looksLikeSmartTitle, appendClaudeTitle } from './auto-title.mjs'
 
@@ -259,6 +259,18 @@ async function run(room, text, allowWrite, modelOrPrefs = '', effort = '', targe
   const agents = isAll
     ? parsedAgents.filter(a => avail[a] && (!roomScope || roomScope.includes(a)))
     : parsedAgents
+  return runAgents({ room, text, agents, targetAgents, allowWrite, modelOrPrefs, effort, images, isResume: false })
+}
+
+async function resumeRun(room, allowWrite, modelOrPrefs = '', effort = '', targetAgents = '') {
+  const rawList = Array.isArray(targetAgents) ? targetAgents : (targetAgents ? [targetAgents] : [])
+  const avail = availability()
+  const agents = [...new Set(rawList.filter(a => avail[a]))]
+  return runAgents({ room, text: '', agents, targetAgents, allowWrite, modelOrPrefs, effort, images: [], isResume: true })
+}
+
+async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOrPrefs = '', effort = '', images = [], isResume = false }) {
+  const avail = availability()
   if (!agents.length) throw Error('未找到可用的 Agent CLI')
   const prefs = typeof modelOrPrefs === 'object' && modelOrPrefs !== null ? modelOrPrefs : null
   for (const agent of agents) {
@@ -286,7 +298,7 @@ async function run(room, text, allowWrite, modelOrPrefs = '', effort = '', targe
     // Interrupting a background Antigravity turn: cancel it in the desktop app first,
     // otherwise the new turn is rejected because the session is still running.
     await Promise.all(agents.map(agent => stopBackground(room + ':' + agent) || bgCancels.get(room + ':' + agent)))
-    savedImages = saveAttachments(images)
+    savedImages = isResume ? [] : saveAttachments(images)
   const sessionKeys = {}
   const freshAgents = new Set()
   for (const agent of agents) {
@@ -308,9 +320,11 @@ async function run(room, text, allowWrite, modelOrPrefs = '', effort = '', targe
     }
     if (prefs?.[agent]?.fresh) freshAgents.add(agent)
   }
-    runs = store.startBatch(room, text, targetAgents, agents, savedImages, sessionKeys, freshAgents)
+    runs = isResume
+      ? store.startResume(room, agents, sessionKeys, freshAgents)
+      : store.startBatch(room, text, targetAgents, agents, savedImages, sessionKeys, freshAgents)
     // Name the room right away from the message; it doesn't need to wait for a reply.
-    void autoNameRoom(room)
+    if (!isResume) void autoNameRoom(room)
   } catch (e) {
     for (const [agent, entry] of reserved) {
       if (jobs.get(room + ':' + agent) === entry) jobs.delete(room + ':' + agent)
@@ -557,6 +571,10 @@ else app.whenReady().then(async () => {
     const row = store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId)
     return row ? getGitStatus(row.dir) : { isRepo: false, branch: '', files: {}, dirs: {}, changes: [] }
   })
+  handle('fileDiff', (roomId, filePath) => {
+    const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
+    return row ? getFileDiff(row.dir, filePath) : { hasDiff: false, isUntracked: false, rawDiff: '' }
+  })
   handle('previewFile', async (roomId, filePath) => {
     const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
     const res = await previewFile(row?.dir || '', filePath)
@@ -580,6 +598,7 @@ else app.whenReady().then(async () => {
   handle('cachedModels', agent => catalog.peek(agent))
   handle('models', agent => catalog.get(agent))
   handle('send', run)
+  handle('resume', resumeRun)
   handle('stop', (room, agent) => {
     if (agent) {
       const k = room + ':' + agent
