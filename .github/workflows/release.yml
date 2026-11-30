@@ -2,6 +2,12 @@ name: Build & Release (macOS & Windows)
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '构建完成后直接发布到 GitHub Releases（自动按 package.json 版本打标）'
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - 'v*'
@@ -13,12 +19,19 @@ jobs:
   build-macos:
     name: macOS (arm64)
     runs-on: macos-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
+      - name: Read version
+        id: meta
+        run: |
+          VER=$(node -p "'${GITHUB_REF_NAME}'.startsWith('v') ? '${GITHUB_REF_NAME}'.slice(1) : require('./package.json').version")
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
       - name: Install dependencies
         run: npm ci
       - name: Run unit tests
@@ -26,18 +39,12 @@ jobs:
       - name: Package OminiHive.app
         run: npm run package:mac
       - name: Create macOS zip archive
-        run: ditto -c -k --keepParent release/OminiHive-darwin-arm64/OminiHive.app OminiHive-macOS-arm64.zip
+        run: ditto -c -k --keepParent release/OminiHive-darwin-arm64/OminiHive.app "OminiHive-v${{ steps.meta.outputs.version }}-darwin-arm64.zip"
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: OminiHive-macOS-arm64
-          path: OminiHive-macOS-arm64.zip
-      - name: Publish to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: OminiHive-macOS-arm64.zip
-          generate_release_notes: true
+          path: OminiHive-v*-darwin-arm64.zip
 
   build-windows:
     name: Windows (x64)
@@ -48,6 +55,13 @@ jobs:
         with:
           node-version: '22'
           cache: 'npm'
+      - name: Read version
+        id: meta
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref_name }}"
+          if ($ref.StartsWith("v")) { $ver = $ref.Substring(1) } else { $ver = (Get-Content package.json | ConvertFrom-Json).version }
+          "version=$ver" >> $env:GITHUB_OUTPUT
       - name: Install dependencies
         run: npm ci
       - name: Run unit tests
@@ -56,15 +70,28 @@ jobs:
         run: npm run package:win
       - name: Create Windows zip archive
         shell: pwsh
-        run: Compress-Archive -Path release/OminiHive-win32-x64 -DestinationPath OminiHive-Windows-x64.zip -Force
+        run: Compress-Archive -Path release/OminiHive-win32-x64 -DestinationPath "OminiHive-v${{ steps.meta.outputs.version }}-win32-x64.zip" -Force
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: OminiHive-Windows-x64
-          path: OminiHive-Windows-x64.zip
+          path: OminiHive-v*-win32-x64.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-assets
+          merge-multiple: true
       - name: Publish to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: OminiHive-Windows-x64.zip
+          tag_name: v${{ needs.build-macos.outputs.version }}
+          name: OminiHive v${{ needs.build-macos.outputs.version }}
+          files: dist-assets/*.zip
           generate_release_notes: true
