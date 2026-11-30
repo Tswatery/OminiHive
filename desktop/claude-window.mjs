@@ -1,13 +1,12 @@
 // Claude's context window for a model, read from the local `/context` command.
 // In print mode `/context` is answered by the CLI itself: no model call, no cost,
 // and with --no-session-persistence it leaves no transcript behind.
-import { execFile } from 'node:child_process'
 import { mkdirSync, realpathSync, rmSync, readdirSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
-import { promisify } from 'node:util'
+import { execFileResolved } from './platform.mjs'
 
-const run = promisify(execFile)
+const run = execFileResolved
 
 function toTokens(num, unit) {
   const n = Number(num)

@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
+import { spawnResolved, killProcessTree } from './platform.mjs'
 
 export const BOARD_CATEGORIES = ['constraint', 'decision', 'open', 'artifact']
 
@@ -151,12 +151,12 @@ function runCodexDistill({ exe, env, prompt, model = '', timeoutMs }) {
       let child
       const done = text => {
         clearTimeout(timer)
-        try { child?.kill('SIGTERM') } catch {}
+        if (child) killProcessTree(child, 'SIGTERM')
         res(text)
       }
       const timer = setTimeout(() => done(''), timeoutMs)
       try {
-        child = spawn(exe, args, { cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'] })
+        child = spawnResolved(exe, args, { cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'] })
       } catch {
         return done('')
       }
@@ -189,12 +189,12 @@ function runStdoutCli({ exe, args, env, stdinText = '', timeoutMs }) {
     let child
     const done = text => {
       clearTimeout(timer)
-      try { child?.kill('SIGTERM') } catch {}
+      if (child) killProcessTree(child, 'SIGTERM')
       resolve(text)
     }
     const timer = setTimeout(() => done(stdout), timeoutMs)
     try {
-      child = spawn(exe, args, { env, stdio: ['pipe', 'pipe', 'ignore'] })
+      child = spawnResolved(exe, args, { env, stdio: ['pipe', 'pipe', 'ignore'] })
     } catch {
       return done('')
     }

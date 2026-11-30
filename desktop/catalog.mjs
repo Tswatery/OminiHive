@@ -1,11 +1,9 @@
 import {readFileSync,writeFileSync,renameSync,statSync,realpathSync} from 'node:fs'
-import {homedir} from 'node:os'
 import path from 'node:path'
 import {binary,names} from './clients.mjs'
 import {modelList} from './agents.mjs'
 import {normalizeModelEfforts} from './reasoning.mjs'
-
-const reference=JSON.parse(readFileSync(new URL('./antigravity-catalog.json',import.meta.url),'utf8')).models
+import {harnessConfigFiles} from './harness-models.mjs'
 
 const ttl=10*60*1000
 function stamp(file){
@@ -14,36 +12,43 @@ function stamp(file){
 function fingerprint(agent){
   const exe=binary(agent)
   if(!Object.hasOwn(names,agent)||!exe)throw Error('未找到本机客户端')
-  const configs=agent==='Claude'?[path.join(homedir(),'.claude/settings.json')]:
-    agent==='Codex'?[path.join(process.env.CODEX_HOME||path.join(homedir(),'.codex'),'config.toml')]:
-    agent==='Kimi'?[path.join(homedir(),'.kimi-code/config.toml'),path.join(homedir(),'.kimi/config.toml')]:
-    agent==='OhMyPi'?[path.join(homedir(),'.omp/agent/config.yml'),path.join(homedir(),'.omp/agent/models.yml')]:
-    agent==='DeepSeek'?[path.join(homedir(),'.dsh/profiles/headless/cordis.patch.yml'),path.join(homedir(),'.dsh/profiles/web/cordis.patch.yml')]:[]
+  const configs=harnessConfigFiles(agent)
   return JSON.stringify([stamp(exe),...configs.map(stamp)])
+}
+
+function sanitizeRealModels(agent, rawList){
+  if(!Array.isArray(rawList))return []
+  // Strict policy: drop any empty-id "follow default" placeholder; keep only concrete configured models.
+  const real=rawList.filter(m=>typeof m?.id==='string'&&m.id.trim().length>0&&Array.isArray(m.efforts))
+  return normalizeModelEfforts(agent,real)
 }
 
 export function createCatalog(dir,load=modelList){
   const entries=new Map(),pending=new Map()
-  const file=path.join(dir,'model-lists-v2.json')
+  const file=path.join(dir,'model-lists-v3.json')
   try{
     for(const [agent,e] of Object.entries(JSON.parse(readFileSync(file,'utf8')))){
-      if(Object.hasOwn(names,agent)&&e?.list?.length&&Array.isArray(e.list)&&e.list.every(m=>typeof m?.id==='string'&&Array.isArray(m.efforts))){
-        entries.set(agent,{...e,list:normalizeModelEfforts(agent,e.list)})
+      if(Object.hasOwn(names,agent)&&Array.isArray(e?.list)){
+        entries.set(agent,{...e,list:sanitizeRealModels(agent,e.list)})
       }
     }
   }catch{}
   function peek(agent){
-    const entry=entries.get(agent)
-    if(entry?.key===fingerprint(agent))return {list:entry.list,reference:false}
-    return agent==='Antigravity'?{list:reference,reference:true}:{list:[],reference:false}
+    try{
+      const entry=entries.get(agent)
+      if(entry?.key===fingerprint(agent))return {list:entry.list,reference:false}
+    }catch{}
+    return {list:[],reference:false}
   }
   function get(agent){
-    const key=fingerprint(agent),entry=entries.get(agent)
+    let key
+    try{key=fingerprint(agent)}catch{return Promise.resolve([])}
+    const entry=entries.get(agent)
     if(entry?.key===key&&Date.now()-entry.time<ttl)return Promise.resolve(entry.list)
     const running=pending.get(agent)
     if(running?.key===key)return running.promise
-    const promise=Promise.resolve().then(()=>load(agent,dir)).then(list=>{
-      if(!list.length)throw Error('客户端未返回可用模型')
+    const promise=Promise.resolve().then(()=>load(agent,dir)).then(raw=>{
+      const list=sanitizeRealModels(agent,raw)
       if(fingerprint(agent)!==key)throw Error('CLI 配置已变化，请重试')
       entries.set(agent,{key,list,time:Date.now()})
       try{

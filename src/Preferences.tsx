@@ -1,8 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { Button, Dialog, Flex, IconButton, Popover, Select, Switch, Text } from '@radix-ui/themes'
-import { Check, ChevronDown, Download, RefreshCw, RotateCcw, Settings2, Waypoints, X, Zap } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, Download, RefreshCw, RotateCcw, Settings2, Waypoints, X, Zap } from 'lucide-react'
 import type { Option } from './Controls'
-import { VolcQuota } from './VolcQuota'
 import { ModelIcon } from './ModelIcon'
 import { AgentIcon } from './AgentIcon'
 import { agentLabel } from './agentMeta'
@@ -149,7 +148,7 @@ function EffortCapsuleSlider({
 }
 
 export function ModelEffortPicker({
-  agent, models, model, onModel, effort, onEffort, fast, onToggleFast, onOpen, hint
+  agent, models, model, onModel, effort, onEffort, fast, onToggleFast, onOpen, hint, loading = false, installed = true
 }: {
   agent: string
   models: ModelOption[]
@@ -161,28 +160,44 @@ export function ModelEffortPicker({
   onToggleFast?: () => void
   onOpen: () => void
   hint?: string
+  loading?: boolean
+  installed?: boolean
 }) {
-  const active = models.find(m => m.id === model) || (!model ? models.find(m => m.isDefault) : undefined)
-  const selectableModels = models.filter(m => m.id)
+  const selectableModels = models.filter(m => Boolean(m.id))
+  const active = selectableModels.find(m => m.id === model) || selectableModels.find(m => m.isDefault) || selectableModels[0]
+  const activeId = active?.id || ''
+  const unavailable = !loading && selectableModels.length === 0
   const steps = active?.efforts || []
   const level = effort || active?.defaultEffort || ''
-  const modelLabel = (active?.id ? active.label : '') || model || '默认模型'
+  const modelLabel = active
+    ? active.label
+    : loading
+      ? '读取模型…'
+      : (!installed ? '未安装 CLI' : '不可用 · 未配置')
   const effortTitle = effort || level || 'auto'
-  const canFast = agent === 'Codex' && Boolean(onToggleFast)
+  const canFast = agent === 'Codex' && Boolean(onToggleFast) && !unavailable
   const fastOn = canFast && Boolean(fast)
 
   return (
     <Popover.Root onOpenChange={open => { if (open) onOpen() }}>
       <Popover.Trigger>
-        <button type="button" className="tool-chip model-chip" aria-label={agent + ' 模型与思考强度'}>
-          <ModelIcon model={active?.id || model} label={active?.label} size={13} />
+        <button
+          type="button"
+          className={'tool-chip model-chip' + (unavailable ? ' unavailable' : '')}
+          aria-label={agent + ' 模型与思考强度'}
+        >
+          {unavailable ? (
+            <AlertCircle size={13} className="model-unavail-ico" />
+          ) : (
+            <ModelIcon model={activeId} label={active?.label} size={13} />
+          )}
           <span className="tool-chip-label">{modelLabel}</span>
-          {steps.length > 1 ? (
+          {!unavailable && steps.length > 1 ? (
             <span className={'tool-chip-sub' + (fastOn ? ' fast-on' : '')}>
               <Zap size={11} fill={fastOn ? 'currentColor' : 'none'} />
               {effortTitle || '自动'}
             </span>
-          ) : fastOn ? (
+          ) : !unavailable && fastOn ? (
             <span className="tool-chip-sub fast-on">
               <Zap size={11} fill="currentColor" />
               Fast
@@ -194,78 +209,87 @@ export function ModelEffortPicker({
       <Popover.Content side="top" align="start" sideOffset={8} width="300px" className="model-panel">
         <div className="panel-section">
           <div className="panel-head">
-            <span>{agent} 模型</span>
+            <span>{agent} 已配置模型</span>
             {hint && <span className="panel-hint">{hint}</span>}
           </div>
-          <ScrollArea className="model-list" variant="input" insetTop={4} insetBottom={4}>
-            <button
-              type="button"
-              className={'model-item ' + (!model ? 'selected' : '')}
-              onClick={() => onModel('')}
-            >
-              <ModelIcon size={14} />
-              <span className="option-text">跟随客户端默认模型</span>
-              {!model && <Check size={14} />}
-            </button>
-            {selectableModels.map(m => (
-              <button
-                key={m.id}
-                type="button"
-                className={'model-item ' + (model === m.id ? 'selected' : '')}
-                onClick={() => onModel(m.id)}
-              >
-                <ModelIcon model={m.id} label={m.label} size={14} />
-                <span className="option-text">{m.label}</span>
-                {m.isDefault && <span className="model-badge">默认</span>}
-                {model === m.id && <Check size={14} />}
-              </button>
-            ))}
-          </ScrollArea>
+          {selectableModels.length > 0 ? (
+            <ScrollArea className="model-list" variant="input" insetTop={4} insetBottom={4}>
+              {selectableModels.map(m => {
+                const isSelected = activeId === m.id
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    className={'model-item ' + (isSelected ? 'selected' : '')}
+                    onClick={() => onModel(m.id)}
+                  >
+                    <ModelIcon model={m.id} label={m.label} size={14} />
+                    <span className="option-text">{m.label}</span>
+                    {m.isDefault && <span className="model-badge">默认</span>}
+                    {isSelected && <Check size={14} />}
+                  </button>
+                )
+              })}
+            </ScrollArea>
+          ) : (
+            <div className="model-unavailable-empty">
+              <strong>{loading ? '正在读取本机配置…' : (!installed ? `${agent} 尚未安装` : `${agent} 不可用（未配置模型）`)}</strong>
+              <p>
+                {loading
+                  ? '正在从本机 CLI 配置与环境中核对可用模型列表。'
+                  : (!installed
+                      ? '请先在左下角「设置与 CLI」中安装该客户端。'
+                      : '未检测到任何已配置的模型。请先在对应 CLI 本地配置文件或「设置与 CLI → 渠道与模型」中配置模型后重试。')}
+              </p>
+            </div>
+          )}
         </div>
 
-        <div className="panel-section panel-effort">
-          <div className="effort-top">
-            <span className="effort-label">
-              {canFast ? (
-                <Tip
-                  side="top"
-                  content={fastOn ? 'Fast 模式已开启（1.5–2x 速度，用量更多）· 点击关闭' : '开启 Codex Fast 模式（1.5–2x 速度，用量更多）'}
-                >
-                  <button
-                    type="button"
-                    className={'fast-mode-btn' + (fastOn ? ' active' : '')}
-                    aria-label={fastOn ? '关闭 Fast 模式' : '开启 Fast 模式'}
-                    aria-pressed={fastOn}
-                    onClick={onToggleFast}
+        {selectableModels.length > 0 && (
+          <div className="panel-section panel-effort">
+            <div className="effort-top">
+              <span className="effort-label">
+                {canFast ? (
+                  <Tip
+                    side="top"
+                    content={fastOn ? 'Fast 模式已开启（1.5–2x 速度，用量更多）· 点击关闭' : '开启 Codex Fast 模式（1.5–2x 速度，用量更多）'}
                   >
-                    <Zap size={13} fill={fastOn ? 'currentColor' : 'none'} />
-                  </button>
-                </Tip>
-              ) : (
-                <Zap size={13} />
+                    <button
+                      type="button"
+                      className={'fast-mode-btn' + (fastOn ? ' active' : '')}
+                      aria-label={fastOn ? '关闭 Fast 模式' : '开启 Fast 模式'}
+                      aria-pressed={fastOn}
+                      onClick={onToggleFast}
+                    >
+                      <Zap size={13} fill={fastOn ? 'currentColor' : 'none'} />
+                    </button>
+                  </Tip>
+                ) : (
+                  <Zap size={13} />
+                )}
+                思考强度
+              </span>
+              <strong>{level || 'auto'}{!effort && level ? ' · default' : ''}</strong>
+              {effort && (
+                <IconButton variant="ghost" color="gray" size="1" title="恢复默认强度" aria-label="恢复默认强度" onClick={() => onEffort('')}>
+                  <RotateCcw size={13} />
+                </IconButton>
               )}
-              思考强度
-            </span>
-            <strong>{level || 'auto'}{!effort && level ? ' · default' : ''}</strong>
-            {effort && (
-              <IconButton variant="ghost" color="gray" size="1" title="恢复默认强度" aria-label="恢复默认强度" onClick={() => onEffort('')}>
-                <RotateCcw size={13} />
-              </IconButton>
+            </div>
+            {steps.length > 1 ? (
+              <div className="effort-steps">
+                <EffortCapsuleSlider steps={steps} value={level} onChange={onEffort} />
+              </div>
+            ) : (
+              <p className="panel-note">
+                {steps.length ? '固定强度 · ' + steps[0] : '当前模型未提供可调思考档位'}
+              </p>
+            )}
+            {agent === 'Claude' && (
+              <p className="panel-note">档位由 Claude Code 提供，实际效果取决于当前路由。</p>
             )}
           </div>
-          {steps.length > 1 ? (
-            <div className="effort-steps">
-              <EffortCapsuleSlider steps={steps} value={level} onChange={onEffort} />
-            </div>
-          ) : (
-            <p className="panel-note">
-              {!active ? '选择具体模型后可查看可用档位' : steps.length ? '固定强度 · ' + steps[0] : '当前模型未提供可调思考档位'}
-            </p>
-          )}
-          {agent === 'Claude' && (
-            <p className="panel-note">档位由 Claude Code 提供，实际效果取决于当前路由。</p>
-          )}
-        </div>
+        )}
       </Popover.Content>
     </Popover.Root>
   )
@@ -302,7 +326,7 @@ export function Settings({
   providers: Record<string, string>
   onProviderChange: (agent: string, providerId: string) => void
 }) {
-  const [tab, setTab] = useState<'apps' | 'routes' | 'quota'>('apps')
+  const [tab, setTab] = useState<'apps' | 'routes'>('apps')
   const [rows, setRows] = useState<ClientInfo[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -378,9 +402,6 @@ export function Settings({
             </button>
             <button type="button" role="tab" aria-selected={tab === 'routes'} className={tab === 'routes' ? 'active' : ''} onClick={() => setTab('routes')}>
               渠道与模型
-            </button>
-            <button type="button" role="tab" aria-selected={tab === 'quota'} className={tab === 'quota' ? 'active' : ''} onClick={() => setTab('quota')}>
-              套餐额度
             </button>
           </div>
           <Dialog.Close>
@@ -518,7 +539,7 @@ export function Settings({
               </Button>
             </Flex>
           </>
-        ) : tab === 'quota' ? <VolcQuota /> : (
+        ) : (
           <div className="routes-tab">
             {!ccSwitch?.installed ? (
               <div className="cc-empty">未检测到本机 CC Switch 数据库（~/.cc-switch/cc-switch.db），当前直接跟随各 CLI 自身配置文件。</div>

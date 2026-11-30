@@ -1,14 +1,53 @@
 // Subscription quota for Codex (ChatGPT plan rate limits) and Antigravity (agy /usage).
 // Both reads spend no model turns: Codex asks its app-server, agy answers /usage as a slash command.
-import { spawn, execFile } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
-import { promisify } from 'node:util'
+import { spawnResolved, execFileResolved, killProcessTree } from './platform.mjs'
 
-const run = promisify(execFile)
+const run = execFileResolved
 const SESSION_MINUTES = 300
 const WEEKLY_MINUTES = 10080
+const MONTHLY_MINUTES = 43200
 const MIN_AGY_USAGE_VERSION = '1.1.11'
+
+const VOLC_PERIOD_META = {
+  session: { label: '5h', minutes: SESSION_MINUTES },
+  weekly: { label: '每周', minutes: WEEKLY_MINUTES },
+  monthly: { label: '每月', minutes: MONTHLY_MINUTES }
+}
+
+/** Map `volc-quota` Coding Plan reading into the unified `ProviderQuota` shape. */
+export function mapVolcQuota(res) {
+  if (!res || typeof res !== 'object') return failure('Volcengine', '火山方舟未返回额度信息')
+  if (res.state !== 'ready') {
+    const mappedState = res.state === 'login' ? 'login' : res.state === 'empty' ? 'unavailable' : 'error'
+    return failure('Volcengine', res.message || '暂时无法获取火山方舟额度', mappedState)
+  }
+  const buckets = []
+  for (const w of res.windows || []) {
+    const used = finite(w?.used)
+    if (used === null) continue
+    const meta = VOLC_PERIOD_META[w.id] || { label: String(w.id || ''), minutes: 0 }
+    buckets.push({
+      id: String(w.id),
+      label: meta.label,
+      minutes: meta.minutes,
+      usedPercent: clampPct(Math.round(used * 100) / 100),
+      resetsAt: finite(w.reset)
+    })
+  }
+  if (!buckets.length) return failure('Volcengine', '火山方舟未返回有效窗口数据', 'unavailable')
+  buckets.sort((a, b) => (a.minutes || 0) - (b.minutes || 0))
+  return {
+    provider: 'Volcengine',
+    state: 'ready',
+    plan: 'Coding Plan',
+    account: '',
+    groups: [{ name: '', buckets }],
+    resetCredits: 0,
+    updatedAt: finite(res.checkedAt) || Date.now()
+  }
+}
 
 function finite(value) {
   const n = typeof value === 'string' ? Number(value) : value
@@ -141,7 +180,7 @@ function readCodexQuota(exe, env) {
   return new Promise(resolve => {
     let child
     try {
-      child = spawn(exe, ['app-server', '--stdio'], { env, stdio: 'pipe' })
+      child = spawnResolved(exe, ['app-server', '--stdio'], { env, stdio: 'pipe' })
     } catch (e) {
       resolve(failure('Codex', 'Codex CLI 无法启动'))
       return
@@ -151,7 +190,7 @@ function readCodexQuota(exe, env) {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      try { child.kill('SIGTERM') } catch {}
+      killProcessTree(child, 'SIGTERM')
       resolve(result)
     }
     const timer = setTimeout(() => done(failure('Codex', 'Codex 额度查询超时')), 20000)
@@ -221,7 +260,7 @@ async function readAgyQuota(exe, env, state) {
  * Cached quota reader. `read(force)` returns the last snapshot unless it is older than
  * `maxAgeMs` (or forced); concurrent reads share one in-flight request per provider.
  */
-export function createAgentQuota({ binary, env, file, maxAgeMs = 4 * 60 * 1000 } = {}) {
+export function createAgentQuota({ binary, env, volcClient, file, maxAgeMs = 4 * 60 * 1000 } = {}) {
   const cache = new Map()
   // The last good reading survives restarts so the status bar paints instantly, then refreshes.
   try {
@@ -245,6 +284,11 @@ export function createAgentQuota({ binary, env, file, maxAgeMs = 4 * 60 * 1000 }
       const exe = binary('Antigravity')
       if (!exe) return failure('Antigravity', '未安装 agy CLI', 'unavailable')
       return readAgyQuota(exe, await env('Antigravity'), agyState)
+    },
+    Volcengine: async () => {
+      if (!volcClient) return failure('Volcengine', '未检测到 arkcli', 'unavailable')
+      const res = await volcClient.read()
+      return mapVolcQuota(res)
     }
   }
   function readOne(provider, force) {

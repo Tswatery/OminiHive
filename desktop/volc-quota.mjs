@@ -1,7 +1,6 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { execFileResolved } from './platform.mjs'
 
-const run = promisify(execFile)
+const run = execFileResolved
 const periods = ['session', 'weekly', 'monthly']
 
 function failure(details) {

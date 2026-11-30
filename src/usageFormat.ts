@@ -16,7 +16,7 @@ export type ContextUsage = {
 
 export type QuotaBucket = { id: string; label: string; minutes: number; usedPercent: number; resetsAt: number | null }
 export type ProviderQuota = {
-  provider: 'Codex' | 'Antigravity'
+  provider: 'Codex' | 'Antigravity' | 'Volcengine'
   state: 'ready' | 'login' | 'unavailable' | 'error'
   message?: string
   plan?: string

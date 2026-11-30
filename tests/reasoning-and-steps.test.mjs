@@ -234,3 +234,73 @@ test('parseKimiModels extracts configured Kimi Code models and default_model fro
   assert.deepEqual(list[0], { id: 'huoshan/kimi-k3.1-pro', label: 'Kimi-K3.1-Pro', efforts: [], isDefault: true })
   assert.deepEqual(list[1], { id: 'kimi-for-coding', label: 'Kimi for Coding', efforts: [], isDefault: false })
 })
+
+test('strict harness model parsers expose configured models and return empty when unconfigured', async () => {
+  const {
+    parseGeminiConfiguredModels,
+    parseOpenCodeConfiguredModels,
+    parseOpenClawConfiguredModels,
+    parseHermesConfiguredModels,
+    parseQwenConfiguredModels,
+    parseGrokModelsOutput
+  } = await import('../desktop/harness-models.mjs')
+  const { extractProviderModels } = await import('../desktop/ccswitch.mjs')
+
+  // Gemini: .env GEMINI_MODEL wins; unconfigured returns []
+  const gemConfigured = parseGeminiConfiguredModels({ envText: 'GEMINI_MODEL = gemini-4-argon-medium\nGEMINI_API_KEY = xxx' })
+  assert.equal(gemConfigured.length, 1)
+  assert.equal(gemConfigured[0].id, 'gemini-4-argon-medium')
+  assert.equal(gemConfigured[0].isDefault, true)
+  assert.deepEqual(parseGeminiConfiguredModels({}), [])
+
+  // OpenCode: parses JSONC with trailing commas & comments
+  const oc = parseOpenCodeConfiguredModels({
+    jsonTexts: [`{
+      // custom gateway
+      "provider": {
+        "cloudreply": {
+          "options": { "baseURL": "https://example.com", },
+          "models": { "gemini-4-argon": { "name": "gemini-4-argon" } }
+        }
+      }
+    }`]
+  })
+  assert.equal(oc.length, 1)
+  assert.equal(oc[0].id, 'cloudreply/gemini-4-argon')
+  assert.equal(oc[0].label, 'gemini-4-argon')
+  assert.equal(oc[0].isDefault, true)
+  assert.deepEqual(parseOpenCodeConfiguredModels({ jsonTexts: ['{}'] }), [])
+
+  // OpenClaw: extracts provider models and primary default
+  const claw = parseOpenClawConfiguredModels({
+    jsonText: JSON.stringify({
+      agents: { defaults: { model: { primary: 'gmn/gpt-5.3-codex' } } },
+      models: { providers: { gmn: { models: [{ id: 'gpt-5.3-codex', name: 'gpt-5.3-codex' }, { id: 'gpt-5.2-codex', name: 'gpt-5.2-codex' }] } } }
+    })
+  })
+  assert.equal(claw.length, 2)
+  assert.equal(claw[0].id, 'gmn/gpt-5.3-codex')
+  assert.equal(claw[0].isDefault, true)
+
+  // Hermes: extracts YAML default + provider models
+  const hermes = parseHermesConfiguredModels({
+    yamlText: 'model:\n  provider: volcengine\n  default: doubao-seed-evolving\nproviders:\n  volcengine:\n    models:\n      doubao-seed-evolving: {}\n'
+  })
+  assert.equal(hermes.length, 1)
+  assert.equal(hermes[0].id, 'doubao-seed-evolving')
+  assert.equal(hermes[0].isDefault, true)
+
+  // Qwen: UI-only settings without model returns []
+  assert.deepEqual(parseQwenConfiguredModels({ settingsText: '{"ui":{"autoModeAcknowledged":true}}' }), [])
+
+  // Grok: unauthenticated output returns []; authenticated output parses models
+  const grokUnauth = 'You are not authenticated.\n\nDefault model: grok-4.6\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n'
+  assert.deepEqual(parseGrokModelsOutput({ stdout: grokUnauth, hasApiKey: false }), [])
+  const grokAuth = 'Default model: grok-4.6\nAvailable models:\n  * grok-4.6 (default)\n  - grok-4.5\n'
+  const grokList = parseGrokModelsOutput({ stdout: grokAuth })
+  assert.deepEqual(grokList.map(m => [m.id, m.isDefault]), [['grok-4.6', true], ['grok-4.5', false]])
+
+  // CC Switch extracts models across heterogeneous providers without empty IDs
+  assert.deepEqual(extractProviderModels('Hermes', { models: { 'doubao-seed-evolving': {} } })[0].id, 'doubao-seed-evolving')
+  assert.deepEqual(extractProviderModels('Gemini', { env: { GEMINI_MODEL: 'gemini-4-argon-medium' } })[0].id, 'gemini-4-argon-medium')
+})

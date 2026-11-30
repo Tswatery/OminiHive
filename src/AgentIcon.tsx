@@ -101,5 +101,27 @@ export function AgentIcon({ name, size = 18 }: { name: string; size?: number }) 
     )
   }
 
+  // Volcengine / 火山方舟: 蓝青双折几何山峰棱柱标志
+  if (name === 'Volcengine') {
+    const gradA = 'volc-a-' + uid
+    const gradB = 'volc-b-' + uid
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className="agent-icon" aria-hidden="true">
+        <defs>
+          <linearGradient id={gradA} x1="3" y1="20" x2="14" y2="4" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#1664FF" />
+            <stop offset="1" stopColor="#3C89FF" />
+          </linearGradient>
+          <linearGradient id={gradB} x1="11" y1="20" x2="21" y2="7" gradientUnits="userSpaceOnUse">
+            <stop stopColor="#0095FF" />
+            <stop offset="1" stopColor="#00C8FF" />
+          </linearGradient>
+        </defs>
+        <path d="M11.2 3.4L2.8 19.6H8.6L14.1 8.9L11.2 3.4Z" fill={`url(#${gradA})`} />
+        <path d="M15.8 9.2L10.4 19.6H21.2L15.8 9.2Z" fill={`url(#${gradB})`} />
+      </svg>
+    )
+  }
+
   return <Terminal size={Math.max(12, size - 2)} className="agent-icon" />
 }

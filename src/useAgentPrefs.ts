@@ -20,16 +20,26 @@ function loadAccessModes(): Partial<Record<Agent, AccessMode>> {
   const next: Partial<Record<Agent, AccessMode>> = {}
   for (const [k, v] of Object.entries(raw)) {
     if (v === 'read-only' || v === 'workspace' || v === 'full') next[k as Agent] = v
-    else if (v === true) next[k as Agent] = 'workspace' // legacy boolean "write" flag
+    else if (v === true) next[k as Agent] = 'workspace'
     else if (v === false) next[k as Agent] = 'read-only'
   }
   return next
 }
 
+export function resolveConfiguredModel(list: ModelOption[] | undefined, pickedId?: string): ModelOption | undefined {
+  const valid = (list || []).filter(m => Boolean(m?.id))
+  if (!valid.length) return undefined
+  if (pickedId) {
+    const exact = valid.find(m => m.id === pickedId)
+    if (exact) return exact
+  }
+  return valid.find(m => m.isDefault) || valid[0]
+}
+
 /**
  * Owns everything that decides *how* an agent runs: chosen model, effort per model,
  * access mode, CC Switch provider, "fresh session" flags, and the model catalog.
- * Persisted settings live in localStorage; fresh-session flags are per room and in-memory.
+ * Strict policy: no implicit empty-model fallback; always resolves to an explicit configured model.
  */
 export function useAgentPrefs() {
   const [accessModes, setAccessModes] = useState<Partial<Record<Agent, AccessMode>>>(loadAccessModes)
@@ -40,6 +50,8 @@ export function useAgentPrefs() {
   /** key: `${roomId}:${agent}` → next send starts a new native session */
   const [freshSessions, setFreshSessions] = useState<Record<string, boolean>>({})
   const [catalog, setCatalog] = useState<Partial<Record<Agent, ModelOption[]>>>({})
+  const [loadedModels, setLoadedModels] = useState<Partial<Record<Agent, boolean>>>({})
+  const [loadingModels, setLoadingModels] = useState<Partial<Record<Agent, boolean>>>({})
   const [hints, setHints] = useState<Partial<Record<Agent, string>>>({})
   const requests = useRef<Partial<Record<Agent, number>>>({})
 
@@ -53,39 +65,51 @@ export function useAgentPrefs() {
   async function loadModels(a: Agent) {
     const request = (requests.current[a] || 0) + 1
     requests.current[a] = request
-    let cached: ModelOption[] = [], isReference = false
+    setLoadingModels(prev => ({ ...prev, [a]: true }))
+    let cached: ModelOption[] = []
     try {
       const initial = await window.hive.cachedModels(a)
-      cached = initial.list; isReference = initial.reference
+      cached = (initial.list || []).filter(m => Boolean(m?.id))
       if (requests.current[a] !== request) return
-      setCatalog(c => ({ ...c, [a]: cached }))
-      setHints(h => ({ ...h, [a]: isReference ? '参考列表 · 正在核对' : cached.length ? '' : '首次读取模型列表…' }))
-      const list = await window.hive.models(a)
+      if (cached.length) {
+        setCatalog(c => ({ ...c, [a]: cached }))
+        setLoadedModels(l => ({ ...l, [a]: true }))
+      }
+      setHints(h => ({ ...h, [a]: cached.length ? '' : '正在核对已配置模型…' }))
+      const rawList = await window.hive.models(a)
+      const list = (rawList || []).filter(m => Boolean(m?.id))
       if (requests.current[a] !== request) return
       setCatalog(c => ({ ...c, [a]: list }))
+      setLoadedModels(l => ({ ...l, [a]: true }))
       setHints(h => ({ ...h, [a]: '' }))
     } catch {
       if (requests.current[a] !== request) return
       setCatalog(c => ({ ...c, [a]: cached }))
-      setHints(h => ({ ...h, [a]: isReference ? '暂未连上客户端，显示参考列表' : cached.length ? '刷新失败，显示缓存' : '读取失败，打开重试' }))
+      setLoadedModels(l => ({ ...l, [a]: true }))
+      setHints(h => ({ ...h, [a]: cached.length ? '刷新失败，显示缓存' : '' }))
+    } finally {
+      if (requests.current[a] === request) {
+        setLoadingModels(prev => ({ ...prev, [a]: false }))
+      }
     }
   }
 
-  /**
-   * Build the prefs payload for a send. `forRoom` / `extraAgents` matter for queued sends that
-   * drain while another room is open: fresh flags are per room, and every target needs explicit
-   * prefs so the main process never falls back to the currently inspected agent's write flag.
-   */
-  function buildPrefs(members: Agent[], forRoom: string, extraAgents: Agent[] = []): AgentPrefs {
+  function buildPrefs(
+    members: Agent[],
+    forRoom: string,
+    extraAgents: Agent[] = [],
+    providerModelsByAgent?: Partial<Record<Agent, ModelOption[]>>
+  ): AgentPrefs {
     const prefs: AgentPrefs = {}
     for (const a of new Set<Agent>([...members, ...extraAgents])) {
-      const m = selected[a] || ''
-      const activeM = catalog[a]?.find(opt => m ? opt.id === m : opt.isDefault)
-      const k = a + '/' + (activeM?.id || m)
+      const pool = providerModelsByAgent?.[a]?.length ? providerModelsByAgent[a] : catalog[a]
+      const activeM = resolveConfiguredModel(pool, selected[a])
+      const resolvedId = activeM?.id || selected[a] || ''
+      const k = a + '/' + resolvedId
       const ef = activeM?.efforts?.includes(efforts[k]) ? efforts[k] : ''
       const acc: AccessMode = accessModes[a] || 'read-only'
       prefs[a] = {
-        model: m,
+        model: resolvedId,
         effort: ef,
         ...(a === 'Codex' ? { fast: codexFast } : {}),
         write: acc !== 'read-only',
@@ -104,7 +128,7 @@ export function useAgentPrefs() {
     efforts, setEfforts,
     codexFast, setCodexFast,
     freshSessions, setFreshSessions,
-    catalog, hints, loadModels,
+    catalog, loadedModels, loadingModels, hints, loadModels,
     buildPrefs
   }
 }

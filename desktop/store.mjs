@@ -6,6 +6,7 @@ import { homedir } from 'node:os'
 import { syncRoomArchive, syncRoomBoardFile, removeRoomArchive, roomArchiveRelDir } from './context-archive.mjs'
 import { collectWorkspaceFacts, formatWorkspaceFactsBlock } from './context-facts.mjs'
 import { normalizeBoardCategory } from './board-distill.mjs'
+import { isFilesystemRoot } from './platform.mjs'
 
 const BOARD_PROMPT_LABELS = {
   constraint: '硬约束',
@@ -121,7 +122,7 @@ function normalizeAgent(name) {
 
 export function canonical(dir) {
   const resolved = realpathSync(dir)
-  if (!statSync(resolved).isDirectory() || resolved === '/' || resolved === homedir()) throw Error('请选择具体的项目文件夹')
+  if (!statSync(resolved).isDirectory() || isFilesystemRoot(resolved) || resolved === homedir()) throw Error('请选择具体的项目文件夹')
   return resolved
 }
 

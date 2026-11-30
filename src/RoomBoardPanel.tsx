@@ -180,7 +180,7 @@ export function RoomBoardPanel({
   const distillPopRef = useRef<HTMLDivElement>(null)
 
   const availableEngines = useMemo(
-    () => distillEngines.filter(e => e.available),
+    () => distillEngines.filter(e => e.available && e.models.some(m => Boolean(m.id))),
     [distillEngines]
   )
 
@@ -479,24 +479,11 @@ export function RoomBoardPanel({
 
               {activeEngineObj && (
                 <div className="bdp-models">
-                  <button
-                    type="button"
-                    className={'bdp-model-row' + (
-                      ((!distillPref.agent && activeEngineObj.agent === availableEngines[0]?.agent) ||
-                        (distillPref.agent === activeEngineObj.agent && !distillPref.model))
-                        ? ' selected' : ''
-                    )}
-                    onClick={() => {
-                      onChangeDistillPref({ agent: activeEngineObj.agent, model: '', modelLabel: '' })
-                      setDistillPopOpen(false)
-                    }}
-                  >
-                    <span>{activeEngineObj.agent} 默认配置</span>
-                    {((!distillPref.agent && activeEngineObj.agent === availableEngines[0]?.agent) ||
-                      (distillPref.agent === activeEngineObj.agent && !distillPref.model)) && <Check size={13} />}
-                  </button>
-                  {activeEngineObj.models.map(m => {
-                    const isSel = distillPref.agent === activeEngineObj.agent && distillPref.model === m.id
+                  {activeEngineObj.models.filter(m => Boolean(m.id)).map(m => {
+                    const activeDefault = activeEngineObj.models.find(x => x.isDefault) || activeEngineObj.models[0]
+                    const isSel = distillPref.agent === activeEngineObj.agent
+                      ? (distillPref.model ? distillPref.model === m.id : activeDefault?.id === m.id)
+                      : (!distillPref.agent && activeEngineObj.agent === availableEngines[0]?.agent && activeDefault?.id === m.id)
                     return (
                       <button
                         key={m.id}

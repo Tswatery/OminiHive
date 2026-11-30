@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, writeFileSync, symlinkSync, realpathSync } from 
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 
+import { IS_WIN, samePathForPlatform, userAppDataDir } from './platform.mjs'
+
 const DB_PATH = path.join(homedir(), '.cc-switch', 'cc-switch.db')
 const ALL_AGENTS = ['Claude', 'Codex', 'Antigravity', 'Gemini', 'OpenCode', 'Kimi', 'Qwen', 'OpenClaw', 'Grok', 'Hermes', 'Pi', 'MiniMax', 'DeepSeek', 'OhMyPi', 'WorkBuddy']
 const APP_TO_AGENT = {
@@ -47,6 +49,63 @@ function parseJson(raw, fallback = {}) {
   try { return JSON.parse(raw) } catch { return fallback }
 }
 
+export function extractProviderModels(agent, cfg = {}) {
+  if (!cfg || typeof cfg !== 'object') return []
+  if (agent === 'Claude' && cfg.env) {
+    return extractClaudeModelsFromEnv(cfg.env).map(m => ({ ...m, isDefault: m.role === cfg.model || m.id === cfg.model }))
+  }
+  if (agent === 'Codex') {
+    const out = []
+    const tomlModel = typeof cfg.config === 'string'
+      ? (cfg.config.match(/^\s*model\s*=\s*['"]([^'"]+)['"]/m)?.[1]?.trim() || '')
+      : ''
+    if (Array.isArray(cfg.modelCatalog?.models)) {
+      for (const m of cfg.modelCatalog.models) {
+        const id = String(m?.id || m?.slug || m || '').trim()
+        if (id) out.push({ id, label: String(m?.display_name || m?.name || id), isDefault: id === tomlModel })
+      }
+    }
+    if (tomlModel && !out.some(m => m.id === tomlModel)) {
+      out.unshift({ id: tomlModel, label: tomlModel, isDefault: true })
+    }
+    if (out.length && !out.some(m => m.isDefault)) out[0].isDefault = true
+    return out
+  }
+  if ((agent === 'Gemini' || agent === 'Antigravity') && cfg.env) {
+    const gm = String(cfg.env.GEMINI_MODEL || '').trim()
+    if (gm) return [{ id: gm, label: gm, isDefault: true }]
+  }
+  if (Array.isArray(cfg.models)) {
+    const out = cfg.models
+      .map(m => {
+        const id = String(typeof m === 'string' ? m : (m?.id || m?.slug || m?.model || m?.name || '')).trim()
+        const label = String(typeof m === 'string' ? m : (m?.display_name || m?.displayName || m?.label || m?.name || id)).trim()
+        return id ? { id, label: label || id, isDefault: id === cfg.model } : null
+      })
+      .filter(Boolean)
+    if (out.length && !out.some(m => m.isDefault)) out[0].isDefault = true
+    return out
+  }
+  if (cfg.models && typeof cfg.models === 'object') {
+    const provPrefix = agent === 'OpenCode' && cfg.provider ? `${cfg.provider}/` : ''
+    const out = Object.entries(cfg.models)
+      .map(([k, v]) => {
+        const id = String(k || '').trim()
+        if (!id) return null
+        const fullId = provPrefix && !id.includes('/') ? provPrefix + id : id
+        const label = String((v && typeof v === 'object' && (v.display_name || v.displayName || v.name || v.label)) || id).trim()
+        return { id: fullId, label: label || id, isDefault: fullId === cfg.model || id === cfg.model }
+      })
+      .filter(Boolean)
+    if (out.length && !out.some(m => m.isDefault)) out[0].isDefault = true
+    return out
+  }
+  if (typeof cfg.model === 'string' && cfg.model.trim()) {
+    const id = cfg.model.trim()
+    return [{ id, label: id, isDefault: true }]
+  }
+  return []
+}
 export function extractClaudeModelsFromEnv(env = {}) {
   return ['sonnet', 'opus', 'fable', 'haiku'].map(role => {
     const key = 'ANTHROPIC_DEFAULT_' + role.toUpperCase() + '_MODEL'
@@ -72,12 +131,7 @@ export function ccSwitchSummary() {
       const agent = APP_TO_AGENT[r.app_type]
       if (!agent) continue
       const cfg = parseJson(r.settings_config, {})
-      let models = []
-      if (agent === 'Claude' && cfg.env) {
-        models = extractClaudeModelsFromEnv(cfg.env).map(m => ({ ...m, isDefault: m.role === cfg.model }))
-      } else if (agent === 'Codex' && Array.isArray(cfg.modelCatalog?.models)) {
-        models = cfg.modelCatalog.models.map(m => ({ id: m.id || m.slug || m, label: m.display_name || m.name || m.id || m }))
-      }
+      const models = extractProviderModels(agent, cfg)
       providers[agent].push({
         id: r.id,
         name: r.name,
@@ -154,13 +208,13 @@ export function legacyCodexRollout(provider, session) {
 
 export function prepareCodexHome(provider, sharedHome) {
   if (!provider?.cfg) return null
-  const dir = path.join(homedir(), 'Library/Application Support/OminiHive/providers', encodeURIComponent(provider.id).replace(/\./g,'%2E'))
+  const dir = path.join(userAppDataDir(), 'providers', encodeURIComponent(provider.id).replace(/\./g,'%2E'))
   mkdirSync(dir, { recursive:true, mode:0o700 })
   const shared = path.join(sharedHome, 'sessions')
   mkdirSync(shared, {recursive:true, mode:0o700})
   const link = path.join(dir, 'sessions')
-  try { symlinkSync(shared, link, 'dir') } catch (e) {
-    if (e.code !== 'EEXIST' || realpathSync(link) !== realpathSync(shared)) throw e
+  try { symlinkSync(shared, link, IS_WIN ? 'junction' : 'dir') } catch (e) {
+    if (e.code !== 'EEXIST' || !samePathForPlatform(realpathSync(link), realpathSync(shared))) throw e
   }
   if (provider.cfg.auth && typeof provider.cfg.auth === 'object') {
     writeFileSync(path.join(dir, 'auth.json'), JSON.stringify(provider.cfg.auth, null, 2), {mode:0o600})

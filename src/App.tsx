@@ -39,7 +39,7 @@ import { RoomBoardPanel, type BoardCategory, type BoardItem, type DistillEngineO
 import { formatCompactTimeAgo } from './diffTools'
 import { cleanError } from './errors'
 import { loadJson } from './storage'
-import { useAgentPrefs, type AgentPrefs } from './useAgentPrefs'
+import { useAgentPrefs, resolveConfiguredModel, type AgentPrefs } from './useAgentPrefs'
 import { useSendQueue, type QueuedMessage } from './useSendQueue'
 import { SendQueueBar } from './SendQueueBar'
 import { TypewriterTitle, isAutoTitle } from './TypewriterTitle'
@@ -115,11 +115,17 @@ declare global {
       getProxyConfig(): Promise<{ mode: 'system' | 'custom' | 'off'; url: string; effectiveProxy: string; systemProxy: string }>
       setProxyConfig(cfg: { mode: 'system' | 'custom' | 'off'; url?: string }): Promise<{ mode: 'system' | 'custom' | 'off'; url: string; effectiveProxy: string; systemProxy: string }>
       listen(fn: () => void): () => void
+      platform?: string
     }
   }
 }
 
 const api = window.hive
+const hostPlatform = api.platform || 'darwin'
+const isWin = hostPlatform === 'win32'
+const isMac = hostPlatform === 'darwin'
+const modKeyLabel = isMac ? '⌘' : 'Ctrl+'
+document.documentElement.dataset.platform = hostPlatform
 const allAgents: Agent[] = ALL_AGENTS
 const coreAgents: Agent[] = CORE_AGENTS
 const agentClass: Record<Agent, string> = AGENT_CLASS
@@ -795,7 +801,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [roomTargetsMap, setRoomTargetsMap] = useState<Record<string, Agent[]>>(() => loadJson('ominihive:room-targets', {}))
   const {
     accessModes, setAccessModes, providers, setProviders, selected, setSelected,
-    efforts, setEfforts, codexFast, setCodexFast, freshSessions, setFreshSessions, catalog, hints, loadModels,
+    efforts, setEfforts, codexFast, setCodexFast, freshSessions, setFreshSessions, catalog, loadedModels, loadingModels, hints, loadModels,
     buildPrefs: buildPrefsFor
   } = useAgentPrefs()
   const [inspected, setInspected] = useState<Agent>(() => defaultTargets[0] || 'Codex')
@@ -1192,17 +1198,39 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     return () => clearTimeout(t)
   }, [error])
 
+  const roomAgentsKey = agents.join(',')
+  useEffect(() => {
+    if (!project) return
+    for (const a of agents) {
+      if (!loadedModels[a] && !loadingModels[a]) void loadModels(a)
+    }
+  }, [roomAgentsKey, Boolean(project)])
   useEffect(() => { if (project) void loadModels(agent) }, [agent, Boolean(project)])
 
-  const pickedProviderId = providers[agent] || ''
-  const activeProvider = ccSwitch?.providers?.[agent]?.find(p => p.id === pickedProviderId)
-  const effectiveModels: ModelOption[] = (activeProvider?.models?.length
-    ? activeProvider.models.map(m => ({ id: m.id, label: m.label, isDefault: m.isDefault, efforts: catalog[agent]?.[0]?.efforts || [] }))
-    : catalog[agent]) || []
+  const providerModelsByAgent = useMemo(() => {
+    const out: Partial<Record<Agent, ModelOption[]>> = {}
+    for (const a of allAgents) {
+      const pid = providers[a] || ''
+      const prov = pid ? ccSwitch?.providers?.[a]?.find(p => p.id === pid) : undefined
+      if (prov?.models?.length) {
+        out[a] = prov.models
+          .filter(m => Boolean(m.id))
+          .map(m => ({ id: m.id, label: m.label, isDefault: m.isDefault, efforts: catalog[a]?.[0]?.efforts || [] }))
+      }
+    }
+    return out
+  }, [providers, ccSwitch, catalog])
 
-  const picked = selected[agent] || ''
-  const activeModel = effectiveModels.find(m => picked ? m.id === picked : m.isDefault)
-  const effortKey = agent + '/' + (activeModel?.id || picked)
+  function effectiveModelsFor(a: Agent): ModelOption[] {
+    const fromProvider = providerModelsByAgent[a]
+    if (fromProvider?.length) return fromProvider
+    return (catalog[a] || []).filter(m => Boolean(m.id))
+  }
+
+  const effectiveModels: ModelOption[] = effectiveModelsFor(agent)
+  const activeModel = resolveConfiguredModel(effectiveModels, selected[agent])
+  const picked = activeModel?.id || ''
+  const effortKey = agent + '/' + picked
   const effort = activeModel?.efforts?.includes(efforts[effortKey]) ? efforts[effortKey] : ''
 
   const ownSkills = agentSkills[agent] || []
@@ -1382,7 +1410,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         }
         return
       }
-      if (!e.metaKey || e.ctrlKey || e.altKey) return
+      const primaryMod = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey)
+      if (!primaryMod || e.altKey) return
       if (e.key === 'k' || e.key === 'K') { e.preventDefault(); setQuickJumpOpen(v => !v) }
       else if (e.key === 'f' || e.key === 'F') {
         if (room) { e.preventDefault(); setFindOpen(true) }
@@ -1649,7 +1678,15 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   }
 
   function buildPrefs(forRoom: string = room, extraAgents: Agent[] = []): AgentPrefs {
-    return buildPrefsFor(agents, forRoom, extraAgents)
+    return buildPrefsFor(agents, forRoom, extraAgents, providerModelsByAgent)
+  }
+
+  function findUnconfiguredAgent(targetList: Agent[]): Agent | null {
+    for (const a of targetList) {
+      if (tree && !tree.agents[a]) return a
+      if (loadedModels[a] && effectiveModelsFor(a).length === 0) return a
+    }
+    return null
   }
 
   async function addImageFiles(files: FileList | File[]) {
@@ -1703,6 +1740,14 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     images: { name: string; dataUrl: string }[]
     restoreOnFail?: boolean
   }) {
+    const unconfigured = findUnconfiguredAgent(payload.targetList)
+    if (unconfigured) {
+      const msg = tree && !tree.agents[unconfigured]
+        ? `${unconfigured} 尚未安装 CLI，不可用`
+        : `${unconfigured} 尚未配置可用模型，请先完成配置后再使用`
+      setError(msg)
+      return msg
+    }
     setError('')
     setMention(null)
     setSlash(null)
@@ -1853,6 +1898,13 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     const list = (overrideTargets && overrideTargets.length ? overrideTargets : resumableTargets)
       .filter(a => !busyAgents.has(a))
     if (!list.length) return
+    const unconfigured = findUnconfiguredAgent(list)
+    if (unconfigured) {
+      setError(tree && !tree.agents[unconfigured]
+        ? `${unconfigured} 尚未安装 CLI，不可用`
+        : `${unconfigured} 尚未配置可用模型，请先完成配置后再使用`)
+      return
+    }
     setError('')
     setMention(null)
     setSlash(null)
@@ -1950,7 +2002,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   async function openFromMenu(targetPath: string, reveal: boolean) {
     setFileMenu(null)
     const ok = await (reveal ? api.revealPath(targetPath, room) : api.openPath(targetPath, room)).catch(() => false)
-    if (!ok) showToast('找不到文件：' + targetPath.split('/').slice(-2).join('/'), 'error')
+    if (!ok) showToast('找不到文件：' + targetPath.split(/[/\\]/).slice(-2).join('/'), 'error')
   }
 
   function handleOpenLightbox(items: LightboxImageItem[], index: number) {
@@ -1984,12 +2036,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               <span>OminiHive</span>
             </div>
             <div className="sidebar-top-actions">
-              <Tip side="bottom" content="打开本地项目 (⌘O)">
+              <Tip side="bottom" content={`打开本地项目 (${modKeyLabel}O)`}>
                 <button type="button" className="icon-btn" aria-label="打开本地项目" onClick={add}>
                   <FolderPlus size={16} />
                 </button>
               </Tip>
-              <Tip side="bottom" content="收起侧栏 (⌘/)">
+              <Tip side="bottom" content={`收起侧栏 (${modKeyLabel}/)`}>
                 <button type="button" className="icon-btn" aria-label="收起项目栏" onClick={() => setCollapsed(true)}>
                   <PanelLeft size={16} />
                 </button>
@@ -2005,7 +2057,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             >
               <Search size={13} />
               <span>搜索项目或讨论…</span>
-              <kbd>⌘K</kbd>
+              <kbd>{modKeyLabel}K</kbd>
             </button>
           </div>
 
@@ -2638,6 +2690,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                     onToggleFast={agent === 'Codex' ? () => setCodexFast(v => !v) : undefined}
                     onOpen={() => void loadModels(agent)}
                     hint={hints[agent]}
+                    loading={Boolean(loadingModels[agent] && !effectiveModels.length)}
+                    installed={tree ? Boolean(tree.agents[agent]) : true}
                   />
                 }
                 access={{ value: agentAccess, onChange: mode => setAccessModes(prev => ({ ...prev, [agent]: mode })) }}
@@ -2820,7 +2874,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               </button>
               <button type="button" onClick={() => void openFromMenu(fileMenu.path, true)}>
                 <FolderSearch size={13} />
-                <span>在访达中显示</span>
+                <span>{isWin ? '在资源管理器中显示' : isMac ? '在访达中显示' : '在文件夹中显示'}</span>
               </button>
             </>
           )}
@@ -2867,17 +2921,18 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           variant="statusbar"
           enabled={{
             Codex: enabledAgents.Codex !== false && !!tree?.agents?.Codex,
-            Antigravity: enabledAgents.Antigravity !== false && !!tree?.agents?.Antigravity
+            Antigravity: enabledAgents.Antigravity !== false && !!tree?.agents?.Antigravity,
+            Volcengine: true
           }}
         />
       </div>
       <div className="bottom-statusbar-right">
         <button type="button" className="statusbar-hint-btn" onClick={() => setQuickJumpOpen(true)} title="快速切换项目或讨论">
-          <kbd>⌘K</kbd> 快跳
+          <kbd>{modKeyLabel}K</kbd> 快跳
         </button>
         {room && (
           <button type="button" className="statusbar-hint-btn" onClick={() => setFindOpen(true)} title="在当前讨论中搜索">
-            <kbd>⌘F</kbd> 搜索
+            <kbd>{modKeyLabel}F</kbd> 搜索
           </button>
         )}
       </div>

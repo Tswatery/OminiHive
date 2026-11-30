@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process'
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, openSync, readSync, closeSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { spawnResolved, killProcessTree } from './platform.mjs'
 
 export const TITLE_MODEL = 'gpt-6.1-terra'
 const MAX_TITLE = 24
@@ -55,13 +55,13 @@ function runCodexExec({ exe, env, prompt, model, lean, timeoutMs }) {
     let child
     const done = text => {
       clearTimeout(timer)
-      try { child?.kill('SIGTERM') } catch {}
+      if (child) killProcessTree(child, 'SIGTERM')
       try { rmSync(dir, { recursive: true, force: true }) } catch {}
       resolve(text)
     }
     const timer = setTimeout(() => done(''), timeoutMs)
     try {
-      child = spawn(exe, args, { cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'] })
+      child = spawnResolved(exe, args, { cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'] })
     } catch {
       return done('')
     }

@@ -21,6 +21,7 @@ import { syncRoomExternal, listCodexSessions, listExternalSessions, loadExternal
 import { generateTitleWithCodex, looksLikeSmartTitle, appendClaudeTitle } from './auto-title.mjs'
 import { distillRoomBoard } from './board-distill.mjs'
 import { formatWorkspaceFactsBlock } from './context-facts.mjs'
+import { IS_MAC, IS_WIN, joinPathEnv } from './platform.mjs'
 
 app.setName('OminiHive')
 protocol.registerSchemesAsPrivileged([
@@ -191,7 +192,7 @@ async function autoNameRoom(roomId) {
 }
 
 function agentEnv() {
-  const env = { ...process.env, PATH: dirs.join(':') }
+  const env = { ...process.env, PATH: joinPathEnv(dirs) }
   for (const k of Object.keys(env)) if ((k.startsWith('CODEX_') && k !== 'CODEX_HOME') || k === 'CLAUDECODE') delete env[k]
   return env
 }
@@ -423,18 +424,42 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
   void autoNameRoom(room)
 }
 
+function winTitleBarOverlay(isDark = nativeTheme.shouldUseDarkColors) {
+  return {
+    color: '#00000000',
+    symbolColor: isDark ? '#f0eeea' : '#181715',
+    height: 48
+  }
+}
+
 function openWindow() {
+  const isDark = nativeTheme.shouldUseDarkColors
+  const frameOpts = IS_MAC
+    ? {
+        titleBarStyle: 'hiddenInset',
+        trafficLightPosition: { x: 16, y: 15 },
+        vibrancy: 'sidebar',
+        visualEffectState: 'active',
+        backgroundColor: '#00000000'
+      }
+    : IS_WIN
+      ? {
+          titleBarStyle: 'hidden',
+          titleBarOverlay: winTitleBarOverlay(isDark),
+          backgroundColor: isDark ? '#141413' : '#f7f5f0',
+          icon: path.join(root, 'assets/OminiHive.ico')
+        }
+      : {
+          backgroundColor: isDark ? '#141413' : '#f7f5f0'
+        }
+
   win = new BrowserWindow({
     title: 'OminiHive',
     width: 1220,
     height: 820,
     minWidth: 780,
     minHeight: 560,
-    titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 16, y: 15 },
-    vibrancy: 'sidebar',
-    visualEffectState: 'active',
-    backgroundColor: '#00000000',
+    ...frameOpts,
     webPreferences: {
       preload: path.join(root, 'desktop/preload.cjs'),
       sandbox: true,
@@ -470,8 +495,12 @@ else app.whenReady().then(async () => {
     probeWindow: async (_agent, model) => probeClaudeWindow({ exe: binary('Claude'), env: await antigravityEnv(agentEnv()), model }),
     onChange: () => changed()
   })
+  const arkName = IS_WIN ? 'arkcli.exe' : 'arkcli'
+  const arkBinary = app.isPackaged ? path.join(process.resourcesPath, arkName) : path.join(root, 'node_modules/.cache/ominihive', arkName)
+  const quota = createQuotaClient(arkBinary)
   const agentQuota = createAgentQuota({
     binary,
+    volcClient: existsSync(arkBinary) ? quota : null,
     file: path.join(app.getPath('userData'), 'agent-quota.json'),
     env: async () => antigravityEnv(agentEnv())
   })
@@ -546,11 +575,14 @@ else app.whenReady().then(async () => {
     return roomId
   })
   handle('remove', (kind, id) => { store.remove(kind, id); changed(); return store.tree() })
-  const arkBinary = app.isPackaged ? path.join(process.resourcesPath, 'arkcli') : path.join(root, 'node_modules/.cache/ominihive/arkcli')
-  const quota = createQuotaClient(arkBinary)
   handle('volcQuota', quota.read)
   handle('agentQuota', (force, provider) => provider ? agentQuota.readOne(String(provider), Boolean(force)) : agentQuota.read(Boolean(force)))
   handle('agentQuotaCached', () => agentQuota.peek())
+  handle('volcLogin', async () => {
+    const res = await quota.login()
+    void agentQuota.readOne('Volcengine', true)
+    return res
+  })
   handle('contextUsage', room => {
     const id = String(room || '')
     if (!id) return {}
@@ -558,7 +590,6 @@ else app.whenReady().then(async () => {
     void contextUsage.hydrate(id, bindings).then(touched => { if (touched) changed() })
     return contextUsage.snapshot(id)
   })
-  handle('volcLogin', quota.login)
   handle('clients', inventory)
   handle('ccSwitch', ccSwitchSummary)
   handle('getProxyConfig', () => getProxyStatus(agentEnv()))
@@ -716,7 +747,14 @@ else app.whenReady().then(async () => {
   handle('focusAntigravity', () => focusDesktopApp())
   handle('setTheme', mode => {
     nativeTheme.themeSource = mode === 'dark' || mode === 'light' ? mode : 'system'
-    return nativeTheme.shouldUseDarkColors
+    const isDark = nativeTheme.shouldUseDarkColors
+    if (IS_WIN && win && !win.isDestroyed()) {
+      try {
+        win.setTitleBarOverlay(winTitleBarOverlay(isDark))
+        win.setBackgroundColor(isDark ? '#141413' : '#f7f5f0')
+      } catch {}
+    }
+    return isDark
   })
   openWindow()
   for (const [agent, installed] of Object.entries(availability())) {

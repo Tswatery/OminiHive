@@ -4,7 +4,7 @@ import {
   claudeContextTokens, claudeWindowFromResult, readCodexTokenUsage, codexUsageFromRollout,
   claudeUsageFromTranscript, antigravityContextFromGenerators, claudeProjectDirName, createContextUsage
 } from '../desktop/context-usage.mjs'
-import { mapCodexRateLimits, parseAgyUsage, agyRanModelTurn, versionAtLeast } from '../desktop/agent-quota.mjs'
+import { mapCodexRateLimits, parseAgyUsage, agyRanModelTurn, versionAtLeast, mapVolcQuota } from '../desktop/agent-quota.mjs'
 
 test('claude context tokens sum input, cache and output', () => {
   assert.equal(claudeContextTokens({ input_tokens: 2, cache_creation_input_tokens: 1176, cache_read_input_tokens: 121537, output_tokens: 617 }), 123332)
@@ -217,4 +217,31 @@ test('antigravity desktop tool policy follows access mode', async () => {
   assert.deepEqual(autoApprovalPayload({ kind: 'runCommand', options: [{ id: 'allow', payload: { runCommand: { confirm: true } } }] }), { runCommand: { confirm: true } })
   // Questions need the user's answer; full access must not invent one.
   assert.equal(autoApprovalPayload({ kind: 'question', options: [{ id: 'once', payload: {} }] }), null)
+})
+
+test('volcengine coding plan maps into unified ProviderQuota windows and states', () => {
+  const ready = mapVolcQuota({
+    state: 'ready',
+    checkedAt: 1796002100000,
+    windows: [
+      { id: 'monthly', used: 0.19, reset: 1797868740000 },
+      { id: 'session', used: 0.02, reset: 1796019840000 },
+      { id: 'weekly', used: 0, reset: 1796572800000 }
+    ]
+  })
+  assert.equal(ready.provider, 'Volcengine')
+  assert.equal(ready.state, 'ready')
+  assert.equal(ready.plan, 'Coding Plan')
+  assert.deepEqual(ready.groups[0].buckets.map(b => [b.label, b.usedPercent]), [
+    ['5h', 0.02],
+    ['每周', 0],
+    ['每月', 0.19]
+  ])
+
+  const login = mapVolcQuota({ state: 'login', message: '请登录火山账号' })
+  assert.equal(login.state, 'login')
+  assert.equal(login.message, '请登录火山账号')
+
+  const empty = mapVolcQuota({ state: 'empty', message: '无生效套餐' })
+  assert.equal(empty.state, 'unavailable')
 })

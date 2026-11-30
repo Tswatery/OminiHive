@@ -115,7 +115,7 @@ export function readGitFacts(projectDir) {
   if (!projectDir || !existsSync(path.join(projectDir, '.git'))) {
     return { isRepo: false, branch: '', files: [], totalChanged: 0 }
   }
-  const opts = { cwd: projectDir, encoding: 'utf8', timeout: 1200, maxBuffer: 256 * 1024 }
+  const opts = { cwd: projectDir, encoding: 'utf8', timeout: 1200, maxBuffer: 256 * 1024, windowsHide: true }
   let branch = ''
   try {
     branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], opts).trim()

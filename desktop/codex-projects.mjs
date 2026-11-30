@@ -1,8 +1,8 @@
-import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import readline from 'node:readline'
+import { samePathForPlatform, spawnResolved, killProcessTree } from './platform.mjs'
 
 function normalizeDir(p) {
   if (!p || typeof p !== 'string') return ''
@@ -11,9 +11,7 @@ function normalizeDir(p) {
 }
 
 function sameDir(a, b) {
-  if (!a || !b) return false
-  if (a === b) return true
-  return process.platform === 'darwin' && a.toLowerCase() === b.toLowerCase()
+  return samePathForPlatform(a, b)
 }
 
 const hasRoots = p => Array.isArray(p?.roots) && p.roots.some(r => r?.path)
@@ -77,14 +75,14 @@ export function withCodexAppServer({ exe, cwd, env = process.env, timeoutMs = 12
       clearTimeout(timer)
       try { rl?.close() } catch {}
       try { child?.stdin?.end() } catch {}
-      try { child?.kill('SIGTERM') } catch {}
+      if (child) killProcessTree(child, 'SIGTERM')
       resolve(val)
     }
     const timer = setTimeout(() => finish(null), timeoutMs)
     timer.unref?.()
 
     try {
-      child = spawn(exe, ['app-server', '--stdio'], { cwd: cwd || undefined, env, stdio: ['pipe', 'pipe', 'ignore'] })
+      child = spawnResolved(exe, ['app-server', '--stdio'], { cwd: cwd || undefined, env, stdio: ['pipe', 'pipe', 'ignore'] })
     } catch {
       finish(null)
       return

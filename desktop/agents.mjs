@@ -1,12 +1,11 @@
 import {randomUUID} from 'node:crypto'
-import { promisify } from 'node:util'
-import { spawn,execFile } from 'node:child_process'
 import { existsSync, realpathSync, readFileSync, readdirSync, statSync, accessSync, constants, writeFileSync, unlinkSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 
 import {names,dirs,binary,initClients} from './clients.mjs'
+import {joinPathEnv,spawnChildOptions,spawnResolved,execFileResolved,killProcessTree} from './platform.mjs'
 import {desktopApp,runDesktopTurn} from './antigravity-desktop.mjs'
 import {ensureCodexProject,syncCodexProjectStandalone,setCodexThreadNameStandalone} from './codex-projects.mjs'
 import {antigravityEnv} from './antigravity-env.mjs'
@@ -14,12 +13,23 @@ import {resolveProviderConfig,prepareCodexHome,legacyCodexRollout} from './ccswi
 import {EFFORT_LEVELS,isValidEffort,normalizeModelEfforts,applyReasoningEffort} from './reasoning.mjs'
 import {createStepAdapter} from './step-tracker.mjs'
 import {claudeContextTokens,claudeWindowFromResult,claudeSessionFile,antigravitySessionFile,readCodexTokenUsage} from './context-usage.mjs'
+import {
+  parseGeminiConfiguredModels,
+  parseOpenCodeConfiguredModels,
+  parseOpenClawConfiguredModels,
+  parseHermesConfiguredModels,
+  parseQwenConfiguredModels,
+  parseGrokModelsOutput,
+  parsePiConfiguredModels,
+  parseMiniMaxConfiguredModels,
+  readFileIfExists
+} from './harness-models.mjs'
 
 // Every agent CLI runs in its own process group (detached). Track them so app quit can
 // terminate the whole group synchronously instead of leaving orphaned CLIs behind.
 const liveChildren=new Set()
 export function killAllAgentProcesses(signal='SIGTERM'){
-  for(const child of liveChildren){try{process.kill(-child.pid,signal)}catch{}}
+  for(const child of liveChildren){killProcessTree(child,signal)}
 }
 export {availability} from './clients.mjs'
 const ordered=EFFORT_LEVELS
@@ -246,11 +256,16 @@ function resolveKimiActiveModelLabel(selectedId = '') {
   const def = list.find(m => m.isDefault) || list[0]
   return def?.label || def?.id || ''
 }
-function claudeModels(env){
-  return ['sonnet','opus','fable','haiku'].map(role=>{
+function claudeModels(env, explicitModel = ''){
+  const list=['sonnet','opus','fable','haiku'].map(role=>{
     const key='ANTHROPIC_DEFAULT_'+role.toUpperCase()+'_MODEL'
     return {role,id:env[key]||role,label:env[key+'_NAME']||env[key]||role}
   })
+  const direct=String(explicitModel||env.ANTHROPIC_MODEL||'').trim()
+  if(direct && !list.some(m=>m.id===direct || m.role===direct)){
+    list.unshift({role:direct,id:direct,label:direct})
+  }
+  return list
 }
 export async function modelList(agent,cwd){
   const list = await loadRawModelList(agent,cwd)
@@ -258,45 +273,127 @@ export async function modelList(agent,cwd){
 }
 async function loadRawModelList(agent,cwd){
   await initClients()
-  if(!Object.hasOwn(names,agent)||!binary(agent))throw Error('未找到本机客户端')
+  if(!Object.hasOwn(names,agent)||!binary(agent))return []
   if(agent==='Claude'){
+    const settingsFile=path.join(homedir(),'.claude/settings.json')
+    const credsFile=path.join(homedir(),'.claude/.credentials.json')
+    const settingsRaw=readFileIfExists(settingsFile)
+    let parsedSettings={}
+    try{parsedSettings=settingsRaw?JSON.parse(settingsRaw):{}}catch{}
+    const hasConfig=Boolean(
+      existsSync(credsFile)||
+      parsedSettings?.model||
+      parsedSettings?.env?.ANTHROPIC_API_KEY||
+      parsedSettings?.env?.ANTHROPIC_AUTH_TOKEN||
+      process.env.ANTHROPIC_API_KEY||
+      process.env.ANTHROPIC_AUTH_TOKEN
+    )
+    if(!hasConfig)return []
     const env={...process.env}
     const role=claudeConfig(env,[])
-    const {stdout}=await promisify(execFile)(binary(agent),['--help'],{timeout:5000})
-    const flags=stdout.match(/--effort <level>[^(]*\(([^)]+)\)/)?.[1]?.split(',').map(x=>x.trim())||[]
-    return claudeModels(env).map(m=>({...m,isDefault:m.role===role,efforts:ordered.filter(e=>flags.includes(e))}))
+    let flags=[]
+    try{
+      const {stdout}=await execFileResolved(binary(agent),['--help'],{timeout:5000})
+      flags=stdout.match(/--effort <level>[^(]*\(([^)]+)\)/)?.[1]?.split(',').map(x=>x.trim())||[]
+    }catch{}
+    const list=claudeModels(env,parsedSettings?.model).map(m=>({
+      ...m,
+      isDefault:m.role===role||m.id===role,
+      efforts:ordered.filter(e=>flags.includes(e))
+    }))
+    if(list.length&&!list.some(m=>m.isDefault))list[0].isDefault=true
+    return list
   }
-  if(agent==='Codex')return execute({agent,cwd,signal:AbortSignal.timeout(16000),catalogOnly:true})
+  if(agent==='Codex'){
+    try{
+      const list=await execute({agent,cwd,signal:AbortSignal.timeout(16000),catalogOnly:true})
+      return Array.isArray(list)?list:[]
+    }catch{return []}
+  }
   if(agent==='Gemini'){
-    return [
-      {id:'gemini-2.5-pro',label:'Gemini 2.5 Pro',efforts:[],isDefault:true},
-      {id:'gemini-2.5-flash',label:'Gemini 2.5 Flash',efforts:[]}
-    ]
+    const h=homedir()
+    return parseGeminiConfiguredModels({
+      envText:readFileIfExists(path.join(h,'.gemini/.env')),
+      settingsText:readFileIfExists(path.join(h,'.gemini/settings.json')),
+      hasOauthCreds:existsSync(path.join(h,'.gemini/oauth_creds.json')),
+      processEnv:process.env
+    })
   }
   if(agent==='OpenCode'){
-    try{
-      const {stdout}=await promisify(execFile)(binary(agent),['models'],{cwd,timeout:12000,env:{...process.env,PATH:dirs.join(':')}})
-      const list=stdout.trim().split(/\r?\n/).filter(Boolean).slice(0,20).map((line,i)=>({id:line.trim(),label:line.trim(),efforts:[],isDefault:i===0}))
-      if(list.length)return list
-    }catch{}
-    return [{id:'',label:'跟随 OpenCode 默认',efforts:[],isDefault:true}]
+    const h=homedir()
+    const fromCfg=parseOpenCodeConfiguredModels({
+      jsonTexts:[
+        readFileIfExists(path.join(h,'.config/opencode/opencode.jsonc')),
+        readFileIfExists(path.join(h,'.config/opencode/opencode.json'))
+      ]
+    })
+    if(fromCfg.length)return fromCfg
+    if(existsSync(path.join(h,'.local/share/opencode/auth.json'))){
+      try{
+        const {stdout}=await execFileResolved(binary(agent),['models'],{cwd,timeout:10000,env:{...process.env,PATH:joinPathEnv(dirs)}})
+        const list=stdout.trim().split(/\r?\n/).map(s=>s.trim()).filter(Boolean).slice(0,20).map((id,i)=>({id,label:id,efforts:[],isDefault:i===0}))
+        if(list.length)return list
+      }catch{}
+    }
+    return []
   }
   if(agent==='Kimi'){
     let providerJson=''
     try{
-      const {stdout}=await promisify(execFile)(binary(agent),['provider','list','--json'],{timeout:5000,env:{...process.env,PATH:dirs.join(':')}})
+      const {stdout}=await execFileResolved(binary(agent),['provider','list','--json'],{timeout:5000,env:{...process.env,PATH:joinPathEnv(dirs)}})
       providerJson=stdout||''
     }catch{}
-    const list=parseKimiModels({tomlTexts:readKimiTomlFiles(),providerJson})
-    if(list.length)return list
-    return [{id:'kimi-for-coding',label:'Kimi for Coding',efforts:[],isDefault:true}]
+    return parseKimiModels({tomlTexts:readKimiTomlFiles(),providerJson})
   }
-  if(agent==='Qwen')return [{id:'',label:'跟随 Qwen 默认配置',efforts:[],isDefault:true},{id:'qwen3-coder-plus',label:'Qwen3 Coder Plus',efforts:[]}]
-  if(agent==='OpenClaw')return [{id:'',label:'跟随 OpenClaw 默认配置',efforts:[],isDefault:true}]
-  if(agent==='Grok')return [{id:'',label:'跟随 Grok 默认配置',efforts:[],isDefault:true},{id:'grok-4',label:'Grok 4',efforts:[]}]
-  if(agent==='Hermes')return [{id:'',label:'跟随 Hermes 默认配置',efforts:[],isDefault:true}]
-  if(agent==='Pi')return [{id:'',label:'跟随 Pi 默认配置',efforts:[],isDefault:true}]
-  if(agent==='MiniMax')return [{id:'',label:'跟随 MiniMax 默认配置',efforts:[],isDefault:true}]
+  if(agent==='Qwen'){
+    const h=homedir()
+    return parseQwenConfiguredModels({
+      envText:readFileIfExists(path.join(h,'.qwen/.env')),
+      settingsText:readFileIfExists(path.join(h,'.qwen/settings.json')),
+      processEnv:process.env
+    })
+  }
+  if(agent==='OpenClaw'){
+    const h=homedir()
+    return parseOpenClawConfiguredModels({
+      jsonText:readFileIfExists(path.join(h,'.openclaw/openclaw.json'))||readFileIfExists(path.join(h,'.openclaw/config.json'))
+    })
+  }
+  if(agent==='Grok'){
+    try{
+      const {stdout,stderr}=await execFileResolved(binary(agent),['models'],{cwd,timeout:6000,env:{...process.env,PATH:joinPathEnv(dirs)}})
+      return parseGrokModelsOutput({
+        stdout:(stdout||'')+'\n'+(stderr||''),
+        hasApiKey:Boolean(process.env.XAI_API_KEY)
+      })
+    }catch(e){
+      return parseGrokModelsOutput({
+        stdout:(e?.stdout||'')+'\n'+(e?.stderr||''),
+        hasApiKey:Boolean(process.env.XAI_API_KEY)
+      })
+    }
+  }
+  if(agent==='Hermes'){
+    const h=homedir()
+    return parseHermesConfiguredModels({
+      yamlText:readFileIfExists(path.join(h,'.hermes/config.yaml'))||readFileIfExists(path.join(h,'.hermes/config.yml'))
+    })
+  }
+  if(agent==='Pi'){
+    const h=homedir()
+    return parsePiConfiguredModels({
+      settingsText:readFileIfExists(path.join(h,'.pi/agent/settings.json')),
+      modelsText:readFileIfExists(path.join(h,'.pi/agent/models.json'))
+    })
+  }
+  if(agent==='MiniMax'){
+    const h=homedir()
+    return parseMiniMaxConfiguredModels({
+      jsonText:readFileIfExists(path.join(h,'.minimax/config.json')),
+      envText:readFileIfExists(path.join(h,'.minimax/.env')),
+      processEnv:process.env
+    })
+  }
   if(agent==='DeepSeek'){
     const out=[]
     const seen=new Set()
@@ -329,7 +426,7 @@ async function loadRawModelList(agent,cwd){
         return out
       }
     }catch{}
-    return [{id:'',label:'跟随 DeepSeek Harness 默认配置',efforts:[],isDefault:true}]
+    return []
   }
   if(agent==='OhMyPi'){
     const ompEfforts=['off','low','medium','high','xhigh','max']
@@ -374,10 +471,10 @@ async function loadRawModelList(agent,cwd){
         return out
       }
     }catch{}
-    return [{id:'',label:'跟随 Oh My Pi 默认配置',efforts:ompEfforts,isDefault:true}]
+    return []
   }
   if(agent==='WorkBuddy'){
-    const out=[{id:'',label:'Auto (WorkBuddy 默认)',efforts:[],isDefault:true}]
+    const out=[]
     const seen=new Set(['','auto'])
     try{
       const cacheDir=path.join(homedir(),'.workbuddy','cache')
@@ -395,31 +492,36 @@ async function loadRawModelList(agent,cwd){
             for(const id of orderedIds){
               if(!id||seen.has(id))continue
               seen.add(id)
-              out.push({id,label:nameMap.get(id)||id,efforts:[],isDefault:false})
+              out.push({id,label:nameMap.get(id)||id,efforts:[],isDefault:out.length===0})
             }
-            if(out.length>1)return out
+            if(out.length)return out
           }catch{}
         }
       }
     }catch{}
     const exe=binary(agent)
     try{
-      const isMjs=exe.endsWith('.mjs')
-      const {stdout}=await promisify(execFile)(isMjs?process.execPath:exe,isMjs?[exe,'--help']:['--help'],{timeout:5000,env:{...process.env,PATH:dirs.join(':'),...(isMjs?{ELECTRON_RUN_AS_NODE:'1'}:{})}})
+      const {stdout}=await execFileResolved(exe,['--help'],{timeout:5000,env:{...process.env,PATH:joinPathEnv(dirs)}})
       const raw=stdout.match(/Currently supported:\s*\(([^)]+)\)/i)?.[1]
       if(raw){
         for(const id of raw.split(',').map(s=>s.trim()).filter(Boolean)){
           if(seen.has(id))continue
           seen.add(id)
-          out.push({id,label:id,efforts:[],isDefault:false})
+          out.push({id,label:id,efforts:[],isDefault:out.length===0})
         }
-        if(out.length>1)return out
+        if(out.length)return out
       }
     }catch{}
-    return out
+    return []
   }
-  const {stdout}=await promisify(execFile)(binary(agent),['models'],{cwd,timeout:16000,env:await antigravityEnv({...process.env,PATH:dirs.join(':')})})
-  return gravityModels(stdout)
+  try{
+    const {stdout}=await execFileResolved(binary(agent),['models'],{cwd,timeout:16000,env:await antigravityEnv({...process.env,PATH:joinPathEnv(dirs)})})
+    const list=gravityModels(stdout)
+    if(list.length&&!list.some(m=>m.isDefault))list[0].isDefault=true
+    return list
+  }catch{
+    return []
+  }
 }
 function claudeConfig(env,args,model,provider=null) {
   // Restricted mode ignores user settings. Inherit only the user's provider configuration.
@@ -434,7 +536,8 @@ function claudeConfig(env,args,model,provider=null) {
   for (const [key,value] of Object.entries(settings.env||{})) {
     if (/^ANTHROPIC_(AUTH_TOKEN|API_KEY|BASE_URL|MODEL|DEFAULT_(FABLE|OPUS|HAIKU|SONNET)_MODEL(_NAME)?)$/.test(key) && typeof value==='string') env[key]=value
   }
-  const selected=model?claudeModels(env).find(m=>m.id===model):null
+  const models=claudeModels(env,settings.model)
+  const selected=model?models.find(m=>m.id===model||m.role===model):null
   if(model&&!selected)throw Error('Claude 路由已变更，请重新选择模型')
   const role=selected?.role||settings.model
   if(typeof role==='string')args.push('--model',role)
@@ -446,7 +549,7 @@ export async function syncCodexProject(cwd, projectName = '') {
     await initClients()
     const exe = binary('Codex')
     if (!exe) return null
-    const env = await antigravityEnv({ ...process.env, PATH: dirs.join(':') })
+    const env = await antigravityEnv({ ...process.env, PATH: joinPathEnv(dirs) })
     return await syncCodexProjectStandalone({ exe, cwd, projectName, env })
   } catch {
     return null
@@ -458,7 +561,7 @@ export async function setCodexThreadName(threadId, name) {
     await initClients()
     const exe = binary('Codex')
     if (!exe) return false
-    const env = await antigravityEnv({ ...process.env, PATH: dirs.join(':') })
+    const env = await antigravityEnv({ ...process.env, PATH: joinPathEnv(dirs) })
     return await setCodexThreadNameStandalone({ exe, threadId, name, env })
   } catch {
     return false
@@ -488,7 +591,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     return runDesktopTurn({app:gravityApp,cwd,projectName,prompt,historyPrompt,title,titleLocked,session,images,write,accessMode,model,effort,signal,emit})
   }
   if (agent === 'Antigravity') emit('log', provider ? '当前渠道使用独立 CLI 会话。' : '未安装 Antigravity 桌面端，使用本机 CLI 会话。')
-  const env={...process.env, PATH:dirs.join(':')}
+  const env={...process.env, PATH:joinPathEnv(dirs)}
   for(const k of Object.keys(env)) if(k.startsWith('CODEX_') || k==='CLAUDECODE') {
     if (k!=='CODEX_HOME' && k!=='CODEX_SQLITE_HOME') delete env[k]
   }
@@ -576,11 +679,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     if(session)args.push('--resume',session)
   }
   if(effort && !codex) applyReasoningEffort({agent,effort,args,env,emit})
-  const isMjsExe = exe.endsWith('.mjs')
-  const spawnCmd = isMjsExe ? process.execPath : exe
-  const spawnArgs = isMjsExe ? [exe, ...args] : args
-  if (isMjsExe) env.ELECTRON_RUN_AS_NODE = '1'
-  const child=spawn(spawnCmd,spawnArgs,{cwd,env:await antigravityEnv(env),stdio:'pipe',detached:true})
+  const child=spawnResolved(exe,args,spawnChildOptions({cwd,env:await antigravityEnv(env),stdio:'pipe'}))
   liveChildren.add(child)
   child.once('close',()=>liveChildren.delete(child))
   const lines=createInterface({input:child.stdout})
@@ -591,7 +690,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
   const done=new Promise((resolve,reject)=>{ finish=err=>err?reject(err):resolve() })
   done.catch(()=>{})
   function fail(e){failure=e;finish(e);for(const p of pending.values())p.reject(e);pending.clear()}
-  function stop(){try{process.kill(-child.pid,'SIGTERM')}catch{}}
+  function stop(){killProcessTree(child,'SIGTERM')}
   const aborted=()=>{
     if(codex && !closed && codexThreadId && codexTurnId && !codexInterruptSent){
       codexInterruptSent=true
@@ -1292,12 +1391,12 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
         await wait(exited,1200)
       }
       if(!closed){
-        try{process.kill(-child.pid,'SIGKILL')}catch{}
+        killProcessTree(child,'SIGKILL')
         await wait(exited,500)
       }
     }else{
       lines.close();stop()
-      const kill=setTimeout(()=>{try{process.kill(-child.pid,'SIGKILL')}catch{}},1200)
+      const kill=setTimeout(()=>{killProcessTree(child,'SIGKILL')},1200)
       kill.unref();child.once('close',()=>clearTimeout(kill))
     }
   }

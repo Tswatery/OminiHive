@@ -1,14 +1,14 @@
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
-import { accessSync, constants, realpathSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import {
   managedCodex, managedGemini, managedOpenCode, managedQwen, managedOpenClaw,
   managedPi, managedDeepSeek, managedMiniMax, managedOhMyPi, installClient
 } from './upgrade.mjs'
-
-const run = promisify(execFile)
+import {
+  IS_MAC, IS_WIN, buildSearchDirs, candidateExecutablePaths,
+  checkExecutableAccess, execFileResolved, joinPathEnv
+} from './platform.mjs'
 export const names = {
   Codex: 'codex',
   Claude: 'claude',
@@ -45,25 +45,19 @@ export const installHints = {
   WorkBuddy: '自动复用本机 WorkBuddy.app 内置 CLI 或独立 codebuddy CLI'
 }
 
-export const dirs = [
-  path.join(homedir(), '.local/bin'),
-  path.join(homedir(), '.kimi-code/bin'),
-  path.join(homedir(), '.opencode/bin'),
-  path.join(homedir(), '.hermes/bin'),
-  path.join(homedir(), '.omp/bin'),
-  path.join(homedir(), '.bun/bin'),
-  path.join(homedir(), '.cargo/bin'),
-  '/opt/homebrew/bin',
-  '/usr/local/bin',
-  ...(process.env.PATH || '').split(':').filter(path.isAbsolute)
-]
+export const dirs = buildSearchDirs()
 
 const bundled = 'ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
 const bundledWorkBuddy = 'WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/dist/codebuddy-lite-wb.mjs'
+const agyPlatformKey = IS_WIN
+  ? ('windows_' + (process.arch === 'arm64' ? 'arm64' : 'amd64'))
+  : IS_MAC
+    ? ('darwin_' + (process.arch === 'arm64' ? 'arm64' : 'amd64'))
+    : ('linux_' + (process.arch === 'arm64' ? 'arm64' : 'amd64'))
 const releases = {
   Codex: 'https://api.github.com/repos/openai/codex/releases/latest',
   Claude: 'https://downloads.claude.ai/claude-code-releases/latest',
-  Antigravity: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_' + (process.arch === 'arm64' ? 'arm64' : 'amd64') + '.json',
+  Antigravity: 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/' + agyPlatformKey + '.json',
   Gemini: 'https://registry.npmjs.org/@google/gemini-cli/latest',
   OpenCode: 'https://registry.npmjs.org/opencode-ai/latest',
   Qwen: 'https://registry.npmjs.org/@qwen-code/qwen-code/latest',
@@ -87,13 +81,17 @@ function compare(a, b) {
 }
 
 async function discover(agent) {
-  const candidates = dirs.map(dir => path.join(dir, names[agent]))
+  const candidates = dirs.flatMap(dir => candidateExecutablePaths(dir, names[agent]))
   if (agent === 'Codex') {
     candidates.unshift(managedCodex)
-    candidates.push('/Applications/' + bundled, path.join(homedir(), 'Applications', bundled))
+    if (IS_MAC) candidates.push('/Applications/' + bundled, path.join(homedir(), 'Applications', bundled))
   }
   if (agent === 'WorkBuddy') {
-    candidates.push('/Applications/' + bundledWorkBuddy, path.join(homedir(), 'Applications', bundledWorkBuddy))
+    if (IS_MAC) candidates.push('/Applications/' + bundledWorkBuddy, path.join(homedir(), 'Applications', bundledWorkBuddy))
+    if (IS_WIN) {
+      const localAppData = process.env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local')
+      candidates.push(path.join(localAppData, 'Programs', 'WorkBuddy', 'resources', 'app.asar.unpacked', 'cli', 'dist', 'codebuddy-lite-wb.mjs'))
+    }
   }
   if (agent === 'Gemini') candidates.unshift(managedGemini)
   if (agent === 'OpenCode') candidates.unshift(managedOpenCode)
@@ -107,16 +105,14 @@ async function discover(agent) {
   const seen = new Set()
   const rows = await Promise.all(candidates.map(async file => {
     try {
-      const isMjs = file.endsWith('.mjs')
-      accessSync(file, isMjs ? constants.R_OK : constants.X_OK)
+      checkExecutableAccess(file)
       const real = realpathSync(file)
-      if (seen.has(real)) return
-      seen.add(real)
+      const seenKey = IS_WIN ? real.toLowerCase() : real
+      if (seen.has(seenKey)) return
+      seen.add(seenKey)
       try {
-        const execBin = isMjs ? process.execPath : file
-        const execArgs = isMjs ? [file, '--version'] : ['--version']
-        const execEnv = { ...process.env, PATH: dirs.join(':'), ...(isMjs ? { ELECTRON_RUN_AS_NODE: '1' } : {}) }
-        const { stdout, stderr } = await run(execBin, execArgs, { timeout: 4000, env: execEnv })
+        const execEnv = { ...process.env, PATH: joinPathEnv(dirs) }
+        const { stdout, stderr } = await execFileResolved(file, ['--version'], { timeout: 4000, env: execEnv })
         const current = version(stdout || stderr || '')
         return { path: file, version: current || '0.0.0' }
       } catch {

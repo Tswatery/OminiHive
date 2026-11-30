@@ -20,4 +20,5 @@ api.listen = fn => {
   ipcRenderer.on('changed', update)
   return () => ipcRenderer.removeListener('changed', update)
 }
+api.platform = process.platform
 contextBridge.exposeInMainWorld('hive', api)

@@ -8428,3 +8428,109 @@ main {
 
 .board-fact-cmd.ok em { color: var(--success); }
 .board-fact-cmd.err em { color: var(--danger); }
+
+/* Volcengine login CTA inside unified AgentQuota popover */
+.qp-card-main-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.qp-login-row {
+  padding: 0 12px 10px 41px;
+}
+
+.qp-login-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 540;
+  background: var(--accent);
+  color: var(--accent-ink);
+  transition: background-color 0.12s ease, opacity 0.12s ease;
+}
+
+.qp-login-btn:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.qp-login-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Unavailable / unconfigured Harness model indicator */
+.toolbar .tool-chip.model-chip.unavailable {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: rgba(214, 59, 59, 0.22);
+}
+
+.toolbar .tool-chip.model-chip.unavailable:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.model-unavail-ico {
+  flex: none;
+}
+
+.model-unavailable-empty {
+  padding: 16px 12px 14px;
+  text-align: left;
+}
+
+.model-unavailable-empty strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 6px;
+}
+
+.model-unavailable-empty p {
+  margin: 0;
+  font-size: 11.8px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+/* Windows titleBarOverlay & non-macOS window chrome adjustments */
+:root[data-platform="win32"] html,
+:root[data-platform="win32"] body,
+:root[data-platform="win32"] #root {
+  background: var(--bg-main);
+}
+
+:root[data-platform="win32"] .shell > aside:first-child:not(.preview-drawer):not(.board-panel):not(.file-drawer) {
+  padding-top: 12px;
+}
+
+:root[data-platform="win32"] .chathead.with-traffic-lights {
+  padding-left: 18px;
+}
+
+:root[data-platform="win32"] .board-head,
+:root[data-platform="win32"] .file-drawer-head {
+  -webkit-app-region: drag;
+}
+
+:root[data-platform="win32"] .board-head button,
+:root[data-platform="win32"] .file-drawer-head button {
+  -webkit-app-region: no-drag;
+}
+
+/* Reserve top-right safe area (144px) for native Windows caption controls (— □ ×) on whichever pane sits at the right edge */
+:root[data-platform="win32"] .shell:not(:has(> .preview-drawer, > .board-panel, > .file-drawer)) .chathead,
+:root[data-platform="win32"] .shell:not(:has(> .board-panel, > .file-drawer)) > .preview-drawer .preview-drawer-head,
+:root[data-platform="win32"] .shell:not(:has(> .file-drawer)) > .board-panel .board-head,
+:root[data-platform="win32"] .shell > .file-drawer .file-drawer-head {
+  padding-right: 144px;
+}
+
+:root[data-platform="win32"] .lightbox-bar {
+  padding: 0 144px 0 16px;
+}

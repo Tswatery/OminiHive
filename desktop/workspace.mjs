@@ -20,12 +20,17 @@ const TEXT_EXTS = new Set([
 ])
 
 function findSoffice() {
-  const candidates = [
-    '/Applications/LibreOffice.app/Contents/MacOS/soffice',
-    path.join(homedir(), '.local', 'bin', 'soffice'),
-    '/opt/homebrew/bin/soffice',
-    '/usr/local/bin/soffice'
-  ]
+  const candidates = process.platform === 'win32'
+    ? [
+        path.join(process.env.ProgramFiles || 'C:\\Program Files', 'LibreOffice', 'program', 'soffice.exe'),
+        path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'LibreOffice', 'program', 'soffice.exe')
+      ]
+    : [
+        '/Applications/LibreOffice.app/Contents/MacOS/soffice',
+        path.join(homedir(), '.local', 'bin', 'soffice'),
+        '/opt/homebrew/bin/soffice',
+        '/usr/local/bin/soffice'
+      ]
   for (const c of candidates) {
     if (existsSync(c)) return c
   }
@@ -158,7 +163,7 @@ async function convertOfficeToPdf(resolved, st) {
         '--outdir', cacheDir,
         resolved
       ],
-      { timeout: 45000 }
+      { timeout: 45000, windowsHide: true }
     )
     if (existsSync(expectedPdf)) return expectedPdf
     const found = readdirSync(cacheDir).find(f => f.toLowerCase().endsWith('.pdf'))
@@ -186,9 +191,17 @@ async function renderQuickLookPng(resolved, st) {
 
 const TEXT_PREVIEW_BYTES = 262144
 // Credential stores that a link in agent output must never surface in the preview pane.
-const SENSITIVE_DIRS = ['.ssh', '.gnupg', '.aws', '.kube', '.docker', '.config/gcloud', 'Library/Keychains', 'Library/Cookies']
-// Opening these with the default app runs code; reveal them in Finder instead.
-const EXECUTABLE_EXTS = new Set(['.app', '.command', '.tool', '.sh', '.zsh', '.bash', '.csh', '.fish', '.terminal', '.workflow', '.scpt', '.scptd', '.applescript', '.jar', '.pkg', '.mpkg', '.action', '.prefpane', '.webloc', '.inetloc', '.fileloc'])
+const SENSITIVE_DIRS = [
+  '.ssh', '.gnupg', '.aws', '.kube', '.docker', '.config/gcloud',
+  'Library/Keychains', 'Library/Cookies',
+  'AppData/Roaming/Microsoft/Credentials', 'AppData/Local/Microsoft/Credentials'
+]
+// Opening these with the default app runs code; reveal them in Finder / Explorer instead.
+const EXECUTABLE_EXTS = new Set([
+  '.app', '.command', '.tool', '.sh', '.zsh', '.bash', '.csh', '.fish', '.terminal', '.workflow',
+  '.scpt', '.scptd', '.applescript', '.jar', '.pkg', '.mpkg', '.action', '.prefpane', '.webloc', '.inetloc', '.fileloc',
+  '.exe', '.bat', '.cmd', '.ps1', '.vbs', '.wsf', '.wsh', '.msi', '.msp', '.scr', '.com', '.pif', '.lnk', '.reg', '.hta'
+])
 
 export function isSensitivePath(resolved) {
   let real = resolved
@@ -208,8 +221,8 @@ export function opensAsProgram(resolved) {
   try {
     const st = statSync(resolved)
     if (st.isDirectory()) return false
-    // A plain file with an exec bit and no document extension is a script or binary.
-    return st.isFile() && (st.mode & 0o111) !== 0 && !ext
+    // A plain file with an exec bit and no document extension on Unix is a script or binary.
+    return process.platform !== 'win32' && st.isFile() && (st.mode & 0o111) !== 0 && !ext
   } catch {
     return false
   }
@@ -304,8 +317,8 @@ export async function getGitStatus(rootDir) {
   if (!rootDir || !existsSync(rootDir)) return { isRepo: false, branch: '', files: {}, dirs: {}, changes: [] }
   try {
     const [{ stdout: statusOut }, branchRes] = await Promise.all([
-      execFileAsync('git', ['-C', rootDir, '-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'], { timeout: 2500, maxBuffer: 4 * 1024 * 1024 }),
-      execFileAsync('git', ['-C', rootDir, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeout: 1500 }).catch(() => ({ stdout: '' }))
+      execFileAsync('git', ['-C', rootDir, '-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'], { timeout: 2500, maxBuffer: 4 * 1024 * 1024, windowsHide: true }),
+      execFileAsync('git', ['-C', rootDir, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeout: 1500, windowsHide: true }).catch(() => ({ stdout: '' }))
     ])
     const files = {}
     const dirs = {}
@@ -375,7 +388,7 @@ export async function getFileDiff(rootDir, filePath) {
     const { stdout } = await execFileAsync(
       'git',
       ['-C', rootReal, '-c', 'core.quotepath=false', 'diff', 'HEAD', '--unified=3', '--', rel],
-      { timeout: 3000, maxBuffer: 2 * 1024 * 1024 }
+      { timeout: 3000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }
     )
     if (stdout && stdout.trim()) {
       const capped = stdout.length > MAX_DIFF_BYTES ? stdout.slice(0, MAX_DIFF_BYTES) : stdout
@@ -385,7 +398,7 @@ export async function getFileDiff(rootDir, filePath) {
     const { stdout: stOut } = await execFileAsync(
       'git',
       ['-C', rootReal, 'status', '--porcelain', '--', rel],
-      { timeout: 1500 }
+      { timeout: 1500, windowsHide: true }
     )
     if (stOut.startsWith('??') && existsSync(targetReal)) {
       const st = statSync(targetReal)
