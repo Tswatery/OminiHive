@@ -56,7 +56,7 @@ jobs:
         run: npm run package:win
       - name: Create Windows zip archive
         shell: pwsh
-        run: Compress-Archive -Path release/OminiHive-win32-x64/* -DestinationPath OminiHive-Windows-x64.zip -Force
+        run: Compress-Archive -Path release/OminiHive-win32-x64 -DestinationPath OminiHive-Windows-x64.zip -Force
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:

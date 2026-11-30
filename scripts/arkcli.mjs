@@ -41,12 +41,12 @@ function ensureFile(dir, name, url, digest) {
   }
   const temp = file + '.' + randomUUID()
   const curlCmd = process.platform === 'win32' ? 'curl.exe' : 'curl'
+  const curlArgs = [
+    ...(process.platform === 'win32' ? ['--ssl-no-revoke'] : []),
+    '--fail', '--location', '--silent', '--show-error', '--retry', '2', '--max-time', '180', '--output', temp, url
+  ]
   try {
-    execFileSync(
-      curlCmd,
-      ['--fail', '--location', '--silent', '--show-error', '--retry', '2', '--max-time', '180', '--output', temp, url],
-      { windowsHide: true }
-    )
+    execFileSync(curlCmd, curlArgs, { windowsHide: true })
     if (!matchesDigest(temp, digest)) throw Error('火山官方组件校验失败')
     renameSync(temp, file)
     return file

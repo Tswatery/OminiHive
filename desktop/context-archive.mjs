@@ -369,7 +369,7 @@ export function syncRoomArchive(projectDir, roomId, messages = [], board = null)
   return map
 }
 
-function unlockTree(target) {
+export function unlockTree(target) {
   if (!existsSync(target)) return
   try {
     const st = statSync(target)

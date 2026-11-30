@@ -189,7 +189,9 @@ test('hydration picks the most recently written session among route bindings', a
   writeFileSync(path.join(projects, 'new.jsonl'), line('claude-opus-5-5', 222))
   utimesSync(path.join(projects, 'old.jsonl'), new Date(Date.now() - 86400000), new Date(Date.now() - 86400000))
   const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
   process.env.HOME = home
+  process.env.USERPROFILE = home
   try {
     const store = createContextUsage({})
     await store.hydrate('r', [{ agent: 'Claude', native: 'old' }, { agent: 'Claude:route:gw.example', native: 'new' }])
@@ -197,7 +199,10 @@ test('hydration picks the most recently written session among route bindings', a
     assert.equal(snap.usedTokens, 222)
     assert.equal(snap.measuredAt, Date.parse('2026-11-19T15:46:33Z'))
   } finally {
-    process.env.HOME = prevHome
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = prevUserProfile
   }
 })
 

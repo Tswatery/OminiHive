@@ -6,7 +6,7 @@ import { tmpdir, homedir } from 'node:os'
 import path from 'node:path'
 import { previewFile, opensAsProgram, isSensitivePath, resolveLocalFilePath } from '../desktop/workspace.mjs'
 
-test('预览拒绝命名管道和设备文件，不会卡住主进程', async () => {
+test('预览拒绝命名管道和设备文件，不会卡住主进程', { skip: process.platform === 'win32' }, async () => {
   const d = mkdtempSync(path.join(tmpdir(), 'hive-ws-'))
   try {
     execFileSync('/usr/bin/mkfifo', [path.join(d, 'pipe.png')])
@@ -30,10 +30,12 @@ test('脚本和可执行文件不会被直接打开，凭据目录不预览', ()
   const d = mkdtempSync(path.join(tmpdir(), 'hive-ws-'))
   try {
     writeFileSync(path.join(d, 'run.command'), 'echo hi')
-    writeFileSync(path.join(d, 'tool'), 'x'); chmodSync(path.join(d, 'tool'), 0o755)
+    const binName = process.platform === 'win32' ? 'tool.cmd' : 'tool'
+    writeFileSync(path.join(d, binName), 'x')
+    if (process.platform !== 'win32') chmodSync(path.join(d, binName), 0o755)
     writeFileSync(path.join(d, 'notes.md'), '# hi')
     assert.equal(opensAsProgram(path.join(d, 'run.command')), true)
-    assert.equal(opensAsProgram(path.join(d, 'tool')), true)
+    assert.equal(opensAsProgram(path.join(d, binName)), true)
     assert.equal(opensAsProgram(path.join(d, 'notes.md')), false)
     assert.equal(isSensitivePath(path.join(homedir(), '.ssh', 'id_rsa')), true)
     assert.equal(isSensitivePath(path.join(d, 'notes.md')), false)

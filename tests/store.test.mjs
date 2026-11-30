@@ -4,7 +4,7 @@ import {mkdtempSync,mkdirSync,rmSync,existsSync,readFileSync,statSync,writeFileS
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {Store,route,routeTargets} from '../desktop/store.mjs'
-import {roomArchiveDir,roomArchiveRelDir,removeRoomArchive} from '../desktop/context-archive.mjs'
+import {roomArchiveDir,roomArchiveRelDir,removeRoomArchive,unlockTree} from '../desktop/context-archive.mjs'
 test('提及路由拒绝空任务和未知客户端',()=>{
   assert.equal(route('@aNtIgRaViTy 检查').agent,'Antigravity')
   for(const t of ['@Claude ','@Other 你好','无前缀'])assert.throws(()=>route(t))
@@ -63,10 +63,11 @@ test('同一讨论交接、独立原生会话和崩溃恢复',()=>{
 })
 test('最后一条完整无截断内联、只读归档、轨迹脱敏与 git exclude',()=>{
   const base=mkdtempSync(path.join(tmpdir(),'hive-ctx-'))
+  let store
   try{
     const folder=path.join(base,'project')
     mkdirSync(path.join(folder,'.git','info'),{recursive:true})
-    const store=new Store(path.join(base,'hive.sqlite'))
+    store=new Store(path.join(base,'hive.sqlite'))
     const p=store.project(folder),r=store.tree().rooms[0].id
     const huge='【头部】'+'B'.repeat(28000)+'【尾部】'
     const c1=store.start(r,'@Codex 分析')
@@ -81,8 +82,8 @@ test('最后一条完整无截断内联、只读归档、轨迹脱敏与 git exc
     // 验证目录与文件只读权限
     const archDir=roomArchiveDir(folder,r)
     assert.equal(existsSync(path.join(archDir,'index.md')),true)
-    assert.equal(statSync(archDir).mode & 0o777,0o555)
-    assert.equal(statSync(path.join(archDir,'index.md')).mode & 0o777,0o444)
+    if(process.platform!=='win32') assert.equal(statSync(archDir).mode & 0o777,0o555)
+    assert.equal(statSync(path.join(archDir,'index.md')).mode & 0o222,0)
     assert.throws(()=>writeFileSync(path.join(archDir,'index.md'),'tamper'))
 
     // 验证轨迹脱敏
@@ -105,8 +106,10 @@ test('最后一条完整无截断内联、只读归档、轨迹脱敏与 git exc
     store.remove('project',p)
     assert.equal(existsSync(archDir),false)
     store.db.close()
+    store=null
   }finally{
-    try{chmodSync(path.join(base,'project','.ominihive'),0o755)}catch{}
+    try{store?.db?.close()}catch{}
+    unlockTree(base)
     rmSync(base,{recursive:true,force:true})
   }
 })
