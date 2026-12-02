@@ -243,7 +243,7 @@ const BOARD_CAT_LABELS = {
 export function renderBoardMarkdown(board) {
   const items = Array.isArray(board?.items) ? board.items.filter(it => it && it.status !== 'resolved') : []
   const lines = [
-    '# 房间共享共识黑板（只读镜像）',
+    '# 项目共享共识黑板（只读镜像）',
     '',
     `> 由 OminiHive 维护。同步状态：${board?.enabled === false ? '已暂停' : '启用中'}`,
     ''
@@ -255,7 +255,7 @@ export function renderBoardMarkdown(board) {
     for (const it of group) {
       const tag = it.pinned ? '📌 ' : ''
       const src = it.source_agent ? `（${it.source_agent}）` : ''
-      lines.push(`- ${tag}${it.content}${src}`)
+      lines.push(`- ${tag}${String(it.content).replace(/\n/g, '\n  ')}${src}`)
     }
     lines.push('')
   }

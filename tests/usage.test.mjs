@@ -2,9 +2,11 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   claudeContextTokens, claudeWindowFromResult, readCodexTokenUsage, codexUsageFromRollout,
-  claudeUsageFromTranscript, antigravityContextFromGenerators, claudeProjectDirName, createContextUsage
+  claudeUsageFromTranscript, antigravityContextFromGenerators, claudeProjectDirName, createContextUsage,
+  kimiUsageFromWire, kimiWindowFromConfig
 } from '../desktop/context-usage.mjs'
-import { mapCodexRateLimits, parseAgyUsage, agyRanModelTurn, versionAtLeast, mapVolcQuota } from '../desktop/agent-quota.mjs'
+import { mapCodexRateLimits, parseAgyUsage, agyRanModelTurn, versionAtLeast, mapVolcQuota, mapBagaQuota, createAgentQuota } from '../desktop/agent-quota.mjs'
+import { mapMemberApiPath, parseBagaWorkspace, resolveBagaConfig, createBagaQuotaClient } from '../desktop/baga-quota.mjs'
 
 test('claude context tokens sum input, cache and output', () => {
   assert.equal(claudeContextTokens({ input_tokens: 2, cache_creation_input_tokens: 1176, cache_read_input_tokens: 121537, output_tokens: 617 }), 123332)
@@ -249,4 +251,263 @@ test('volcengine coding plan maps into unified ProviderQuota windows and states'
 
   const empty = mapVolcQuota({ state: 'empty', message: '无生效套餐' })
   assert.equal(empty.state, 'unavailable')
+})
+
+test('antigravityContextFromGenerators resets usage after a completed checkpoint step', () => {
+  const gens = [{
+    stepIndices: [574, 575],
+    chatModel: {
+      chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000, estimatedTokensUsed: 644562 } },
+      usage: { inputTokens: '8201', cacheReadTokens: '499675', outputTokens: '10469' }
+    }
+  }]
+  const checkpoint = {
+    type: 'CORTEX_STEP_TYPE_CHECKPOINT',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: {
+      completedAt: '2026-11-30T07:10:46.257053Z',
+      modelUsage: { inputTokens: '522679', outputTokens: '6818', responseOutputTokens: '5794' },
+      sourceTrajectoryStepInfo: { stepIndex: 578 }
+    }
+  }
+  const compacted = antigravityContextFromGenerators(gens, [checkpoint], { tailOffset: 576 })
+  assert.equal(compacted.usedTokens, 5794)
+  assert.equal(compacted.windowTokens, 512000)
+  assert.equal(compacted.compacted, true)
+  assert.equal(compacted.measuredAt, Date.parse('2026-11-30T07:10:46.257053Z'))
+
+  // Once a newer generator runs after step 578, its live usage supersedes the checkpoint.
+  const gensAfter = [...gens, {
+    stepIndices: [580, 581],
+    chatModel: {
+      chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+      usage: { inputTokens: '19000', cacheReadTokens: '2000', outputTokens: '500' }
+    }
+  }]
+  const resumed = antigravityContextFromGenerators(gensAfter, [checkpoint], { tailOffset: 578 })
+  assert.equal(resumed.usedTokens, 21500)
+  assert.equal(resumed.compacted, undefined)
+})
+
+test('context store clears stale usedTokens when compacted without a numeric reading and respects Claude compact_boundary', () => {
+  const store = createContextUsage({})
+  store.update('r', 'Claude', { sessionId: 's1', usedTokens: 180000, windowTokens: 200000 })
+  assert.equal(store.snapshot('r').Claude.percentage, 90)
+  store.update('r', 'Claude', { compacted: true })
+  assert.equal(store.snapshot('r').Claude.usedTokens, null)
+  assert.equal(store.snapshot('r').Claude.percentage, null)
+
+  const transcript = [
+    JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-5-5', usage: { input_tokens: 180000, output_tokens: 500 } } }),
+    JSON.stringify({ type: 'system', subtype: 'compact_boundary', timestamp: '2026-11-30T07:10:00Z' })
+  ].join('\n')
+  const parsed = claudeUsageFromTranscript(transcript)
+  assert.equal(parsed.usedTokens, null)
+  assert.equal(parsed.compacted, true)
+})
+
+test('kimi wire usage follows the latest reading and resets after compaction', () => {
+  const line = o => JSON.stringify(o)
+  const before = [
+    line({ type: 'profile.bind', agentId: 'main', modelAlias: 'huoshan/kimi-k3.1-pro' }),
+    line({ type: 'usage.record', agentId: 'main', model: 'huoshan/kimi-k3.1-pro', usage: { inputOther: 9228, output: 178, inputCacheRead: 4096, inputCacheCreation: 0 }, usageScope: 'turn', time: 1000 }),
+    line({ type: 'token_counting.measured', agentId: 'main', tokens: 13548, time: 2000 }),
+    line({ type: 'usage.record', agentId: 'sub-1', usage: { inputOther: 999999 }, usageScope: 'turn', time: 2500 })
+  ]
+  assert.deepEqual(kimiUsageFromWire(before.join('\n')), { usedTokens: 13548, model: 'huoshan/kimi-k3.1-pro', measuredAt: 2000 })
+
+  const compacted = [...before,
+    line({ type: 'usage.record', model: 'huoshan/kimi-k3.1-pro', usage: { inputOther: 77088, output: 1986 }, usageScope: 'session', time: 3000 }),
+    line({ type: 'context.apply_compaction', summary: '...' }),
+    line({ type: 'full_compaction.complete', time: 3100 })
+  ]
+  assert.deepEqual(kimiUsageFromWire(compacted.join('\n')), { compacted: true, model: 'huoshan/kimi-k3.1-pro', measuredAt: 3100 })
+
+  const resumed = [...compacted, line({ type: 'usage.record', usage: { inputOther: 21837, output: 1972 }, usageScope: 'turn', time: 4000 })]
+  assert.equal(kimiUsageFromWire(resumed.join('\n')).usedTokens, 23809)
+  assert.equal(kimiUsageFromWire(''), null)
+})
+
+test('kimi window comes from max_context_size of the model in config.toml', () => {
+  const toml = [
+    'default_model = "huoshan/kimi-k3.1-pro"',
+    '[models."huoshan/kimi-k3.1-pro"]',
+    'model = "kimi-k3.1-pro"',
+    'max_context_size = 262144',
+    '[models.other]',
+    'max_context_size = 128000'
+  ].join('\n')
+  assert.equal(kimiWindowFromConfig(toml, 'huoshan/kimi-k3.1-pro'), 262144)
+  assert.equal(kimiWindowFromConfig(toml, 'other'), 128000)
+  assert.equal(kimiWindowFromConfig(toml, 'missing'), 0)
+})
+
+test('baga member api path rewrites workspace endpoints and parses cockpit 5h/7d windows', async () => {
+  assert.equal(mapMemberApiPath('/api/admin/workspace', 'member'), '/api/workspace')
+  assert.equal(mapMemberApiPath('/api/admin/usage?range=7d', 'member'), '/api/workspace/usage?range=7d')
+  assert.equal(mapMemberApiPath('/api/admin/workspace', 'admin'), '/api/admin/workspace')
+
+  const parsed = parseBagaWorkspace({
+    cockpits: [{
+      id: 'rx_1',
+      name: '天天向上',
+      instances: [{
+        id: 'rx_1',
+        display_name: '20套餐',
+        online: true,
+        enabled: 1,
+        quota: {
+          snapshot_at: 1796175000,
+          windows: {
+            five_hour: { expired: false, used_ratio: 0.23, resets_at: 1796180400 },
+            seven_day: { expired: false, used_ratio: 0.30, resets_at: 1796457600 }
+          }
+        }
+      }]
+    }]
+  }, 1796175050000)
+
+  assert.equal(parsed.provider, 'Claude')
+  assert.equal(parsed.state, 'ready')
+  assert.equal(parsed.cockpit, '天天向上')
+  assert.equal(parsed.account, '20套餐')
+  assert.equal(parsed.online, true)
+  assert.deepEqual(parsed.groups[0].buckets, [
+    { id: 'five_hour', label: '5h', minutes: 300, usedPercent: 23, resetsAt: 1796180400000, precise: true },
+    { id: 'seven_day', label: '7d', minutes: 10080, usedPercent: 30, resetsAt: 1796457600000, precise: true }
+  ])
+
+  // Passed reset window marks resetPassed=true and zeroes usedPercent
+  const afterReset = parseBagaWorkspace({
+    cockpits: [{
+      name: '天天向上',
+      instances: [{
+        id: 'rx_1',
+        display_name: '20套餐',
+        online: true,
+        enabled: 1,
+        quota: {
+          snapshot_at: 1796180600,
+          windows: {
+            five_hour: { expired: false, used_ratio: 0.25, resets_at: 1796180400 },
+            seven_day: { expired: false, used_ratio: 0.33, resets_at: 1796457600 }
+          }
+        }
+      }]
+    }]
+  }, 1796180600000)
+  assert.equal(afterReset.groups[0].buckets[0].usedPercent, 0)
+  assert.equal(afterReset.groups[0].buckets[0].resetPassed, true)
+
+  const { effectiveBucket } = await import('../src/usageFormat.ts')
+  const normalized = effectiveBucket({ id: 'w', label: '5h', minutes: 300, usedPercent: 54, resetsAt: 1000 }, 2000)
+  assert.equal(normalized.usedPercent, 0)
+  assert.equal(normalized.resetsAt, null)
+  assert.equal(normalized.resetPassed, true)
+})
+
+test('baga client reuses session cookie, re-logins on 401, and syncs config cache', async () => {
+  const { mkdtempSync, writeFileSync, existsSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = (await import('node:path')).default
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'omh-baga-'))
+  try {
+    const srcCfg = path.join(dir, 'baga.config.json')
+    const cacheCfg = path.join(dir, 'userData', 'baga-config.json')
+    writeFileSync(srcCfg, JSON.stringify({ baseUrl: 'https://baga.example', username: 'u', password: 'p' }))
+
+    const resolved = resolveBagaConfig({ configPaths: [srcCfg], cacheFile: cacheCfg, env: {} })
+    assert.equal(resolved.username, 'u')
+    assert.ok(existsSync(cacheCfg))
+
+    let loginCount = 0
+    let workspaceRejectOnce = false
+    const calls = []
+    const client = createBagaQuotaClient({
+      resolveConfig: () => resolved,
+      fetchImpl: async (url, opts) => {
+        calls.push({ url, cookie: opts?.headers?.Cookie || '' })
+        if (url.endsWith('/api/login')) {
+          loginCount++
+          return {
+            ok: true,
+            status: 200,
+            headers: { getSetCookie: () => [`sid=tok${loginCount}; Path=/; HttpOnly`] },
+            text: async () => '{}'
+          }
+        }
+        if (url.endsWith('/api/session')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { getSetCookie: () => [] },
+            text: async () => JSON.stringify({ authenticated: true, user: { role: 'member', csrf: 'c1' } })
+          }
+        }
+        if (url.endsWith('/api/workspace')) {
+          if (workspaceRejectOnce) {
+            workspaceRejectOnce = false
+            return {
+              ok: false,
+              status: 401,
+              headers: { getSetCookie: () => [] },
+              text: async () => JSON.stringify({ error: { message: 'expired' } })
+            }
+          }
+          return {
+            ok: true,
+            status: 200,
+            headers: { getSetCookie: () => [] },
+            text: async () => JSON.stringify({
+              cockpits: [{
+                name: '天天向上',
+                instances: [{
+                  id: 'acc1',
+                  display_name: '20套餐',
+                  online: true,
+                  enabled: 1,
+                  quota: {
+                    snapshot_at: 1000,
+                    windows: {
+                      five_hour: { used_ratio: 0.23, resets_at: 2000 },
+                      seven_day: { used_ratio: 0.30, resets_at: 9000 }
+                    }
+                  }
+                }]
+              }]
+            })
+          }
+        }
+        throw Error('unexpected url: ' + url)
+      }
+    })
+
+    const first = await client.read()
+    assert.equal(first.state, 'ready')
+    assert.equal(loginCount, 1)
+
+    // Second read reuses cookie without logging in again
+    const second = await client.read()
+    assert.equal(second.state, 'ready')
+    assert.equal(loginCount, 1)
+
+    // Expired session triggers automatic re-login
+    workspaceRejectOnce = true
+    const third = await client.read()
+    assert.equal(third.state, 'ready')
+    assert.equal(loginCount, 2)
+
+    const quotaStore = createAgentQuota({
+      binary: () => '',
+      env: async () => ({}),
+      bagaClient: client
+    })
+    const claudeQuota = await quotaStore.readOne('Claude', true)
+    assert.equal(claudeQuota.provider, 'Claude')
+    assert.equal(claudeQuota.cockpit, '天天向上')
+    assert.equal(mapBagaQuota({ state: 'unavailable', message: '未配置' }).state, 'unavailable')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

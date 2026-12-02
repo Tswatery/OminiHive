@@ -86,15 +86,15 @@ export function ChatHeader({
               side="bottom"
               content={
                 showBoard
-                  ? '收起房间共识黑板'
-                  : `打开房间共识黑板${boardCount > 0 ? `（${boardCount} 条活跃共识）` : ''}`
+                  ? '收起项目共识黑板'
+                  : `打开项目共识黑板${boardCount > 0 ? `（${boardCount} 条活跃共识）` : ''}`
               }
             >
               <button
                 type="button"
                 className={'head-board-btn' + (showBoard ? ' active' : '') + (boardActive && boardCount > 0 ? ' live' : '')}
                 onClick={onToggleBoard}
-                aria-label="房间共识黑板"
+                aria-label="项目共识黑板"
               >
                 <BookMarked size={14} />
                 <span>共识</span>

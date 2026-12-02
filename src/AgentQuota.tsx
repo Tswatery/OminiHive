@@ -1,111 +1,168 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Popover } from '@radix-ui/themes'
-import { ChevronDown, LogIn, RefreshCw } from 'lucide-react'
+import { LogIn, RefreshCw } from 'lucide-react'
 import { AgentIcon } from './AgentIcon'
 import { Tip } from './Tip'
-import { formatAgo, formatResetCompact, formatResetIn, planLabel, tightestBucket, type ProviderQuota, type QuotaBucket } from './usageFormat'
+import {
+  effectiveBucket,
+  formatAgo,
+  formatResetAt,
+  formatResetIn,
+  planLabel,
+  tightestBucket,
+  type ProviderQuota,
+  type QuotaBucket
+} from './usageFormat'
 
 type Mode = 'remaining' | 'used'
 type Provider = ProviderQuota['provider']
-const PROVIDERS: Provider[] = ['Codex', 'Antigravity', 'Volcengine']
+const PROVIDERS: Provider[] = ['Codex', 'Claude', 'Antigravity', 'Volcengine']
+const OPTIONAL_PROVIDERS = new Set<Provider>(['Claude', 'Volcengine'])
 const POLL_MS = 5 * 60 * 1000
 
 const PROVIDER_DISPLAY_NAME: Record<Provider, string> = {
   Codex: 'Codex',
+  Claude: 'Claude',
   Antigravity: 'Antigravity',
   Volcengine: '火山方舟'
 }
 
-const rawValue = (b: QuotaBucket, mode: Mode) => (mode === 'remaining' ? 100 - b.usedPercent : b.usedPercent)
-const shownCompact = (b: QuotaBucket, mode: Mode) => Math.round(rawValue(b, mode))
-function shownPrecise(b: QuotaBucket, mode: Mode): string {
-  const v = Math.max(0, Math.min(100, rawValue(b, mode)))
+const rawValue = (b: QuotaBucket, mode: Mode) =>
+  Math.max(0, Math.min(100, mode === 'remaining' ? 100 - b.usedPercent : b.usedPercent))
+
+export function formatPct(b: QuotaBucket, mode: Mode, compact = false): string {
+  const v = rawValue(b, mode)
+  if (v <= 0) return '0'
+  if (v >= 100) return '100'
   if (v > 0 && v < 1) return v.toFixed(2).replace(/0$/, '')
   if (v > 99 && v < 100) return v.toFixed(2).replace(/0$/, '')
+  if (!compact && b.precise) return (Math.round(v * 10) / 10).toFixed(1)
+  if (!compact && Math.round(v * 10) % 10 !== 0) return (Math.round(v * 10) / 10).toFixed(1)
   return String(Math.round(v))
 }
 
-const tone = (b?: QuotaBucket) => (!b ? 'ok' : b.usedPercent >= 90 ? 'critical' : b.usedPercent >= 70 ? 'warn' : 'ok')
+const tone = (b?: QuotaBucket) =>
+  !b ? 'ok' : b.usedPercent >= 90 ? 'critical' : b.usedPercent >= 70 ? 'warn' : 'ok'
+
 const bucketName = (group: string, b: QuotaBucket) => [group, b.label].filter(Boolean).join(' · ')
 
-function Bar({ bucket, mode, thin = false }: { bucket: QuotaBucket; mode: Mode; thin?: boolean }) {
+function fmtSidePct(v: number, precise?: boolean): string {
+  const clamped = Math.max(0, Math.min(100, v))
+  if (clamped <= 0) return '0'
+  if (clamped >= 100) return '100'
+  return precise ? clamped.toFixed(1) : String(Math.round(clamped * 10) / 10)
+}
+
+function windowTooltip(providerName: string, group: string, b: QuotaBucket): string {
+  const usedStr = fmtSidePct(b.usedPercent, b.precise)
+  const remStr = fmtSidePct(100 - b.usedPercent, b.precise)
+  const parts = [
+    `${providerName} · ${bucketName(group, b) || '默认窗口'}`,
+    `已用 ${usedStr}% / 剩余 ${remStr}%`
+  ]
+  if (b.resetsAt) {
+    parts.push(`重置时间 ${formatResetAt(b.resetsAt, true)}（${formatResetIn(b.resetsAt)}后）`)
+  } else if (b.resetPassed) {
+    parts.push('上周期已重置，下次调用后开始新周期计时')
+  }
+  return parts.join(' · ')
+}
+
+function Meter({ bucket, mode, label, mini = false }: {
+  bucket: QuotaBucket
+  mode: Mode
+  label: string
+  mini?: boolean
+}) {
+  const val = rawValue(bucket, mode)
   return (
-    <div className={'qp-bar ' + tone(bucket) + (thin ? ' thin' : '')}>
-      <i style={{ width: Math.max(2, shownCompact(bucket, mode)) + '%' }} />
-    </div>
+    <progress
+      className={(mini ? 'quota-mini-progress ' : 'qp-progress ') + tone(bucket)}
+      max={100}
+      value={val}
+      aria-label={label}
+    />
   )
 }
 
-function ProviderCard({ q, mode, expanded, onToggle, loading, onLogin }: {
+function ProviderCard({ q, mode, loading, onLogin }: {
   q: ProviderQuota
   mode: Mode
-  expanded: boolean
-  onToggle: () => void
   loading: boolean
   onLogin?: () => void
 }) {
-  const tight = tightestBucket(q)
-  const rest = q.groups.flatMap(g => g.buckets.map(b => ({ group: g.name, b }))).filter(x => x.b !== tight?.bucket)
-  const canExpand = q.state === 'ready' && rest.length > 0
   const displayName = PROVIDER_DISPLAY_NAME[q.provider] || q.provider
+  const modeLabel = mode === 'remaining' ? '剩余' : '已用'
+  const now = Date.now()
+  const allRows = q.state === 'ready'
+    ? q.groups.flatMap(g =>
+        [...g.buckets]
+          .sort((a, b) => (a.minutes || 0) - (b.minutes || 0))
+          .map(raw => ({ group: g.name, b: effectiveBucket(raw, now) }))
+      )
+    : []
+
+  const hasCockpitMeta = Boolean(q.cockpit)
+  const badgeText = !hasCockpitMeta && q.plan ? planLabel(q.plan) : ''
+
   return (
-    <div className={'qp-card' + (expanded ? ' open' : '')}>
-      <div className="qp-card-main-wrap">
-        <button type="button" className="qp-card-main" onClick={canExpand ? onToggle : undefined} aria-expanded={canExpand ? expanded : undefined}>
-          <span className="qp-icon"><AgentIcon name={q.provider} size={17} /></span>
-          <span className="qp-body">
-            <span className="qp-title">
-              <strong>{displayName}</strong>
-              {q.plan && <span className="qp-plan">{planLabel(q.plan)}</span>}
-              {loading && <RefreshCw size={11} className="spin qp-loading" />}
-            </span>
-            {q.state === 'ready' && tight ? (
-              <>
-                <Bar bucket={tight.bucket} mode={mode} />
-                <span className="qp-sub">
-                  {bucketName(tight.group, tight.bucket)}
-                  {tight.bucket.resetsAt ? ` · ${formatResetIn(tight.bucket.resetsAt)}后重置` : ''}
-                </span>
-              </>
-            ) : (
-              <span className="qp-sub">
-                {loading && q.state === 'login' ? '请在浏览器完成授权…' : (q.message || '暂时无法获取额度')}
+    <section className="qp-card" aria-label={displayName + ' 使用量'}>
+      <div className="qp-card-head">
+        <span className="qp-icon"><AgentIcon name={q.provider} size={14} /></span>
+        <strong className="qp-provider-name">{displayName}</strong>
+        {hasCockpitMeta ? (
+          <span className="qp-cockpit-meta" title={`驾驶舱 ${q.cockpit}${q.account ? ' / 账号 ' + q.account : ''}`}>
+            <span>驾驶舱 {q.cockpit}{q.account ? ` / 账号 ${q.account}` : ''}</span>
+            {typeof q.online === 'boolean' && (
+              <span className={'qp-online-pill ' + (q.online ? 'on' : 'off')}>
+                <i aria-hidden="true" />
+                {q.online ? '在线' : '离线'}
               </span>
             )}
           </span>
-          {q.state === 'ready' && tight && (
-            <span className={'qp-pct ' + tone(tight.bucket)}>{shownPrecise(tight.bucket, mode)}<small>%</small></span>
-          )}
-          {canExpand && <ChevronDown size={14} className="qp-caret" />}
-        </button>
-        {q.state === 'login' && onLogin && (
-          <div className="qp-login-row">
-            <button type="button" className="qp-login-btn" disabled={loading} onClick={onLogin}>
-              <LogIn size={12} />
-              <span>{loading ? '正在等待浏览器授权…' : '登录火山账号'}</span>
-            </button>
-          </div>
+        ) : (
+          badgeText && <span className="qp-plan">{badgeText}</span>
         )}
+        <span className="qp-flex" />
+        {loading && <RefreshCw size={11} className="spin qp-loading" aria-hidden="true" />}
       </div>
-      {expanded && canExpand && (
-        <div className="qp-more">
-          {rest.map(({ group, b }) => (
-            <div className="qp-more-row" key={group + b.id}>
-              <div className="qp-more-line">
-                <span>{bucketName(group, b)}</span>
-                <span className="qp-more-reset">{b.resetsAt ? formatResetIn(b.resetsAt) + '后重置' : ''}</span>
-                <b>{shownPrecise(b, mode)}%</b>
+
+      {q.state === 'ready' && allRows.length > 0 ? (
+        <div className="qp-rows">
+          {allRows.map(({ group, b }) => {
+            const pct = formatPct(b, mode, false)
+            const name = bucketName(group, b) || '默认'
+            const resetClock = b.resetsAt ? formatResetAt(b.resetsAt, false) : (b.resetPassed ? '已重置' : '—')
+            return (
+              <div
+                className="qp-win-row"
+                key={group + ':' + b.id}
+                title={windowTooltip(displayName, group, b)}
+              >
+                <span className="qp-win-name">{name}</span>
+                <Meter bucket={b} mode={mode} label={`${displayName} ${name} ${modeLabel} ${pct}%`} />
+                <b className={'qp-win-pct ' + tone(b)}>{pct}%</b>
+                <span className={'qp-win-reset' + (b.resetPassed && !b.resetsAt ? ' reset-done' : '')}>{resetClock}</span>
               </div>
-              <Bar bucket={b} mode={mode} thin />
-            </div>
-          ))}
+            )
+          })}
+        </div>
+      ) : (
+        <div className="qp-empty-line">
+          <span>{loading && q.state === 'login' ? '请在浏览器完成授权…' : (q.message || '暂时无法获取额度')}</span>
+          {q.state === 'login' && onLogin && (
+            <button type="button" className="qp-login-btn" disabled={loading} onClick={onLogin}>
+              <LogIn size={11} aria-hidden="true" />
+              <span>{loading ? '等待授权…' : '登录火山账号'}</span>
+            </button>
+          )}
         </div>
       )}
-    </div>
+    </section>
   )
 }
 
-/** Bottom status bar (or sidebar) quota strip with thin progress bars; click for the detailed popover. */
+/** Compact scalable bottom status-bar pills + explicit multi-window usage popover. */
 export function AgentQuota({
   enabled,
   variant = 'statusbar'
@@ -116,15 +173,14 @@ export function AgentQuota({
   const [quotas, setQuotas] = useState<Partial<Record<Provider, ProviderQuota>>>({})
   const [loading, setLoading] = useState<Partial<Record<Provider, boolean>>>({})
   const [open, setOpen] = useState(false)
-  const [expanded, setExpanded] = useState<Provider | ''>('')
   const [mode, setMode] = useState<Mode>(() => (localStorage.getItem('quotaMode') === 'used' ? 'used' : 'remaining'))
   const [, tick] = useState(0)
 
+  const modeLabel = mode === 'remaining' ? '剩余' : '已用'
   const providers = PROVIDERS.filter(p => enabled[p])
   const providerKey = providers.join(',')
 
   const load = useCallback((force: boolean) => {
-    // Each provider lands on its own: Codex answers in ~2s, agy/arkcli settle independently.
     for (const p of providerKey.split(',').filter(Boolean) as Provider[]) {
       setLoading(prev => ({ ...prev, [p]: true }))
       window.hive.agentQuota(force, p)
@@ -155,18 +211,15 @@ export function AgentQuota({
     }).catch(() => {})
     load(false)
     const poll = window.setInterval(() => load(false), POLL_MS)
-    // Countdowns are minute-precise; re-render so they keep moving.
     const clock = window.setInterval(() => tick(n => n + 1), 60000)
     return () => { alive = false; window.clearInterval(poll); window.clearInterval(clock) }
   }, [load])
 
   useEffect(() => { localStorage.setItem('quotaMode', mode) }, [mode])
 
-  // Hide optional plan providers (e.g. Volcengine when user has no active Coding Plan) from the compact strip,
-  // while keeping them inspectable inside the popover if needed or ready/login.
-  const stripProviders = providers.filter(p => {
+  const visibleProviders = providers.filter(p => {
     const q = quotas[p]
-    if (p === 'Volcengine' && q && q.state === 'unavailable') return false
+    if (OPTIONAL_PROVIDERS.has(p) && q?.state === 'unavailable') return false
     return true
   })
 
@@ -174,81 +227,107 @@ export function AgentQuota({
   const anyLoading = providers.some(p => loading[p])
   const newest = Math.max(0, ...providers.map(p => quotas[p]?.updatedAt || 0))
   const credits = quotas.Codex?.state === 'ready' ? quotas.Codex.resetCredits || 0 : 0
+  const pillProviders = visibleProviders.length ? visibleProviders : providers.slice(0, 1)
 
   return (
     <div className={'quota-bar' + (variant === 'statusbar' ? ' statusbar' : '')}>
       <Popover.Root open={open} onOpenChange={next => { setOpen(next); if (next) load(false) }}>
         <Popover.Trigger>
           <button type="button" className="quota-bar-btn" aria-label="查看套餐与 Agent 额度">
-            {variant !== 'statusbar' && <span className="quota-bar-label">{mode === 'remaining' ? '剩余' : '已用'}</span>}
-            {(stripProviders.length ? stripProviders : providers.slice(0, 1)).map(p => {
-              const q = quotas[p]
-              const tight = q?.state === 'ready' ? tightestBucket(q) : null
-              const allBuckets = q?.state === 'ready'
-                ? q.groups.flatMap(g => g.buckets)
-                : []
-              const summaryBuckets = allBuckets.length > 0 ? allBuckets.slice(0, 2) : (tight ? [tight.bucket] : [])
-              const primaryBucket = tight?.bucket || summaryBuckets[0]
-              const barPct = primaryBucket ? Math.max(2, shownCompact(primaryBucket, mode)) : 0
-              return (
-                <span key={p} className={'quota-bar-item ' + (primaryBucket ? tone(primaryBucket) : 'muted')} title={PROVIDER_DISPLAY_NAME[p]}>
-                  <AgentIcon name={p} size={12} />
-                  {variant === 'statusbar' && primaryBucket && (
-                    <span className={'quota-mini-track ' + tone(primaryBucket)} aria-hidden="true">
-                      <i style={{ width: barPct + '%' }} />
-                    </span>
-                  )}
-                  {summaryBuckets.length > 0 ? (
-                    <span className="quota-bar-windows">
-                      {summaryBuckets.map((b, idx) => (
-                        <span key={b.id || idx} className="quota-bar-win">
-                          {idx > 0 && <span className="quota-bar-sep">·</span>}
-                          <b>{shownCompact(b, mode)}%</b>
-                          {b.resetsAt ? <span className="quota-bar-reset">{formatResetCompact(b.resetsAt)}</span> : null}
-                        </span>
-                      ))}
-                    </span>
-                  ) : (
-                    <b>{q ? (q.state === 'login' ? '登录' : '—') : '…'}</b>
-                  )}
-                </span>
-              )
-            })}
+            <span className="quota-bar-label">{modeLabel}</span>
+            <span className="quota-pill-list">
+              {pillProviders.map(p => {
+                const q = quotas[p]
+                const tight = q?.state === 'ready' ? tightestBucket(q) : null
+                const pName = PROVIDER_DISPLAY_NAME[p] || p
+                const allSummary = q?.state === 'ready'
+                  ? q.groups.flatMap(g => g.buckets.map(b => windowTooltip(pName, g.name, b))).join('\n')
+                  : `${pName} · ${q?.message || '读取中…'}`
+                const pctCompact = tight ? formatPct(tight.bucket, mode, true) : ''
+                const pillTone = tight ? tone(tight.bucket) : 'muted'
+
+                return (
+                  <span
+                    key={p}
+                    className={'quota-bar-item ' + pillTone}
+                    title={allSummary}
+                  >
+                    <AgentIcon name={p} size={12} />
+                    {tight ? (
+                      <>
+                        {variant === 'statusbar' && (
+                          <Meter
+                            bucket={tight.bucket}
+                            mode={mode}
+                            label={`${pName} ${modeLabel} ${pctCompact}%`}
+                            mini
+                          />
+                        )}
+                        <b>{pctCompact}%</b>
+                      </>
+                    ) : (
+                      <b>{q ? (q.state === 'login' ? '登录' : '—') : '…'}</b>
+                    )}
+                  </span>
+                )
+              })}
+            </span>
           </button>
         </Popover.Trigger>
-        <Popover.Content side="top" align="start" sideOffset={10} className="qp">
+        <Popover.Content side="top" align="start" sideOffset={8} className="qp">
           <div className="qp-head">
-            <strong>使用量</strong>
-            <Tip content="刷新额度">
-              <button type="button" className="qp-icon-btn" aria-label="刷新额度" disabled={anyLoading} onClick={() => load(true)}>
-                <RefreshCw size={13} className={anyLoading ? 'spin' : ''} />
+            <strong>额度监控</strong>
+            <Tip content="立即刷新">
+              <button
+                type="button"
+                className="qp-icon-btn"
+                aria-label="刷新额度"
+                disabled={anyLoading}
+                onClick={() => load(true)}
+              >
+                <RefreshCw size={12} className={anyLoading ? 'spin' : ''} />
               </button>
             </Tip>
             <span className="qp-flex" />
-            <div className="qp-seg" role="tablist" aria-label="显示方式">
-              <button type="button" role="tab" aria-selected={mode === 'remaining'} className={mode === 'remaining' ? 'on' : ''} onClick={() => setMode('remaining')}>剩余</button>
-              <button type="button" role="tab" aria-selected={mode === 'used'} className={mode === 'used' ? 'on' : ''} onClick={() => setMode('used')}>已用</button>
+            <div className="qp-seg" role="tablist" aria-label="额度显示方式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'remaining'}
+                className={mode === 'remaining' ? 'on' : ''}
+                onClick={() => setMode('remaining')}
+              >
+                剩余
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'used'}
+                className={mode === 'used' ? 'on' : ''}
+                onClick={() => setMode('used')}
+              >
+                已用
+              </button>
             </div>
           </div>
           <div className="qp-list">
-            {providers
-              .filter(p => !(p === 'Volcengine' && quotas[p]?.state === 'unavailable'))
-              .map(p => quotas[p] ? (
-                <ProviderCard
-                  key={p}
-                  q={quotas[p]!}
-                  mode={mode}
-                  loading={!!loading[p]}
-                  expanded={expanded === p}
-                  onToggle={() => setExpanded(e => (e === p ? '' : p))}
-                  onLogin={p === 'Volcengine' ? handleVolcLogin : undefined}
-                />
-              ) : (
-                <div key={p} className="qp-card qp-skeleton">
-                  <span className="qp-icon"><AgentIcon name={p} size={17} /></span>
-                  <span className="qp-body"><strong>{PROVIDER_DISPLAY_NAME[p]}</strong><span className="qp-sub">正在读取额度…</span></span>
+            {visibleProviders.map(p => quotas[p] ? (
+              <ProviderCard
+                key={p}
+                q={quotas[p]!}
+                mode={mode}
+                loading={!!loading[p]}
+                onLogin={p === 'Volcengine' ? handleVolcLogin : undefined}
+              />
+            ) : (
+              <div key={p} className="qp-card qp-skeleton">
+                <div className="qp-card-head">
+                  <span className="qp-icon"><AgentIcon name={p} size={14} /></span>
+                  <strong className="qp-provider-name">{PROVIDER_DISPLAY_NAME[p]}</strong>
+                  <span className="qp-sub">读取中…</span>
                 </div>
-              ))}
+              </div>
+            ))}
           </div>
           <div className="qp-foot">
             <span>{newest ? '更新于 ' + formatAgo(newest) : '读取中…'}</span>
@@ -258,7 +337,7 @@ export function AgentQuota({
       </Popover.Root>
       <Tip content="刷新额度">
         <button type="button" className="quota-icon-btn" aria-label="刷新额度" disabled={anyLoading} onClick={() => load(true)}>
-          <RefreshCw size={12} className={anyLoading ? 'spin' : ''} />
+          <RefreshCw size={11} className={anyLoading ? 'spin' : ''} />
         </button>
       </Tip>
     </div>

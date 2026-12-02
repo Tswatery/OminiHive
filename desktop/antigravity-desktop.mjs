@@ -7,7 +7,7 @@ import path from 'node:path'
 import {setTimeout as delay} from 'node:timers/promises'
 import {fileURLToPath, pathToFileURL} from 'node:url'
 import {promisify} from 'node:util'
-import {antigravityContextFromGenerators, antigravitySessionFile} from './context-usage.mjs'
+import {antigravityContextFromGenerators, antigravitySessionFile, maxAntigravityGeneratorStep} from './context-usage.mjs'
 
 const run = promisify(execFile)
 const appPaths = ['/Applications/Antigravity.app', path.join(homedir(), 'Applications/Antigravity.app')]
@@ -544,8 +544,8 @@ export function autoApprovalPayload(interaction) {
 
 const generatorCounts = new Map()
 
-/** Newest context window reading for a desktop conversation. Fetches only generator rows added since the last read. */
-export async function readDesktopContext(cascadeId, rpc, signal) {
+/** Newest context window reading for a desktop conversation. Fetches only generator rows added since the last read, plus any trailing steps after the last generator to catch `/compact` checkpoints. */
+export async function readDesktopContext(cascadeId, rpc, signal, { knownSteps = null, knownStepOffset = null } = {}) {
   if (!cascadeId) return null
   if (!rpc) {
     const app = desktopApp()
@@ -562,13 +562,66 @@ export async function readDesktopContext(cascadeId, rpc, signal) {
     list = (await rpc('GetCascadeTrajectoryGeneratorMetadata', {cascadeId, generatorMetadataOffset: 0}, sig)).generatorMetadata || []
   }
   generatorCounts.set(cascadeId, offset + list.length)
-  return antigravityContextFromGenerators(list)
+
+  const maxGenStep = maxAntigravityGeneratorStep(list)
+  let tailSteps = Array.isArray(knownSteps) ? knownSteps : []
+  let tailOffset = Number.isInteger(knownStepOffset) ? knownStepOffset : null
+  if (!tailSteps.length && maxGenStep >= 0) {
+    tailOffset = maxGenStep + 1
+    try {
+      const res = await rpc('GetCascadeTrajectorySteps', {cascadeId, stepOffset: tailOffset, trajectoryVerbosity: 2}, sig)
+      if (Array.isArray(res?.steps)) tailSteps = res.steps
+    } catch {}
+  }
+  return antigravityContextFromGenerators(list, tailSteps, { tailOffset })
 }
 
-function emitDesktopContext(emit, rpc, cascadeId, signal) {
-  return readDesktopContext(cascadeId, rpc, signal)
+function emitDesktopContext(emit, rpc, cascadeId, signal, opts) {
+  return readDesktopContext(cascadeId, rpc, signal, opts)
     .then(usage => emit('context', {sessionId: cascadeId, sessionFile: antigravitySessionFile(cascadeId), ...(usage || {})}))
     .catch(() => {})
+}
+
+const FALLBACK_SLASH_INFOS = {
+  compact: { name: 'compact', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'collapse_all' },
+  goal: { name: 'goal', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'timer' },
+  schedule: { name: 'schedule', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'schedule' },
+  browser: { name: 'browser', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'language' },
+  plan: { name: 'plan', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'ballot' },
+  'grill-me': { name: 'grill-me', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'forum' },
+  teamwork: { name: 'teamwork', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'graph_2' },
+  learn: { name: 'learn', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'lightbulb_2' },
+  boost: { name: 'boost', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'bolt' }
+}
+
+const SLASH_CMD_RE = /^\s*\/(compact|goal|schedule|browser|plan|grill-me|teamwork|learn|boost)(?=\s|$)[ \t]*([\s\S]*)$/i
+
+export function extractAntigravitySlashCommand(rawPrompt) {
+  const str = String(rawPrompt || '')
+  const direct = str.match(SLASH_CMD_RE)
+  if (direct) {
+    return { name: direct[1].toLowerCase(), restText: direct[2] || '' }
+  }
+  const taskWrap = str.match(/^([\s\S]*?<user_task>\r?\n?)([\s\S]*?)(\r?\n?<\/user_task>[\s\S]*)$/)
+  if (taskWrap) {
+    const inner = taskWrap[2].match(SLASH_CMD_RE)
+    if (inner) {
+      const rebuilt = inner[2].trim()
+        ? `${taskWrap[1]}${inner[2]}${taskWrap[3]}`
+        : str.replace(/<user_task>[\s\S]*?<\/user_task>/, '').trim()
+      return { name: inner[1].toLowerCase(), restText: rebuilt }
+    }
+  }
+  return null
+}
+
+async function resolveSlashCommandInfo(rpc, name, cascadeConfig, customAgentSpec, signal) {
+  try {
+    const res = await rpc('GetSlashCommands', { cascadeConfig, customAgentSpec }, signal)
+    const hit = (res?.commands || []).find(c => String(c?.info?.name || '').toLowerCase() === name)
+    if (hit?.info) return hit.info
+  } catch {}
+  return FALLBACK_SLASH_INFOS[name] || { name, type: 'SLASH_COMMAND_TYPE_SYSTEM' }
 }
 
 export async function runDesktopTurn({app, cwd, projectName = '', session, prompt, historyPrompt, title, titleLocked = false, images = [], model, effort, write, accessMode, signal, emit, rpc}) {
@@ -579,6 +632,11 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
   const summaries = async () => (await rpc('GetAllCascadeTrajectories', {excludeSubtrajectories:true}, signal)).trajectorySummaries || {}
   const previous = session ? (await summaries())[session] : null
   const project = await projectFor(rpc, cwd, previous?.trajectoryMetadata?.projectId, projectName)
+  const parsedSlashPre = extractAntigravitySlashCommand(prompt)
+  if (parsedSlashPre?.name === 'compact' && (!previous || previous.trajectoryMetadata?.projectId !== project || previous.source === 'CORTEX_TRAJECTORY_SOURCE_CLI' || !Number(previous.stepCount || 0))) {
+    emit('text', '当前讨论尚未建立可压缩的 Antigravity 历史上下文。')
+    return
+  }
   let id = session, offset = 0
   if (previous && previous.trajectoryMetadata?.projectId === project && previous.source !== 'CORTEX_TRAJECTORY_SOURCE_CLI') {
     if ((previous.status && !previous.status.endsWith('_IDLE')) || previous.notFullyIdle) throw Error('这条 Antigravity 会话仍在运行，请等当前轮次结束。')
@@ -603,19 +661,34 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
   const autoApproved = new Set()
   const messageId = randomUUID()
   const plannerConfig = {toolConfig, ...(selected ? {requestedModel:selected.modelOrAlias} : {})}
+  const cascadeConfig = {plannerConfig}
+  const customAgentSpec = {builtinAgent:{defaultAgent:{isGoogle:false, isInteractive:true, surface:'AGENT_SURFACE_HUB'}}}
   const imageMedia = images.filter(x => x.isImage !== false && String(x.mimeType || '').startsWith('image/'))
   const fileNotes = images.filter(x => !imageMedia.includes(x))
   const finalPrompt = fileNotes.length
     ? prompt + '\n\n[用户附带了以下文件，请按需读取：\n' + fileNotes.map(f => `${f.name}: ${f.path}`).join('\n') + '\n]'
     : prompt
-  const body = {cascadeId:id, clientMessageId:messageId, items:[{text:finalPrompt}], media:imageMedia.map(x => ({mimeType:x.mimeType, inlineData:x.base64})),
-    cascadeConfig:{plannerConfig}, customAgentSpec:{builtinAgent:{defaultAgent:{isGoogle:false, isInteractive:true, surface:'AGENT_SURFACE_HUB'}}}}
-  let sending = false, mine = false, output = false, nextUser = false, lastError = '', idleConfirm = 0, lastSeenCount = -1
+  const parsedSlash = extractAntigravitySlashCommand(finalPrompt)
+  let items
+  if (parsedSlash) {
+    const slashInfo = await resolveSlashCommandInfo(rpc, parsedSlash.name, cascadeConfig, customAgentSpec, signal)
+    items = [{item:{slashCommand:{info:slashInfo}}}]
+    if (parsedSlash.restText.trim()) items.push({text:parsedSlash.restText})
+  } else {
+    items = [{text:finalPrompt}]
+  }
+  const isCompactTurn = parsedSlash?.name === 'compact'
+  const body = {cascadeId:id, clientMessageId:messageId, items, media:imageMedia.map(x => ({mimeType:x.mimeType, inlineData:x.base64})),
+    cascadeConfig, customAgentSpec}
+  let sending = false, mine = false, output = false, nextUser = false, lastError = '', idleConfirm = 0, lastSeenCount = -1, lastCheckpointStep = null
   const settled = new Set(), stepStates = new Map()
   const isTerminal = isTerminalStep
   activeDesktopRpcs.set(id, { rpc, app })
   try {
     sending = true
+    if (isCompactTurn) {
+      emit('log', '::step::' + JSON.stringify({ id: 'ag-compact', kind: 'info', title: '正在压缩会话上下文 (/compact)…', status: 'running' }))
+    }
     await rpc('SendUserCascadeMessage', body, signal)
     const sentAt = Date.now()
     let lastContextAt = 0
@@ -685,6 +758,9 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
         }
         settled.add(idx)
         if (!mine || step.userInput) continue
+        if (step.type === 'CORTEX_STEP_TYPE_CHECKPOINT' && step.status === 'CORTEX_STEP_STATUS_DONE') {
+          lastCheckpointStep = { step, idx }
+        }
         const thinking = step.plannerResponse?.thinking
         if (typeof thinking === 'string' && thinking.trim()) {
           emit('log', '::step::' + JSON.stringify({ id: 'ag-think-' + idx, kind: 'thought', title: '思考过程', status: 'done', detail: thinking.trim().slice(-2000) }))
@@ -719,7 +795,14 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
       }
       await delay(750, null, {signal})
     }
-    await emitDesktopContext(emit, rpc, id)
+    await emitDesktopContext(emit, rpc, id, undefined, lastCheckpointStep ? { knownSteps: [lastCheckpointStep.step], knownStepOffset: lastCheckpointStep.idx } : undefined)
+    if (isCompactTurn && !lastError) {
+      emit('log', '::step::' + JSON.stringify({ id: 'ag-compact', kind: 'info', title: '已完成会话上下文压缩', status: 'done' }))
+      if (!output) {
+        emit('text', '已完成当前会话的上下文压缩（`/compact`）。')
+        output = true
+      }
+    }
     if (lastError || !output) throw Error(lastError || 'Antigravity 已结束本轮，未返回正文。')
     if (!nextUser) {
       watchDesktopCallbacks({

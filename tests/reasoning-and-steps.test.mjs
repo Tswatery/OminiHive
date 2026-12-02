@@ -74,6 +74,35 @@ test('PiStreamAdapter extracts thinking, tool execution steps, and text for OhMy
   assert.ok(steps.some(s => s.kind === 'tool' && s.id === 'tc-1' && s.status === 'done' && s.detail.includes('package.json')))
 })
 
+test('KimiStreamAdapter turns Kimi stream-json tool_calls and tool results into shared steps', () => {
+  const steps = []
+  const sessions = []
+  let output = ''
+  const adapter = createStepAdapter('Kimi', {
+    emit: (type, value) => {
+      if (type === 'log' && String(value).startsWith('::step::')) steps.push(JSON.parse(String(value).slice(8)))
+      if (type === 'session') sessions.push(value)
+    },
+    append: s => { output += s },
+    fail: err => { throw err }
+  })
+
+  adapter.handleLine(JSON.stringify({ role: 'meta', type: 'system.version', version: '2.7.0' }))
+  adapter.handleLine(JSON.stringify({ role: 'assistant', content: '先看目录。', tool_calls: [{ type: 'function', id: 'Bash_0_1', function: { name: 'Bash', arguments: '{"command":"ls"}' } }] }))
+  adapter.handleLine(JSON.stringify({ role: 'tool', tool_call_id: 'Bash_0_1', content: 'package.json\n' }))
+  adapter.handleLine(JSON.stringify({ role: 'assistant', content: [{ type: 'think', think: '目录里只有 package.json' }, { type: 'text', text: '完成。' }] }))
+  adapter.handleLine(JSON.stringify({ role: 'meta', type: 'session.resume_hint', session_id: 'session_abc', content: 'To resume this session: kimi -r session_abc' }))
+  adapter.finalize()
+
+  assert.equal(output, '先看目录。完成。')
+  assert.deepEqual(sessions, ['session_abc'])
+  assert.equal(adapter.sessionId, 'session_abc')
+  assert.ok(steps.some(s => s.kind === 'tool' && s.id === 'Bash_0_1' && s.status === 'running' && s.title === 'Bash · ls'))
+  assert.ok(steps.some(s => s.kind === 'tool' && s.id === 'Bash_0_1' && s.status === 'done' && s.detail.includes('package.json')))
+  assert.ok(steps.some(s => s.kind === 'thought' && s.status === 'done' && s.detail.includes('package.json')))
+  assert.ok(!output.includes('resume'))
+})
+
 test('buildDeepSeekArgs uses dsh headless profile with valid flags and no --model', () => {
   const argsFull = buildDeepSeekArgs({ prompt: 'hello', accessMode: 'full', write: true, session: 'session-123', patchFile: '/tmp/p.yml' })
   assert.deepEqual(argsFull, [

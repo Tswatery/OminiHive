@@ -14,13 +14,24 @@ export type ContextUsage = {
   live: boolean
 }
 
-export type QuotaBucket = { id: string; label: string; minutes: number; usedPercent: number; resetsAt: number | null }
+export type QuotaBucket = {
+  id: string
+  label: string
+  minutes: number
+  usedPercent: number
+  resetsAt: number | null
+  precise?: boolean
+  /** Passive window whose previous period already reset; awaits next call to start a new window. */
+  resetPassed?: boolean
+}
 export type ProviderQuota = {
-  provider: 'Codex' | 'Antigravity' | 'Volcengine'
+  provider: 'Codex' | 'Claude' | 'Antigravity' | 'Volcengine'
   state: 'ready' | 'login' | 'unavailable' | 'error'
   message?: string
   plan?: string
+  cockpit?: string
   account?: string
+  online?: boolean
   groups: { name: string; buckets: QuotaBucket[] }[]
   resetCredits?: number
   stale?: boolean
@@ -81,6 +92,23 @@ export function formatResetCompact(resetsAt: number | null | undefined, now = Da
   return `${m}m`
 }
 
+function pad2(n: number): string {
+  return n < 10 ? '0' + n : String(n)
+}
+
+/** Explicit reset timestamp: `MM-DD HH:mm` (compact) or `YYYY-MM-DD HH:mm:ss` (full). */
+export function formatResetAt(resetsAt: number | null | undefined, full = false): string {
+  if (!resetsAt || !Number.isFinite(resetsAt)) return ''
+  const dt = new Date(resetsAt)
+  const y = dt.getFullYear()
+  const mo = pad2(dt.getMonth() + 1)
+  const da = pad2(dt.getDate())
+  const hh = pad2(dt.getHours())
+  const mm = pad2(dt.getMinutes())
+  const ss = pad2(dt.getSeconds())
+  return full ? `${y}-${mo}-${da} ${hh}:${mm}:${ss}` : `${mo}-${da} ${hh}:${mm}`
+}
+
 export function formatAgo(ts: number | null | undefined, now = Date.now()): string {
   if (!ts) return ''
   const s = Math.max(0, Math.round((now - ts) / 1000))
@@ -90,11 +118,20 @@ export function formatAgo(ts: number | null | undefined, now = Date.now()): stri
   return Math.round(s / 86400) + ' 天前'
 }
 
-/** The bucket closest to running out decides what the status bar shows. */
-export function tightestBucket(q: ProviderQuota): { group: string; bucket: QuotaBucket } | null {
+/** Normalize a bucket against `now`: once `resetsAt` passes locally, treat quota as freshly reset. */
+export function effectiveBucket(b: QuotaBucket, now = Date.now()): QuotaBucket {
+  if (b.resetsAt && b.resetsAt <= now) {
+    return { ...b, usedPercent: 0, resetsAt: null, resetPassed: true }
+  }
+  return b
+}
+
+/** The bucket closest to running out is featured in the provider detail card. */
+export function tightestBucket(q: ProviderQuota, now = Date.now()): { group: string; bucket: QuotaBucket } | null {
   let best: { group: string; bucket: QuotaBucket } | null = null
   for (const g of q.groups) {
-    for (const b of g.buckets) {
+    for (const raw of g.buckets) {
+      const b = effectiveBucket(raw, now)
       if (!best || b.usedPercent > best.bucket.usedPercent ||
         (b.usedPercent === best.bucket.usedPercent && (b.resetsAt || Infinity) < (best.bucket.resetsAt || Infinity))) {
         best = { group: g.name, bucket: b }

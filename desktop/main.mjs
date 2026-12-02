@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { createQuotaClient } from './volc-quota.mjs'
+import { createBagaQuotaClient, resolveBagaConfig, ancestorConfigCandidates } from './baga-quota.mjs'
 import { createContextUsage } from './context-usage.mjs'
 import { createAgentQuota } from './agent-quota.mjs'
 import { probeClaudeWindow } from './claude-window.mjs'
@@ -498,9 +499,20 @@ else app.whenReady().then(async () => {
   const arkName = IS_WIN ? 'arkcli.exe' : 'arkcli'
   const arkBinary = app.isPackaged ? path.join(process.resourcesPath, arkName) : path.join(root, 'node_modules/.cache/ominihive', arkName)
   const quota = createQuotaClient(arkBinary)
+  const bagaClient = createBagaQuotaClient({
+    resolveConfig: () => resolveBagaConfig({
+      configPaths: [
+        path.join(root, 'baga.config.json'),
+        ...ancestorConfigCandidates(path.dirname(process.execPath), 'baga.config.json', 7)
+      ],
+      cacheFile: path.join(app.getPath('userData'), 'baga-config.json'),
+      env: process.env
+    })
+  })
   const agentQuota = createAgentQuota({
     binary,
     volcClient: existsSync(arkBinary) ? quota : null,
+    bagaClient,
     file: path.join(app.getPath('userData'), 'agent-quota.json'),
     env: async () => antigravityEnv(agentEnv())
   })
@@ -640,7 +652,7 @@ else app.whenReady().then(async () => {
       throw Error('未检测到可用的本地 CLI（Codex / Claude / Kimi），请手动添加共识条目')
     }
     const existing = store.getBoard(rid)
-    const factsBlock = formatWorkspaceFactsBlock(store.getRoomFacts(rid))
+    const factsBlock = formatWorkspaceFactsBlock(await store.getRoomFactsAsync(rid))
     const { items, engine, model, distilledBy } = await distillRoomBoard({
       binaries,
       env: await antigravityEnv(agentEnv()),
@@ -656,7 +668,7 @@ else app.whenReady().then(async () => {
     changed()
     return { board, engine, model, distilledBy, addedCount }
   })
-  handle('roomFacts', roomId => store.getRoomFacts(String(roomId || '')))
+  handle('roomFacts', roomId => store.getRoomFactsAsync(String(roomId || '')))
   handle('previewFile', async (roomId, filePath) => {
     const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
     const res = await previewFile(row?.dir || '', filePath)
@@ -740,8 +752,11 @@ else app.whenReady().then(async () => {
     clipboard.writeText(String(text ?? ''))
     return true
   })
-  handle('respondInteraction', req => {
-    if (respondAgentInteraction(req)) return true
+  handle('respondInteraction', async req => {
+    if (String(req?.interactionId || req?.cascadeId).startsWith('codex-')) {
+      if (await respondAgentInteraction(req)) return true
+      throw Error('这条 Codex 请求已结束或正在提交。')
+    }
     return respondDesktopInteraction(req)
   })
   handle('focusAntigravity', () => focusDesktopApp())

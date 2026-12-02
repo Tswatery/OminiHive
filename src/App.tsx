@@ -20,7 +20,7 @@ import { FilePreviewPanel } from './FilePreviewPanel'
 import { ImageLightbox, copyImageToClipboard, loadLocalImage, type LightboxImageItem } from './ImageLightbox'
 import { ImportSessionModal, type ExternalSessionItem } from './ImportSessionModal'
 import { OverlayScrollbar, ScrollArea } from './OverlayScrollbar'
-import { ExecutionTimeline, InlineStepGroup, TurnChangedFilesBar, ProjectDirContext, buildTimelineSegments, formatDuration, parseStepsWithMeta } from './ExecutionTimeline'
+import { ExecutionTimeline, InlineStepGroup, TurnChangedFilesBar, ProjectDirContext, buildTimelineSegments, formatDuration, parseStepsWithMeta, stripCodexDirectives } from './ExecutionTimeline'
 import { ChatHeader } from './ChatHeader'
 import { Tip } from './Tip'
 import { AgentQuota } from './AgentQuota'
@@ -53,6 +53,7 @@ type Msg = { id: string; author: string; body: string; log: string; status: stri
 type ImageDraft = { id: string; name: string; dataUrl: string; isImage: boolean }
 type RunningJob = { room: string; agent: Agent; startedAt?: number; lastActivityAt?: number }
 const STALL_WARN_MS = 3 * 60 * 1000
+const FACTS_MIN_INTERVAL_MS = 1500
 const isJobStalled = (j: RunningJob, now: number) => {
   const ref = j.lastActivityAt || j.startedAt || 0
   return ref > 0 && now - ref >= STALL_WARN_MS
@@ -131,7 +132,7 @@ const coreAgents: Agent[] = CORE_AGENTS
 const agentClass: Record<Agent, string> = AGENT_CLASS
 /** Each agent's own accent (non-core agents used to borrow one of three core colors). */
 const agentTint = (a: string) => ({ '--agent-color': agentColor(a) } as React.CSSProperties)
-const { MENTION_SPLIT_RE, LEADING_MENTIONS_RE, parseMentionedAgents } = buildMentionTools<Agent>(ALL_AGENTS)
+const { MENTION_SPLIT_RE, LEADING_MENTIONS_RE, parseMentionedAgents, replaceDraftRecipients } = buildMentionTools<Agent>(ALL_AGENTS)
 
 const STARTER_PROMPTS = [
   { title: '梳理项目结构', desc: '快速理解目录职责与核心模块', text: '帮我梳理这个项目的目录结构、核心入口和主要模块职责。' },
@@ -537,15 +538,16 @@ const AgentMessage = React.memo(function AgentMessage({
   const steps = parsed.steps
   const metaTags = parsed.metaTags
   const contextDetail = parsed.contextDetail
+  const cleanBody = stripCodexDirectives(m.body)
   const timelineSegments = syncOnlyLabel ? null : buildTimelineSegments(m.body, steps)
   const [ctxOpen, setCtxOpen] = useState(false)
   const hasWaiting = isRunning && steps.some(s => s.status === 'waiting')
-  const isLongReply = !isRunning && Boolean(m.body) && (m.body.length > 1200 || m.body.split('\n').length > 20)
+  const isLongReply = !isRunning && Boolean(cleanBody) && (cleanBody.length > 1200 || cleanBody.split('\n').length > 20)
   const [replyExpanded, setReplyExpanded] = useState<boolean | null>(null)
   const isCollapsed = isLongReply && (replyExpanded === null ? !isLatest : !replyExpanded)
 
   function copyBody() {
-    void writeClipboardText(m.body || m.log)
+    void writeClipboardText(cleanBody || m.log)
     setCopied(true)
     setTimeout(() => setCopied(false), 1500)
   }
@@ -647,7 +649,7 @@ const AgentMessage = React.memo(function AgentMessage({
                     key={seg.key}
                     steps={seg.steps}
                     isActiveGroup={isRunning && (idx === timelineSegments.length - 1 || seg.steps.some(s => s.status === 'running' || s.status === 'waiting'))}
-                    defaultExpanded={seg.steps.some(s => s.status === 'error') || (!isRunning && !m.body.trim())}
+                    defaultExpanded={seg.steps.some(s => s.status === 'error') || (!isRunning && !cleanBody.trim())}
                     roomId={roomId}
                     onRespondInteraction={payload => api.respondInteraction(payload)}
                     onFocusAntigravity={() => api.focusAntigravity()}
@@ -669,7 +671,7 @@ const AgentMessage = React.memo(function AgentMessage({
                 </div>
               )}
             </div>
-            {!m.body.trim() && !isRunning && agent && (
+            {!cleanBody.trim() && !isRunning && agent && (
               <div className="incomplete-bar">
                 <span>未返回正文内容</span>
                 <button type="button" onClick={() => onRetry(agent, m.id)}><RotateCcw size={12} /> 重试</button>
@@ -682,9 +684,9 @@ const AgentMessage = React.memo(function AgentMessage({
               steps={steps}
               isRunning={isRunning}
               connected={metaTags.some(t => !t.startsWith('上下文 '))}
-              hasBody={Boolean(m.body)}
+              hasBody={Boolean(cleanBody.trim())}
               duration={m.duration}
-              defaultExpanded={m.status === '失败' || !m.body}
+              defaultExpanded={m.status === '失败' || !cleanBody.trim()}
               roomId={roomId}
               onRespondInteraction={payload => api.respondInteraction(payload)}
               onFocusAntigravity={() => api.focusAntigravity()}
@@ -692,10 +694,10 @@ const AgentMessage = React.memo(function AgentMessage({
               onFileContextMenu={onFileContextMenu}
             />
 
-            {m.body ? (
+            {cleanBody.trim() ? (
               <div className={'msg-body-wrap' + (isCollapsed ? ' collapsed' : '')}>
                 <MarkdownView
-                  content={m.body}
+                  content={cleanBody}
                   roomId={roomId}
                   projectDir={projectDir}
                   onPreviewFile={onPreviewFile}
@@ -749,7 +751,7 @@ const AgentMessage = React.memo(function AgentMessage({
                 <button
                   type="button"
                   onClick={() => onPinToBoard(m.body, m.author, m.id)}
-                  title="将核心结论钉入房间共识黑板"
+                  title="将核心结论钉入项目共识黑板"
                 >
                   <Pin size={13} />
                   <span>钉到共识</span>
@@ -818,8 +820,17 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
   const [showFiles, setShowFiles] = useState<boolean>(() => localStorage.getItem('ominihive:files') === '1')
   const [showBoard, setShowBoard] = useState<boolean>(() => localStorage.getItem('ominihive:board') === '1')
-  const [roomBoard, setRoomBoard] = useState<RoomBoard>({ room: '', enabled: true, updatedAt: 0, items: [] })
+  const [boardsByProject, setBoardsByProject] = useState<Record<string, RoomBoard>>({})
+  function setRoomBoard(board: RoomBoard) {
+    if (!board.project) return
+    setBoardsByProject(prev => (prev[board.project]?.updatedAt ?? -1) > board.updatedAt ? prev : { ...prev, [board.project]: board })
+  }
   const [roomFacts, setRoomFacts] = useState<RoomFacts | null>(null)
+  const showBoardRef = useRef(showBoard)
+  showBoardRef.current = showBoard
+  const factsSched = useRef<{ room: string; inflight: boolean; pending: boolean; last: number; timer: number | null }>({
+    room: '', inflight: false, pending: false, last: 0, timer: null
+  })
   const [boardDistilling, setBoardDistilling] = useState(false)
   const [distillPref, setDistillPref] = useState<DistillPref>(() => loadJson('ominihive:board-distill-pref', { agent: '', model: '', modelLabel: '' }))
   const [contextModeMap, setContextModeMap] = useState<Record<string, 'shared' | 'isolated'>>(() => loadJson('ominihive:context-mode', {}))
@@ -881,19 +892,19 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const targets: Agent[] = (() => {
     const saved = room ? roomTargetsMap[room] : undefined
     const validSaved = Array.isArray(saved) ? saved.filter(a => agents.includes(a)) : []
-    if (validSaved.length) return validSaved
+    if (validSaved.length || saved?.length === 0) return validSaved
     const inferred = inferLastTargets(roomMessages, agents)
     if (inferred.length) return inferred
     const fallback = defaultTargets.filter(a => agents.includes(a))
     return fallback.length ? fallback : [agents[0] || 'Codex']
   })()
 
-  function updateTargets(next: Agent[] | ((prev: Agent[]) => Agent[]), targetRoom = room) {
-    const raw = typeof next === 'function' ? next(targets) : next
-    const clean = Array.from(new Set(raw.filter(a => allAgents.includes(a))))
-    if (!clean.length) return
-    setDefaultTargets(clean)
-    localStorage.setItem('ominihive:targets', JSON.stringify(clean))
+  function updateTargets(next: Agent[], targetRoom = room) {
+    const clean = Array.from(new Set(next.filter(a => allAgents.includes(a))))
+    if (clean.length) {
+      setDefaultTargets(clean)
+      localStorage.setItem('ominihive:targets', JSON.stringify(clean))
+    }
     if (targetRoom) {
       setRoomTargetsMap(prev => {
         const updated = { ...prev, [targetRoom]: clean }
@@ -901,7 +912,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         return updated
       })
     }
-    setInspected(prev => clean.includes(prev) ? prev : clean[0])
+    if (clean.length) setInspected(prev => clean.includes(prev) ? prev : clean[0])
   }
 
   function updateRoomMembers(next: Agent[]) {
@@ -912,7 +923,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       return updated
     })
     const kept = targets.filter(a => next.includes(a))
-    updateTargets(kept.length ? kept : [next[0]], room)
+    updateTargets(targets.length && !kept.length ? [next[0]] : kept, room)
   }
 
   const [editingRoom, setEditingRoom] = useState('')
@@ -947,10 +958,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   const current = tree?.rooms.find(r => r.id === room)
   const project = tree?.projects.find(p => p.id === current?.project)
+  const roomBoard = boardsByProject[project?.id || '']
   const contextMode: 'shared' | 'isolated' = (room && contextModeMap[room] === 'isolated') ? 'isolated' : 'shared'
   const activeBoardItems = useMemo(
-    () => (roomBoard.room === room ? roomBoard.items : []).filter(it => it.status !== 'resolved'),
-    [roomBoard, room]
+    () => (roomBoard?.items || []).filter(it => it.status !== 'resolved'),
+    [roomBoard]
   )
   const input = drafts[room] || ''
   const images = draftImages[room] || []
@@ -1000,11 +1012,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   const readyAgents = tree ? agents.filter(a => tree.agents[a]) : agents
   const parsedMentions = parseMentionedAgents(input, readyAgents.length ? readyAgents : agents)
-  const scopedTargets = targets.filter(a => agents.includes(a))
-  const activeTargets = parsedMentions.agents.length
-    ? parsedMentions.agents
-    : (scopedTargets.length ? scopedTargets : [agents[0] || 'Codex'])
-  const isAllMode = parsedMentions.isAll || (activeTargets.length >= readyAgents.length && readyAgents.length > 1)
+  const activeTargets = parsedMentions.agents.length ? parsedMentions.agents : targets
+  const isAllMode = parsedMentions.isAll || (readyAgents.length > 1 && readyAgents.every(a => activeTargets.includes(a)))
   const target = activeTargets[0] || agents[0] || 'Codex'
   const agent = activeTargets.includes(inspected) ? inspected : target
   const mentionKey = parsedMentions.agents.join(',')
@@ -1192,6 +1201,16 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     localStorage.setItem('ominihive:files', showFiles ? '1' : '0')
   }, [showFiles])
 
+  // Room switches already fetch facts via refreshBoardAndFacts; this only covers opening the panel.
+  useEffect(() => {
+    if (showBoard && room) requestRoomFacts(room, true)
+  }, [showBoard])
+
+  useEffect(() => () => {
+    const t = factsSched.current.timer
+    if (t !== null) window.clearTimeout(t)
+  }, [])
+
   useEffect(() => {
     if (!error) return
     const t = setTimeout(() => setError(''), 6000)
@@ -1327,10 +1346,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     }
     messagesLoadedRef.current = false
     void refresh()
-    void refreshBoardAndFacts(room)
+    refreshBoardAndFacts(room, true)
     const off = api.listen(() => {
       void refresh()
-      void refreshBoardAndFacts(room)
+      refreshBoardAndFacts(room)
     })
     return () => { alive = false; off() }
   }, [room])
@@ -1545,32 +1564,20 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     textarea.current?.focus()
   }
 
-  function toggleAgent(a: Agent, multi: boolean, focusInput = true) {
-    setInspected(a)
-    if (parsedMentions.agents.length) {
-      if (parsedMentions.agents.includes(a)) {
-        if (focusInput) textarea.current?.focus()
-        return
-      }
-      const nextText = '@' + a + ' ' + input.trimStart()
-      setInput(nextText)
-      if (focusInput) textarea.current?.focus()
-      return
-    }
-    if (multi) {
-      updateTargets(prev => {
-        if (prev.includes(a)) return prev.length > 1 ? prev.filter(x => x !== a) : prev
-        return [...prev, a]
-      })
-    } else {
-      updateTargets([a])
-    }
-    if (focusInput) textarea.current?.focus()
+  function selectRecipients(next: Agent[]) {
+    updateTargets(next)
+    if (parsedMentions.agents.length) setInput(replaceDraftRecipients(input, next))
+  }
+
+  function toggleMember(a: Agent) {
+    const selected = activeTargets.includes(a)
+    selectRecipients(selected ? activeTargets.filter(member => member !== a) : [...activeTargets, a])
+    if (!selected) setInspected(a)
   }
 
   function toggleAll(focusInput = true) {
     const pool = readyAgents.length ? readyAgents : agents
-    updateTargets(prev => prev.length >= pool.length ? [prev[0] || 'Codex'] : [...pool])
+    selectRecipients(pool.every(a => activeTargets.includes(a)) ? [] : pool)
     if (focusInput) textarea.current?.focus()
   }
 
@@ -1595,16 +1602,35 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     })
   }
 
-  async function refreshBoardAndFacts(targetRoom = room) {
+  function refreshBoardAndFacts(targetRoom = room, immediate = false) {
     if (!targetRoom) return
-    try {
-      const [b, f] = await Promise.all([
-        api.boardGet(targetRoom),
-        api.roomFacts(targetRoom).catch(() => null)
-      ])
-      setRoomBoard(b)
-      setRoomFacts(f)
-    } catch {}
+    api.boardGet(targetRoom).then(setRoomBoard).catch(() => {})
+    requestRoomFacts(targetRoom, immediate)
+  }
+
+  // Workspace facts (git snapshot) only feed the board panel footer: skip them while the panel is closed,
+  // keep at most one request in flight, and throttle bursts of `changed` events during agent streaming.
+  function requestRoomFacts(targetRoom: string, immediate = false) {
+    const s = factsSched.current
+    if (!targetRoom || !showBoardRef.current) return
+    s.room = targetRoom
+    if (s.inflight) { s.pending = true; return }
+    const wait = immediate ? 0 : s.last + FACTS_MIN_INTERVAL_MS - Date.now()
+    if (wait > 0) {
+      if (s.timer === null) s.timer = window.setTimeout(() => { s.timer = null; requestRoomFacts(s.room, true) }, wait)
+      return
+    }
+    if (s.timer !== null) { window.clearTimeout(s.timer); s.timer = null }
+    s.inflight = true
+    s.last = Date.now()
+    const requested = s.room
+    api.roomFacts(requested)
+      .then(f => { if (factsSched.current.room === requested) setRoomFacts(f) })
+      .catch(() => {})
+      .finally(() => {
+        s.inflight = false
+        if (s.pending) { s.pending = false; requestRoomFacts(s.room) }
+      })
   }
 
   function extractPinSnippet(raw: string): string {
@@ -1630,7 +1656,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         pinned: true
       })
       setRoomBoard(res.board)
-      showToast('已钉入房间共识黑板')
+      showToast('已钉入项目共识黑板')
     } catch (e) {
       showToast(cleanError(e), 'error')
     }
@@ -1716,7 +1742,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   function resolveCurrentDraft() {
     const defaultAttText = images.length && images.every(i => i.isImage) ? '请查看附带的图片' : '请查看附带的文件'
     const raw = input || (images.length ? defaultAttText : '')
-    if (!raw.trim() || !room) return null
+    if (!raw.trim() || !room || !activeTargets.length) return null
     const pool = readyAgents.length ? readyAgents : agents
     const sendTargets: Agent[] | 'all' = parsedMentions.isAll
       ? 'all'
@@ -1845,6 +1871,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     const sentList: Agent[] = sendTargets === 'all'
       ? pool
       : (Array.isArray(sendTargets) ? sendTargets : [sendTargets])
+    if (!sentList.length) { showToast('请先选择发送对象'); return }
     // If any target agent is currently busy and this is a normal user send, enqueue automatically.
     if (!overrideText && sentList.some(a => busyAgents.has(a))) {
       enqueueCurrent()
@@ -2250,7 +2277,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           }}
           showBoard={showBoard}
           boardCount={activeBoardItems.length}
-          boardActive={roomBoard.enabled && contextMode === 'shared'}
+          boardActive={roomBoard?.enabled !== false && contextMode === 'shared'}
           onToggleBoard={toggleBoardDrawer}
           showFiles={showFiles}
           onToggleFiles={() => {
@@ -2301,7 +2328,14 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                           type="button"
                           className={'quick-agent-card agent-tinted ' + agentClass[a] + (activeTargets.includes(a) ? ' selected' : '')}
                           style={agentTint(a)}
-                          onClick={e => { toggleAgent(a, e.metaKey || e.shiftKey) }}
+                          onClick={e => {
+                            if (parsedMentions.agents.length) {
+                              setInspected(a)
+                              if (!activeTargets.includes(a)) setInput('@' + a + ' ' + input.trimStart())
+                            } else if (e.metaKey || e.shiftKey) toggleMember(a)
+                            else selectRecipients([a])
+                            textarea.current?.focus()
+                          }}
                         >
                           <Icon name={a} size={20} />
                           <div>
@@ -2532,7 +2566,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                 ref={textarea}
                 aria-label="任务"
                 rows={1}
-                placeholder={`给 ${isAllMode ? '全部 Agent' : activeTargets.join('、')} 下达任务…`}
+                placeholder={activeTargets.length ? `给 ${isAllMode ? '全部 Agent' : activeTargets.join('、')} 下达任务…` : '请先选择发送对象…'}
                 value={input}
                 onPaste={e => {
                   const files = Array.from(e.clipboardData.items)
@@ -2671,8 +2705,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                     isAllMode={isAllMode}
                     busyAgents={busyAgents}
                     inspected={agent}
-                    onSelectSingle={a => toggleAgent(a, false, false)}
-                    onToggleMulti={a => toggleAgent(a, true, false)}
+                    onToggleMember={toggleMember}
                     onToggleAll={() => toggleAll(false)}
                     onInspect={setInspected}
                     onOpenInvite={() => setMembersOpen(true)}
@@ -2698,7 +2731,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                 contextMode={{
                   value: contextMode,
                   onToggle: () => toggleContextMode(),
-                  boardCount: roomBoard.enabled ? activeBoardItems.length : 0
+                  boardCount: roomBoard?.enabled !== false ? activeBoardItems.length : 0
                 }}
                 session={{
                   hasExisting: hasExistingSession,
@@ -2732,7 +2765,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                   showStop: composerButtonMode === 'stop',
                   showResume: composerButtonMode === 'resume',
                   targetBusy,
-                  canSend: hasDraft,
+                  canSend: hasDraft && activeTargets.length > 0,
                   onStop: () => stopActiveTargets(),
                   onResume: () => void handleResume(),
                   onSend: () => void send(),
@@ -2788,7 +2821,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
       {showBoard && project && room && (
         <RoomBoardPanel
-          board={roomBoard.room === room ? roomBoard : { room, enabled: true, updatedAt: 0, distilledBy: '', distilledAt: 0, items: [] }}
+          key={project.id}
+          board={roomBoard ?? { room, project: project.id, enabled: true, updatedAt: 0, distilledBy: '', distilledAt: 0, items: [] }}
           facts={roomFacts}
           contextMode={contextMode}
           distilling={boardDistilling}
@@ -2808,6 +2842,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           }}
           onSwitchToShared={() => setContextModeFor('shared')}
           onDistill={() => void handleDistillBoard()}
+          onCopyItem={async content => {
+            try {
+              await writeClipboardText(content)
+              showToast('已复制整条共识')
+            } catch (e) { showToast(cleanError(e), 'error') }
+          }}
           onAddItem={async (category, content) => {
             try {
               const res = await api.boardAddItem(room, { category, content, source_agent: '我', pinned: true })
@@ -2921,6 +2961,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           variant="statusbar"
           enabled={{
             Codex: enabledAgents.Codex !== false && !!tree?.agents?.Codex,
+            Claude: true,
             Antigravity: enabledAgents.Antigravity !== false && !!tree?.agents?.Antigravity,
             Volcengine: true
           }}

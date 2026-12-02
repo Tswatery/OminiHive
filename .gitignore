@@ -10,3 +10,6 @@ release/
 *.sqlite-wal
 .spec-workflow/
 dev/
+AGENTS.md
+baga.config.json
+*.local.json

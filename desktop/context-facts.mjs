@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { parseTraceSteps } from './context-archive.mjs'
@@ -108,66 +108,108 @@ export function extractAgentActivityFacts(messages = [], projectDir = '') {
   return out
 }
 
-/**
- * Lightweight, synchronous git working-tree snapshot (fails gracefully if non-git).
- */
-export function readGitFacts(projectDir) {
-  if (!projectDir || !existsSync(path.join(projectDir, '.git'))) {
-    return { isRepo: false, branch: '', files: [], totalChanged: 0 }
-  }
-  const opts = { cwd: projectDir, encoding: 'utf8', timeout: 1200, maxBuffer: 256 * 1024, windowsHide: true }
-  let branch = ''
-  try {
-    branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], opts).trim()
-  } catch {}
+const NOT_REPO = Object.freeze({ isRepo: false, branch: '', files: [], totalChanged: 0 })
 
-  const statusMap = new Map()
-  try {
-    const raw = execFileSync('git', ['status', '--porcelain=v1', '-uall'], opts)
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line || line.length < 4) continue
-      const xy = line.slice(0, 2)
-      let file = line.slice(3).trim()
-      if (file.includes(' -> ')) file = file.split(' -> ').pop().trim()
-      file = file.replace(/^"|"$/g, '')
-      if (!file || file.startsWith('.ominihive/')) continue
-      const code = xy === '??' ? 'U' : xy.includes('D') ? 'D' : xy.includes('A') ? 'A' : xy.includes('R') ? 'R' : 'M'
-      statusMap.set(file, { path: file, status: code, added: 0, deleted: 0 })
-    }
-  } catch {
-    return { isRepo: true, branch, files: [], totalChanged: 0 }
-  }
-
-  try {
-    const numstat = execFileSync('git', ['diff', '--numstat', 'HEAD'], opts)
-    for (const line of numstat.split(/\r?\n/)) {
-      if (!line) continue
-      const parts = line.split('\t')
-      if (parts.length < 3) continue
-      const file = parts[2].trim()
-      const item = statusMap.get(file)
-      if (!item) continue
-      const add = Number(parts[0])
-      const del = Number(parts[1])
-      if (Number.isFinite(add)) item.added = add
-      if (Number.isFinite(del)) item.deleted = del
-    }
-  } catch {}
-
-  const allFiles = [...statusMap.values()]
+function gitOpts(projectDir) {
+  // GIT_OPTIONAL_LOCKS=0: a read-only snapshot must never grab index.lock and collide with an agent's own git commands.
   return {
-    isRepo: true,
-    branch,
-    totalChanged: allFiles.length,
-    files: allFiles.slice(0, 14)
+    cwd: projectDir,
+    encoding: 'utf8',
+    timeout: 1200,
+    maxBuffer: 256 * 1024,
+    windowsHide: true,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }
   }
 }
 
+function isGitRepo(projectDir) {
+  return Boolean(projectDir) && existsSync(path.join(projectDir, '.git'))
+}
+
+/** Build the facts object from raw git outputs; `statusRaw === null` means `git status` failed. */
+function buildGitFacts(branchRaw, statusRaw, numstatRaw) {
+  const branch = String(branchRaw || '').trim()
+  if (statusRaw === null) return { isRepo: true, branch, files: [], totalChanged: 0 }
+  const statusMap = new Map()
+  for (const line of String(statusRaw).split(/\r?\n/)) {
+    if (!line || line.length < 4) continue
+    const xy = line.slice(0, 2)
+    let file = line.slice(3).trim()
+    if (file.includes(' -> ')) file = file.split(' -> ').pop().trim()
+    file = file.replace(/^"|"$/g, '')
+    if (!file || file.startsWith('.ominihive/')) continue
+    const code = xy === '??' ? 'U' : xy.includes('D') ? 'D' : xy.includes('A') ? 'A' : xy.includes('R') ? 'R' : 'M'
+    statusMap.set(file, { path: file, status: code, added: 0, deleted: 0 })
+  }
+  for (const line of String(numstatRaw || '').split(/\r?\n/)) {
+    if (!line) continue
+    const parts = line.split('\t')
+    if (parts.length < 3) continue
+    const item = statusMap.get(parts[2].trim())
+    if (!item) continue
+    const add = Number(parts[0])
+    const del = Number(parts[1])
+    if (Number.isFinite(add)) item.added = add
+    if (Number.isFinite(del)) item.deleted = del
+  }
+  const allFiles = [...statusMap.values()]
+  return { isRepo: true, branch, totalChanged: allFiles.length, files: allFiles.slice(0, 14) }
+}
+
 /**
- * Collect both workspace git facts and recent agent activity facts for UI & prompt injection.
+ * Synchronous git working-tree snapshot (fails gracefully if non-git).
+ * Blocks the calling thread — only for one-off prompt assembly; UI paths must use readGitFactsAsync.
+ */
+export function readGitFacts(projectDir) {
+  if (!isGitRepo(projectDir)) return { ...NOT_REPO }
+  const opts = gitOpts(projectDir)
+  const run = args => { try { return execFileSync('git', args, opts) } catch { return null } }
+  const branch = run(['rev-parse', '--abbrev-ref', 'HEAD'])
+  const status = run(['status', '--porcelain=v1', '-uall'])
+  const numstat = status === null ? '' : run(['diff', '--numstat', 'HEAD'])
+  return buildGitFacts(branch, status, numstat)
+}
+
+const gitFactsCache = new Map() // projectDir -> { at, value, pending }
+
+/**
+ * Non-blocking git snapshot for UI refreshes. Results are cached per project for `maxAgeMs`, and concurrent
+ * callers share one in-flight scan, so a burst of change notifications costs at most one git run.
+ */
+export function readGitFactsAsync(projectDir, { maxAgeMs = 3000 } = {}) {
+  if (!isGitRepo(projectDir)) return Promise.resolve({ ...NOT_REPO })
+  const entry = gitFactsCache.get(projectDir)
+  if (entry?.value && Date.now() - entry.at < maxAgeMs) return Promise.resolve(entry.value)
+  if (entry?.pending) return entry.pending
+  const opts = gitOpts(projectDir)
+  const run = args => new Promise(resolve => {
+    execFile('git', args, opts, (err, stdout) => resolve(err ? null : stdout))
+  })
+  const pending = Promise.all([
+    run(['rev-parse', '--abbrev-ref', 'HEAD']),
+    run(['status', '--porcelain=v1', '-uall']),
+    run(['diff', '--numstat', 'HEAD'])
+  ]).then(([branch, status, numstat]) => {
+    const value = buildGitFacts(branch, status, numstat)
+    gitFactsCache.set(projectDir, { at: Date.now(), value, pending: null })
+    return value
+  })
+  gitFactsCache.set(projectDir, { at: entry?.at || 0, value: entry?.value || null, pending })
+  return pending
+}
+
+/**
+ * Collect both workspace git facts and recent agent activity facts for prompt injection (synchronous).
  */
 export function collectWorkspaceFacts(projectDir, messages = []) {
   const git = readGitFacts(projectDir)
+  const agentActivity = extractAgentActivityFacts(messages, projectDir)
+  return { git, agentActivity }
+}
+
+/** Async variant for UI/IPC paths: never blocks the Electron main thread on git. */
+export async function collectWorkspaceFactsAsync(projectDir, messages = []) {
+  const git = await readGitFactsAsync(projectDir)
   const agentActivity = extractAgentActivityFacts(messages, projectDir)
   return { git, agentActivity }
 }

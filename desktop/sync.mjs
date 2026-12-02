@@ -124,6 +124,15 @@ function mergeConsecutiveAssistantTurns(turns) {
   return merged
 }
 
+const STANDALONE_CODEX_DIRECTIVE_RE = /^[ \t]*::(?:browser-complete|created-thread|code-comment)\{[^\n]*\}[ \t]*$/gm
+
+function stripStandaloneDirectives(text) {
+  return String(text || '')
+    .replace(STANDALONE_CODEX_DIRECTIVE_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 function parseCodexRollout(filePath) {
   let raw = ''
   try { raw = readFileSync(filePath, 'utf8') } catch { return [] }
@@ -138,18 +147,20 @@ function parseCodexRollout(filePath) {
       const p = rec.payload
       if (p.type === 'user_message' && typeof p.message === 'string' && p.message.trim()) {
         eventTurns.push({ role: 'user', text: p.message.trim(), time: ts })
-      } else if (p.type === 'agent_message' && typeof p.message === 'string' && p.message.trim()) {
-        eventTurns.push({ role: 'assistant', text: p.message.trim(), time: ts })
+      } else if (p.type === 'agent_message' && typeof p.message === 'string') {
+        const clean = stripStandaloneDirectives(p.message)
+        if (clean) eventTurns.push({ role: 'assistant', text: clean, time: ts })
       }
     } else if (rec.type === 'response_item' && rec.payload?.type === 'message') {
       const role = rec.payload.role
       if (role !== 'user' && role !== 'assistant') continue
       const content = Array.isArray(rec.payload.content) ? rec.payload.content : []
-      const text = content
+      const rawText = content
         .filter(c => c && (c.type === 'input_text' || c.type === 'output_text' || c.type === 'text') && typeof c.text === 'string')
         .map(c => c.text)
         .join('\n')
         .trim()
+      const text = role === 'assistant' ? stripStandaloneDirectives(rawText) : rawText
       if (!text) continue
       // Skip Codex injected system/environment instructions
       if (role === 'user' && (/^<environment_context>/i.test(text) || /^<permissions/i.test(text) || /^#\s*AGENTS\.md/i.test(text))) continue

@@ -256,11 +256,18 @@ async function readAgyQuota(exe, env, state) {
   return failure('Antigravity', 'Antigravity 未返回额度信息')
 }
 
+export function mapBagaQuota(res) {
+  if (!res || typeof res !== 'object') return failure('Claude', '驾驶舱未返回额度信息')
+  if (res.state === 'ready' && Array.isArray(res.groups) && res.groups.length) return res
+  const mappedState = res.state === 'login' ? 'login' : res.state === 'unavailable' ? 'unavailable' : 'error'
+  return failure('Claude', res.message || '暂时无法获取驾驶舱额度', mappedState)
+}
+
 /**
  * Cached quota reader. `read(force)` returns the last snapshot unless it is older than
  * `maxAgeMs` (or forced); concurrent reads share one in-flight request per provider.
  */
-export function createAgentQuota({ binary, env, volcClient, file, maxAgeMs = 4 * 60 * 1000 } = {}) {
+export function createAgentQuota({ binary, env, volcClient, bagaClient, file, maxAgeMs = 4 * 60 * 1000 } = {}) {
   const cache = new Map()
   // The last good reading survives restarts so the status bar paints instantly, then refreshes.
   try {
@@ -279,6 +286,11 @@ export function createAgentQuota({ binary, env, volcClient, file, maxAgeMs = 4 *
       const exe = binary('Codex')
       if (!exe) return failure('Codex', '未安装 Codex CLI', 'unavailable')
       return readCodexQuota(exe, await env('Codex'))
+    },
+    Claude: async () => {
+      if (!bagaClient) return failure('Claude', '未配置驾驶舱额度', 'unavailable')
+      const res = await bagaClient.read()
+      return mapBagaQuota(res)
     },
     Antigravity: async () => {
       const exe = binary('Antigravity')

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Check, ExternalLink, ShieldAlert } from 'lucide-react'
+import { Check, MessageCircleQuestion, ExternalLink, ShieldAlert } from 'lucide-react'
 import { AgentIcon } from './AgentIcon'
 import { agentColor } from './agentMeta'
 import { cleanError } from './errors'
@@ -56,6 +56,9 @@ export function ApprovalDock({
   const { interaction } = active
   const submittedLabel = submittedByKey[active.key] || ''
 
+  const isQuestion = interaction?.kind === 'question'
+  const RequestIcon = isQuestion ? MessageCircleQuestion : ShieldAlert
+
   async function pickOption(opt: StepInteractionOption) {
     if (!active || submittingId) return
     setSubmittingId(opt.id)
@@ -100,7 +103,7 @@ export function ApprovalDock({
     <div className="approval-dock" role="region" aria-label="等待你确认的请求">
       <div className="approval-dock-bar">
         <div className="approval-dock-who">
-          <ShieldAlert size={13} className="approval-dock-ico" />
+          <RequestIcon size={13} className="approval-dock-ico" />
           {items.length > 1 ? (
             <div className="approval-dock-tabs">
               {items.map(item => (
@@ -121,7 +124,7 @@ export function ApprovalDock({
             <span className="approval-dock-single">
               <AgentIcon name={active.agent} size={13} />
               <strong>{active.agent}</strong>
-              <span className="approval-dock-badge">需要你确认</span>
+              <span className="approval-dock-badge">{isQuestion ? '请回答' : '需要你确认'}</span>
             </span>
           )}
         </div>
@@ -154,7 +157,7 @@ export function ApprovalDock({
         ) : (
           <>
             {interaction.options.length > 0 ? (
-              <div className="step-interact-opts">
+              <div className={'step-interact-opts' + (isQuestion ? ' question-options' : '')}>
                 {interaction.options.map((opt, idx) => (
                   <button
                     key={opt.id}
@@ -185,7 +188,8 @@ export function ApprovalDock({
               <div className="step-interact-custom">
                 <input
                   type="text"
-                  placeholder="或直接输入自定义回复，按 Enter 提交…"
+                  aria-label="自定义回答"
+                  placeholder="输入自定义回答…"
                   value={customAnswer}
                   disabled={Boolean(submittingId)}
                   onChange={e => setCustomAnswer(e.target.value)}
@@ -208,7 +212,7 @@ export function ApprovalDock({
             )}
           </>
         )}
-        {submitErr && <div className="step-interact-err">{submitErr}</div>}
+        {submitErr && <div className="step-interact-err" role="alert">{submitErr}</div>}
       </div>
     </div>
   )

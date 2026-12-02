@@ -1,5 +1,24 @@
 import React, { createContext, useContext, useEffect, useState } from 'react'
-import { Check, ChevronRight, ExternalLink, FileCode2, Images, ShieldAlert } from 'lucide-react'
+import {
+  Bot,
+  Check,
+  ChevronRight,
+  ExternalLink,
+  FileCode2,
+  FilePenLine,
+  FileText,
+  Globe,
+  Image as ImageIcon,
+  Images,
+  MessageCircleQuestion,
+  Monitor,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  SquareTerminal,
+  Wifi,
+  Wrench
+} from 'lucide-react'
 import { cleanError } from './errors'
 import { LocalImageThumb, type LightboxImageItem } from './ImageLightbox'
 import { shortenPathsInText } from './filePresentation'
@@ -9,25 +28,54 @@ import { extractTurnEditedFiles } from './diffTools'
 export const ProjectDirContext = createContext<string>('')
 
 import {
+  classifyStepVisualKind,
+  dominantGroupVisualKind,
   extractStepImages,
   formatDuration,
+  formatStepDisplayTitle,
   summarizeStepGroup,
   type StepBlock,
-  type StepInteractionOption
+  type StepInteractionOption,
+  type StepVisualKind
 } from './steps'
 
 export {
   buildTimelineSegments,
+  classifyStepVisualKind,
+  dominantGroupVisualKind,
   formatDuration,
+  formatStepDisplayTitle,
   parseStepsWithMeta,
+  stripCodexDirectives,
   summarizeStepGroup,
+  unwrapShellCommand,
   type StepBlock,
   type StepEndState,
   type StepInteraction,
   type StepInteractionOption,
+  type StepVisualKind,
   type ParsedStepsResult,
   type TimelineSegment
 } from './steps'
+
+const VISUAL_ICON_MAP: Record<StepVisualKind, React.ComponentType<{ size?: number; strokeWidth?: number; className?: string }>> = {
+  browser: Monitor,
+  search: Search,
+  web: Globe,
+  cmd: SquareTerminal,
+  edit: FilePenLine,
+  image: ImageIcon,
+  file: FileText,
+  thought: Sparkles,
+  subagent: Bot,
+  net: Wifi,
+  tool: Wrench
+}
+
+function StepSemanticIcon({ kind, size = 13.5, className }: { kind: StepVisualKind; size?: number; className?: string }) {
+  const IconComp = VISUAL_ICON_MAP[kind] || Wrench
+  return <IconComp size={size} strokeWidth={1.75} className={className} aria-hidden="true" />
+}
 
 export function StepTimelineItem({
   step,
@@ -63,6 +111,12 @@ export function StepTimelineItem({
       setCustomAnswer('')
     }
   }, [step.status])
+
+  const isQuestion = interaction?.kind === 'question'
+  const RequestIcon = isQuestion ? MessageCircleQuestion : ShieldAlert
+  const visualKind = classifyStepVisualKind(step)
+  const displayTitle = shortenPathsInText(formatStepDisplayTitle(step), projectDir)
+  const isMonoTitle = visualKind === 'cmd' || visualKind === 'web'
 
   async function pickOption(opt: StepInteractionOption) {
     if (!interaction || submittingId) return
@@ -112,15 +166,17 @@ export function StepTimelineItem({
         disabled={!hasDetail}
         onClick={() => hasDetail && setManualOpen(!open)}
       >
-        <span className={'step-dot ' + step.status}>
-          {step.status === 'running' || step.status === 'waiting'
-            ? <span className="pulse-dot mini" />
-            : step.status === 'error' ? '✕' : step.status === 'stopped' ? '–' : '✓'}
+        <span className={`step-dot ${step.status} vk-${visualKind}`}>
+          {step.status === 'waiting'
+            ? <RequestIcon size={13.5} strokeWidth={1.85} aria-hidden="true" />
+            : <StepSemanticIcon kind={visualKind} size={13.5} className={step.status === 'running' ? 'step-icon-pulse' : undefined} />}
         </span>
-        <span className={'step-title' + (step.kind === 'cmd' ? ' is-cmd' : '')} title={step.title}>{shortenPathsInText(step.title, projectDir)}</span>
+        <span className={'step-title' + (isMonoTitle ? ' is-cmd' : '')} title={step.title}>
+          {step.status === 'error' && visualKind === 'cmd' ? `命令执行失败 (${displayTitle})` : displayTitle}
+        </span>
         {step.status === 'running' && <span className="step-badge running">运行中</span>}
-        {step.status === 'waiting' && <span className="step-badge waiting">等待确认</span>}
-        {step.status === 'error' && <span className="step-badge error">失败</span>}
+        {step.status === 'waiting' && <span className="step-badge waiting">{isQuestion ? '等待回答' : '等待确认'}</span>}
+        {step.status === 'error' && visualKind !== 'cmd' && <span className="step-badge error">失败</span>}
         {step.status === 'stopped' && <span className="step-badge stopped">未完成</span>}
         {hasDetail && <ChevronRight size={12} className={'step-caret ' + (open ? 'open' : '')} />}
       </button>
@@ -128,7 +184,7 @@ export function StepTimelineItem({
         <div className="step-interact">
           <div className="step-interact-head">
             <div className="step-interact-title">
-              <ShieldAlert size={13} />
+              <RequestIcon size={13} />
               <strong>{interaction.title}</strong>
             </div>
             {(!interaction.provider || interaction.provider === 'Antigravity') && (
@@ -157,7 +213,7 @@ export function StepTimelineItem({
           ) : (
             <>
               {interaction.options.length > 0 ? (
-                <div className="step-interact-opts">
+                <div className={'step-interact-opts' + (isQuestion ? ' question-options' : '')}>
                   {interaction.options.map((opt, idx) => (
                     <button
                       key={opt.id}
@@ -188,7 +244,8 @@ export function StepTimelineItem({
                 <div className="step-interact-custom">
                   <input
                     type="text"
-                    placeholder="或直接输入自定义回复，按 Enter 提交…"
+                    aria-label="自定义回答"
+                  placeholder="输入自定义回答…"
                     value={customAnswer}
                     disabled={Boolean(submittingId)}
                     onChange={e => setCustomAnswer(e.target.value)}
@@ -211,7 +268,7 @@ export function StepTimelineItem({
               )}
             </>
           )}
-          {submitErr && <div className="step-interact-err">{submitErr}</div>}
+          {submitErr && <div className="step-interact-err" role="alert">{submitErr}</div>}
         </div>
       )}
       {open && hasDetail && <pre className="step-detail">{step.detail}</pre>}
@@ -345,12 +402,14 @@ export function ExecutionTimeline({
 
   if (steps.length === 0) return null
 
+  const groupIconKind = dominantGroupVisualKind(steps)
   return (
     <div className="step-group-wrap">
       <details className="log-box" open={defaultExpanded || undefined}>
         <summary>
-          <ChevronRight size={13} className="log-caret" />
+          <span className="group-summary-ico"><StepSemanticIcon kind={groupIconKind} size={13.5} /></span>
           <span>{steps.length} 步{duration ? ` · ${formatDuration(duration)}` : ''}</span>
+          <ChevronRight size={12.5} className="log-caret" />
         </summary>
         <div className="step-timeline">
           {steps.map(s => (
@@ -431,13 +490,15 @@ export function InlineStepGroup({
   }
 
   const label = summarizeStepGroup(steps, false)
+  const groupIconKind = dominantGroupVisualKind(steps)
   return (
     <div className="step-group-wrap">
       <details className="log-box inline-step-group" open={defaultExpanded || undefined}>
         <summary>
-          <ChevronRight size={13} className="log-caret" />
+          <span className="group-summary-ico"><StepSemanticIcon kind={groupIconKind} size={13.5} /></span>
           <span className="inline-step-summary">{label}</span>
           {steps.length > 1 && <span className="inline-step-count">· {steps.length} 步</span>}
+          <ChevronRight size={12.5} className="log-caret" />
         </summary>
         <div className="step-timeline">
           {steps.map(s => (

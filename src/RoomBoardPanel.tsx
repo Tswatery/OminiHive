@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Copy,
   GitBranch,
   Pencil,
   Pin,
@@ -14,7 +15,7 @@ import {
   User,
   X
 } from 'lucide-react'
-import { ScrollArea } from './OverlayScrollbar'
+import { OverlayScrollbar, ScrollArea } from './OverlayScrollbar'
 import { Tip } from './Tip'
 import { AgentIcon } from './AgentIcon'
 import { ALL_AGENTS } from './agentMeta'
@@ -35,6 +36,7 @@ export type BoardItem = {
 }
 
 export type RoomBoard = {
+  project: string
   room: string
   enabled: boolean
   updatedAt: number
@@ -142,6 +144,7 @@ export function RoomBoardPanel({
   onSwitchToShared,
   onDistill,
   onAddItem,
+  onCopyItem,
   onUpdateItem,
   onRemoveItem,
   onPreviewFile
@@ -160,6 +163,7 @@ export function RoomBoardPanel({
   onSwitchToShared: () => void
   onDistill: () => void
   onAddItem: (category: BoardCategory, content: string) => Promise<void>
+  onCopyItem: (content: string) => Promise<void>
   onUpdateItem: (id: string, patch: Partial<Pick<BoardItem, 'content' | 'category' | 'status' | 'pinned'>>) => Promise<void>
   onRemoveItem: (id: string) => Promise<void>
   onPreviewFile: (path: string) => void
@@ -176,6 +180,7 @@ export function RoomBoardPanel({
   const [popEngineTab, setPopEngineTab] = useState<'Codex' | 'Claude' | 'Kimi'>('Codex')
 
   const composerInputRef = useRef<HTMLTextAreaElement>(null)
+  const composerWrapRef = useRef<HTMLDivElement>(null)
   const editInputRef = useRef<HTMLTextAreaElement>(null)
   const distillPopRef = useRef<HTMLDivElement>(null)
 
@@ -290,6 +295,12 @@ export function RoomBoardPanel({
     : CATEGORIES.filter(c => c.key === activeTab)
   const activeEngineObj = availableEngines.find(e => e.agent === popEngineTab) || availableEngines[0]
 
+  const copyButton = (item: BoardItem) => (
+    <button type="button" className="board-copy" title="复制整条共识" onClick={() => void onCopyItem(item.content)}>
+      <Copy size={12} aria-hidden="true" />复制
+    </button>
+  )
+
   const renderItem = (item: BoardItem) => {
     const isEditing = editingId === item.id
     const sources = parseSourceBadges(item.source_agent)
@@ -326,16 +337,11 @@ export function RoomBoardPanel({
               }}
             />
           ) : (
-            <p
-              className="board-row-text"
-              title="双击直接编辑"
-              onDoubleClick={() => { setEditingId(item.id); setEditValue(item.content) }}
-            >
-              {item.content}
-            </p>
+            <p className="board-row-text">{item.content}</p>
           )}
-          {!isEditing && (item.pinned || sources.length > 0) && (
+          {!isEditing && (
             <div className="board-row-sub">
+              {copyButton(item)}
               {item.pinned && (
                 <span className="board-sub-pin" title="人工钉选，AI 提炼时永久保留">
                   <Pin size={10} />
@@ -396,11 +402,11 @@ export function RoomBoardPanel({
   }
 
   return (
-    <aside className="board-panel" aria-label="房间共享共识黑板">
+    <aside className="board-panel" aria-label="项目共享共识黑板">
       {/* 1. Quiet 46px Header — pixel-aligned with ChatHeader */}
       <header className="board-head">
         <div className="board-head-left">
-          <strong className="board-title">共识</strong>
+          <strong className="board-title">项目共识</strong>
           <Tip
             side="bottom"
             content={
@@ -423,7 +429,7 @@ export function RoomBoardPanel({
 
         <div className="board-head-right" ref={distillPopRef}>
           <div className="board-distill-group">
-            <Tip side="bottom" allowDisabled content={`由 ${effectiveTargetLabel} 提炼对话共识（绝不覆盖人工钉选）`}>
+            <Tip side="bottom" allowDisabled content={`由 ${effectiveTargetLabel} 从当前讨论提炼项目共识`}>
               <button
                 type="button"
                 className={'board-distill-run' + (distilling ? ' busy' : '')}
@@ -560,8 +566,8 @@ export function RoomBoardPanel({
                 <span className="board-row-dot cat-open" />
                 <span className="board-row-dot cat-artifact" />
               </div>
-              <strong>房间共识黑板</strong>
-              <p>沉淀硬约束、架构决策与待办。所有 Agent 在共享模式下自动对齐，零重复叮嘱。</p>
+              <strong>项目共识黑板</strong>
+              <p>本项目的所有讨论共用这些条目。共享模式下，Agent 会收到活跃共识。</p>
               {hasMessages && (
                 <button
                   type="button"
@@ -621,6 +627,7 @@ export function RoomBoardPanel({
                           </button>
                           <div className="board-row-body">
                             <p className="board-row-text">{item.content}</p>
+                            <div className="board-row-sub">{copyButton(item)}</div>
                           </div>
                           <div className="board-row-actions">
                             <button
@@ -653,22 +660,25 @@ export function RoomBoardPanel({
       {/* 4. Bottom Porcelain Composer Dock — mirrors the main chat composer */}
       <div className="board-dock-wrap">
         <div className="board-dock">
-          <textarea
-            ref={composerInputRef}
-            rows={draftText.includes('\n') ? 2 : 1}
-            value={draftText}
-            placeholder={`手写一条${CAT_LABEL_MAP[draftCat]}并钉选…`}
-            onChange={e => setDraftText(e.target.value)}
-            onKeyDown={e => {
-              if (e.key === 'Escape') {
-                setDraftText('')
-                composerInputRef.current?.blur()
-              } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault()
-                void submitDraft()
-              }
-            }}
-          />
+          <div className="board-dock-input-wrap" ref={composerWrapRef}>
+            <textarea
+              ref={composerInputRef}
+              rows={1}
+              value={draftText}
+              placeholder={`手写一条${CAT_LABEL_MAP[draftCat]}并钉选…`}
+              onChange={e => setDraftText(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === 'Escape') {
+                  setDraftText('')
+                  composerInputRef.current?.blur()
+                } else if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  void submitDraft()
+                }
+              }}
+            />
+            <OverlayScrollbar targetRef={composerInputRef} hoverRef={composerWrapRef} variant="input" insetTop={2} insetBottom={4} />
+          </div>
           <div className="board-dock-bar">
             <div className="board-dock-cats" role="radiogroup" aria-label="记录分类">
               {CATEGORIES.map(c => (

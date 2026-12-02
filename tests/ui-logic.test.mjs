@@ -227,6 +227,19 @@ test('frontend mention parsing routes exactly like the backend', async () => {
   }
 })
 
+test('changing recipients in a mentioned draft keeps the menu and send routing in sync', async () => {
+  const { buildMentionTools } = await import('../src/mentions.ts')
+  const { replaceDraftRecipients, parseMentionedAgents } = buildMentionTools(['Codex', 'Claude', 'Kimi'])
+  const task = '参考 @Claude 的回复'
+  const narrowed = replaceDraftRecipients('@all ' + task, ['Codex', 'Kimi'])
+  assert.equal(narrowed, '@Codex @Kimi ' + task)
+  assert.deepEqual(parseMentionedAgents(narrowed).agents, ['Codex', 'Kimi'])
+  const cleared = replaceDraftRecipients(narrowed, [])
+  assert.equal(cleared, '参考 Claude 的回复')
+  assert.deepEqual(parseMentionedAgents(cleared).agents, [])
+  assert.equal(replaceDraftRecipients('@Codex', []), '')
+})
+
 test('a failed queued dispatch is kept at the head and pauses the room until retried', () => {
   const item = (id, room, targets) => ({ id, room, raw: id, targets, targetList: targets, images: [] })
   let state = appendItem({}, item('b', 'r1', ['Codex']))
@@ -487,4 +500,76 @@ test('diffTools parses unified diffs, extracts edited files from steps, and form
   assert.equal(formatCompactTimeAgo(now - 12 * 60_000, now), '12m')
   assert.equal(formatCompactTimeAgo(now - 3 * 3600_000, now), '3h')
   assert.equal(formatCompactTimeAgo(now - 2 * 86400_000, now), '2d')
+})
+
+test('Codex ::browser-complete directives fold into browser steps without splitting contiguous step groups, and CUA/shell titles clean up', async () => {
+  const {
+    parseStepsWithMeta,
+    buildTimelineSegments,
+    stripCodexDirectives,
+    classifyStepVisualKind,
+    unwrapShellCommand,
+    formatStepDisplayTitle,
+    summarizeStepGroup
+  } = await import('../src/steps.ts')
+
+  const intro = '先核对控制台目录。'
+  const dir1 = '\n\n::browser-complete{title="已检查浏览器连接状态"}'
+  const dir2 = '\n\n::browser-complete{title="已核对控制台模型与模态"}'
+  const body = intro + dir1 + dir2 + '\n\n核对完毕。'
+  const off1 = intro.length
+  const off2 = (intro + dir1).length
+
+  const log = [
+    '::step::' + JSON.stringify({
+      id: 'cua-1',
+      kind: 'tool',
+      title: 'js · await cua.getState()',
+      status: 'done',
+      detail: '输入：\n{\n  "code": "await cua.getState()",\n  "title": "查找已登录的腾讯云模型目录"\n}',
+      offset: off1
+    }),
+    '::step::' + JSON.stringify({
+      id: 'cmd-1',
+      kind: 'cmd',
+      title: '/bin/zsh -lc "curl -fLsS https://cloud.tencent.com/product/tokenhub"',
+      status: 'done',
+      offset: off2
+    }),
+    '::step::' + JSON.stringify({
+      id: 'ws-1',
+      kind: 'tool',
+      title: "WebSearch · 'step-5'",
+      status: 'done',
+      offset: off2
+    })
+  ].join('\n')
+
+  const { steps } = parseStepsWithMeta(log, true)
+  // Legacy `js · ...` upgraded to its human-readable CUA title
+  assert.equal(steps[0].title, '查找已登录的腾讯云模型目录')
+  assert.equal(classifyStepVisualKind(steps[0]), 'browser')
+  assert.equal(classifyStepVisualKind(steps[1]), 'web')
+  assert.equal(classifyStepVisualKind(steps[2]), 'search')
+  assert.equal(unwrapShellCommand(steps[1].title), 'curl -fLsS https://cloud.tencent.com/product/tokenhub')
+  assert.equal(formatStepDisplayTitle(steps[2]), "已搜索网页: 'step-5'")
+
+  const segs = buildTimelineSegments(body, steps)
+  assert.ok(segs)
+  // Intro text -> single merged steps group (cua-1 + browser-complete 1 + cmd-1 + ws-1 + browser-complete 2) -> closing text
+  assert.deepEqual(segs.map(s => s.type), ['text', 'steps', 'text'])
+  assert.equal(segs[0].content, '先核对控制台目录。')
+  assert.deepEqual(segs[1].steps.map(s => s.title), [
+    '查找已登录的腾讯云模型目录',
+    '已检查浏览器连接状态',
+    '/bin/zsh -lc "curl -fLsS https://cloud.tencent.com/product/tokenhub"',
+    "WebSearch · 'step-5'",
+    '已核对控制台模型与模态'
+  ])
+  assert.equal(segs[2].content, '核对完毕。')
+  assert.equal(summarizeStepGroup(segs[1].steps), '已操作浏览器 3 次，搜索网页 1 次，运行 1 条命令')
+
+  // Directives inside fenced code blocks must stay untouched
+  const withFence = '示例：\n```\n::browser-complete{title="保留代码块"}\n```\n::browser-complete{title="应被移除"}'
+  assert.equal(stripCodexDirectives(withFence), '示例：\n```\n::browser-complete{title="保留代码块"}\n```')
 })

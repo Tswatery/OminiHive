@@ -416,3 +416,113 @@ test('runDesktopTurn avoids already_exists when an archived project holds the sa
 
   assert.ok(createdName.startsWith('OminiHive ('), `expected disambiguated name, got ${createdName}`)
 })
+
+test('runDesktopTurn dispatches /compact as a native SlashCommandScopeItem and succeeds without plannerResponse', async () => {
+  const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), 'oh-ag-compact-')))
+  const projectId = 'proj-compact'
+  const cascadeId = 'cas-compact'
+  let sentBody = null
+  let compacted = false
+  const texts = []
+  const logs = []
+  const contexts = []
+
+  const rpc = async (method, body) => {
+    if (method === 'ListProjects') return { projectIds: [projectId] }
+    if (method === 'ReadProjects') {
+      return {
+        projects: [{
+          id: projectId,
+          projectResources: { resources: [{ folderUri: pathToFileURL(cwd).href }] }
+        }]
+      }
+    }
+    if (method === 'GetSlashCommands') {
+      return {
+        commands: [{
+          info: { name: 'compact', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'collapse_all' },
+          title: 'compact',
+          description: 'Compact the conversation now'
+        }]
+      }
+    }
+    if (method === 'SendUserCascadeMessage') {
+      sentBody = body
+      compacted = true
+      return {}
+    }
+    if (method === 'GetAllCascadeTrajectories') {
+      return {
+        trajectorySummaries: {
+          [cascadeId]: {
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            notFullyIdle: false,
+            stepCount: compacted ? 6 : 4,
+            trajectoryMetadata: { projectId }
+          }
+        }
+      }
+    }
+    if (method === 'GetCascadeTrajectoryGeneratorMetadata') {
+      return {
+        generatorMetadata: [{
+          stepIndices: [2, 3],
+          chatModel: {
+            chatStartMetadata: { contextWindowMetadata: { maxContextTokens: 512000 } },
+            usage: { inputTokens: '500000', outputTokens: '12000' }
+          }
+        }]
+      }
+    }
+    if (method === 'GetCascadeTrajectorySteps') {
+      const steps = [
+        { status: 'CORTEX_STEP_STATUS_DONE', userInput: { clientMessageId: sentBody?.clientMessageId || 'prev' } },
+        {
+          status: 'CORTEX_STEP_STATUS_DONE',
+          type: 'CORTEX_STEP_TYPE_CHECKPOINT',
+          metadata: {
+            completedAt: '2026-11-30T07:10:46Z',
+            modelUsage: { inputTokens: '512000', outputTokens: '6100', responseOutputTokens: '5400' },
+            sourceTrajectoryStepInfo: { stepIndex: 5 }
+          }
+        }
+      ]
+      return { steps }
+    }
+    return {}
+  }
+
+  try {
+    await runDesktopTurn({
+      cwd,
+      session: cascadeId,
+      prompt: '/compact',
+      write: false,
+      signal: AbortSignal.timeout(10000),
+      emit: (type, value) => {
+        if (type === 'text') texts.push(value)
+        if (type === 'log') logs.push(value)
+        if (type === 'context') contexts.push(value)
+      },
+      rpc
+    })
+  } finally {
+    stopWatchingDesktopCallbacks(cascadeId)
+    rmSync(cwd, { recursive: true, force: true })
+  }
+
+  assert.ok(sentBody, 'SendUserCascadeMessage should be called')
+  assert.deepEqual(sentBody.items, [{
+    item: {
+      slashCommand: {
+        info: { name: 'compact', type: 'SLASH_COMMAND_TYPE_SYSTEM', icon: 'collapse_all' }
+      }
+    }
+  }])
+  assert.match(texts.join(''), /已完成当前会话的上下文压缩/)
+  assert.ok(logs.some(l => l.includes('已完成会话上下文压缩')))
+  const lastCtx = contexts.at(-1)
+  assert.equal(lastCtx?.usedTokens, 5400)
+  assert.equal(lastCtx?.windowTokens, 512000)
+  assert.equal(lastCtx?.compacted, true)
+})

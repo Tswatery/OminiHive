@@ -36,5 +36,16 @@ export function buildMentionTools<A extends string>(known: readonly A[]) {
     return { agents: found, isAll }
   }
 
-  return { MENTION_MATCH_RE, MENTION_SPLIT_RE, LEADING_MENTIONS_RE, parseMentionedAgents }
+  function replaceDraftRecipients(text: string, recipients: readonly A[]): string {
+    // Leading addresses control routing. Keep references inside the task when addressing it again.
+    let body = text.trimStart()
+    for (let match = body.match(LEADING_MENTION_STEP_RE); match; match = body.match(LEADING_MENTION_STEP_RE)) {
+      body = body.slice(match[0].length)
+    }
+    if (recipients.length) return recipients.map(a => '@' + a).join(' ') + ' ' + body
+    // With no leading addresses, inline @names would become recipients again. Keep their names.
+    return body.replace(MENTION_MATCH_RE, token => token.replace('@', ''))
+  }
+
+  return { MENTION_MATCH_RE, MENTION_SPLIT_RE, LEADING_MENTIONS_RE, parseMentionedAgents, replaceDraftRecipients }
 }

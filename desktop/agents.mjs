@@ -12,7 +12,8 @@ import {antigravityEnv} from './antigravity-env.mjs'
 import {resolveProviderConfig,prepareCodexHome,legacyCodexRollout} from './ccswitch.mjs'
 import {EFFORT_LEVELS,isValidEffort,normalizeModelEfforts,applyReasoningEffort} from './reasoning.mjs'
 import {createStepAdapter} from './step-tracker.mjs'
-import {claudeContextTokens,claudeWindowFromResult,claudeSessionFile,antigravitySessionFile,readCodexTokenUsage} from './context-usage.mjs'
+import {createKimiWireWatcher} from './kimi-wire.mjs'
+import {claudeContextTokens,claudeWindowFromResult,claudeSessionFile,antigravitySessionFile,readCodexTokenUsage,readKimiContext} from './context-usage.mjs'
 import {
   parseGeminiConfiguredModels,
   parseOpenCodeConfiguredModels,
@@ -679,6 +680,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     if(session)args.push('--resume',session)
   }
   if(effort && !codex) applyReasoningEffort({agent,effort,args,env,emit})
+  const runStartedAt=Date.now()
   const child=spawnResolved(exe,args,spawnChildOptions({cwd,env:await antigravityEnv(env),stdio:'pipe'}))
   liveChildren.add(child)
   child.once('close',()=>liveChildren.delete(child))
@@ -715,6 +717,74 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     return new Promise((resolve,reject)=>{pending.set(id,{resolve,reject});send({id,method,params})})
   }
   function emitStep(step){emit('log','::step::'+JSON.stringify(step))}
+  const asyncQuestionItems = new Set()
+  function askCodexQuestions(questions, batchId, deliver) {
+    const collected = Object.create(null)
+    const showQuestion = (qIdx) => {
+      const q = questions[qIdx]
+      const qId = String(q?.id || ('q-' + qIdx))
+      const stepId = `codex-ask-${batchId}-${qIdx}`
+      const interactionId = `codex-ask-${randomUUID()}`
+      const rawOpts = Array.isArray(q?.options) ? q.options : []
+      const options = rawOpts.map((opt, oi) => ({
+        id: `opt-${oi}`,
+        label: String(opt?.label || opt || `选项 ${oi + 1}`),
+        description: typeof opt?.description === 'string' ? opt.description : undefined,
+        payload: { answer: String(opt?.label || opt || '') }
+      }))
+      const headerText = String(q?.header || '').trim()
+      const questionText = String(q?.question || q?.title || headerText || 'Codex 需要你的选择').trim()
+      const stepTitle = headerText
+        ? `${headerText}${questions.length > 1 ? ` (${qIdx + 1}/${questions.length})` : ''}`
+        : `需要你的回复${questions.length > 1 ? ` (${qIdx + 1}/${questions.length})` : ''}`
+      runInteractionIds.add(interactionId)
+      let submitting = false
+      pendingInteractions.set(interactionId, {
+        async respond(payload) {
+          const ans = typeof payload?.answer === 'string' ? payload.answer.trim() : ''
+          if (!ans || submitting) return false
+          submitting = true
+          collected[qId] = { answers: [ans] }
+          try {
+            if (qIdx + 1 === questions.length) await deliver(collected)
+          } finally {
+            submitting = false
+          }
+          pendingInteractions.delete(interactionId)
+          runInteractionIds.delete(interactionId)
+          emitStep({
+            id: stepId,
+            kind: 'tool',
+            title: stepTitle,
+            status: 'done',
+            detail: `${questionText}\n\n已回复：${ans}`,
+            interaction: null
+          })
+          if (qIdx + 1 < questions.length) {
+            showQuestion(qIdx + 1)
+          }
+          return true
+        }
+      })
+      emitStep({
+        id: stepId,
+        kind: 'tool',
+        title: stepTitle,
+        status: 'waiting',
+        interaction: {
+          provider: 'Codex',
+          interactionId,
+          cascadeId: interactionId,
+          stepIndex: qIdx,
+          kind: 'question',
+          title: questionText,
+          allowCustom: true,
+          options
+        }
+      })
+    }
+    showQuestion(0)
+  }
   function extractToolResultText(content){
     if(typeof content==='string')return content
     if(Array.isArray(content)){
@@ -737,12 +807,17 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
   function summarizeToolTitle(name,input){
     const toolName=name||'调用工具'
     if(!input || typeof input!=='object')return toolName
+    const explicitTitle=typeof input.title==='string'?input.title.trim():''
+    if(explicitTitle && /^(?:js|cua_repl(?:\.js)?|browser|computer[-_]?use)$/i.test(toolName)){
+      return explicitTitle.length>72?explicitTitle.slice(0,72)+'…':explicitTitle
+    }
     const file=input.file_path||input.path||input.notebook_path||input.target_file
     const cmd=input.command||input.cmd
     const pattern=input.pattern||input.query||input.regex||input.glob
     const url=input.url
     let hint=''
-    if(typeof cmd==='string'&&cmd.trim())hint=cmd.trim().replace(/\s+/g,' ')
+    if(explicitTitle)hint=explicitTitle.replace(/\s+/g,' ')
+    else if(typeof cmd==='string'&&cmd.trim())hint=cmd.trim().replace(/\s+/g,' ')
     else if(typeof file==='string'&&file.trim())hint=file.trim()
     else if(typeof pattern==='string'&&pattern.trim())hint=pattern.trim()+(typeof input.path==='string'&&input.path.trim()?` (${input.path.trim()})`:'')
     else if(typeof url==='string'&&url.trim())hint=url.trim()
@@ -797,8 +872,17 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
   }
   if(provider)emitStep({id:'meta-provider',kind:'info',title:'渠道 · '+provider.name,status:'done'})
   function append(s){if(s){output+=s;emit('text',s)}}
-  const usesStepAdapter = opencode || qwen || openclaw || grok || extraSimpleCli
-  const stepAdapter = usesStepAdapter ? createStepAdapter(agent, { emit, append, fail }) : null
+  const usesStepAdapter = opencode || kimi || qwen || openclaw || grok || extraSimpleCli
+  let kimiWire=null
+  const stepAdapter = usesStepAdapter ? createStepAdapter(agent, { emit, append, fail, beforeLine: kimi ? () => kimiWire?.drain() : undefined }) : null
+  if(kimi){
+    kimiWire=createKimiWireWatcher({
+      cwd, session, prompt:imgPrompt, since:runStartedAt,
+      onThought:text=>stepAdapter.addThought(text),
+      onUsage:usage=>emit('context',usage)
+    })
+    kimiWire.start()
+  }
   if (stepAdapter && (openclaw || grok || hermes || minimax || deepseek)) {
     child.stderr.on('data', data => stepAdapter.onStderrChunk(data))
   }
@@ -807,7 +891,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
       stepAdapter.handleLine(line)
       return
     }
-    if(gemini || kimi){
+    if(gemini){
       let e; try{e=JSON.parse(line)}catch{if(line.trim())append(line+'\n');return}
       if(e.session_id)emit('session',e.session_id)
       if(e.type==='message'&&e.role==='assistant'&&e.content)append(e.content)
@@ -853,6 +937,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
           const sysStep=formatClaudeSystemStep(e)
           if(sysStep){
             if(sysStep.id==='claude-api-retry')claudeApiRetryActive=sysStep.status==='running'
+            if(claude && e.subtype==='compact_boundary')emit('context',{compacted:true})
             emitStep(sysStep)
           }
         }
@@ -989,66 +1074,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
           send({ id: e.id, result: { answers: {} } })
           return
         }
-        const collected = {}
-        const showQuestion = (qIdx) => {
-          const q = questions[qIdx]
-          const qId = String(q?.id || ('q-' + qIdx))
-          const stepId = `codex-ask-${e.id}-${qIdx}`
-          const interactionId = `codex-ask-${randomUUID()}`
-          const rawOpts = Array.isArray(q?.options) ? q.options : []
-          const options = rawOpts.map((opt, oi) => ({
-            id: `opt-${oi}`,
-            label: String(opt?.label || opt || `选项 ${oi + 1}`),
-            description: typeof opt?.description === 'string' ? opt.description : undefined,
-            payload: { answer: String(opt?.label || opt || '') }
-          }))
-          const headerText = String(q?.header || '').trim()
-          const questionText = String(q?.question || headerText || 'Codex 需要你的选择').trim()
-          const stepTitle = headerText
-            ? `${headerText}${questions.length > 1 ? ` (${qIdx + 1}/${questions.length})` : ''}`
-            : `需要你的回复${questions.length > 1 ? ` (${qIdx + 1}/${questions.length})` : ''}`
-          runInteractionIds.add(interactionId)
-          pendingInteractions.set(interactionId, {
-            respond(payload) {
-              const ans = typeof payload?.answer === 'string' ? payload.answer.trim() : ''
-              if (!ans) return false
-              pendingInteractions.delete(interactionId)
-              runInteractionIds.delete(interactionId)
-              collected[qId] = { answers: [ans] }
-              emitStep({
-                id: stepId,
-                kind: 'tool',
-                title: stepTitle,
-                status: 'done',
-                detail: `${questionText}\n\n已回复：${ans}`,
-                interaction: null
-              })
-              if (qIdx + 1 < questions.length) {
-                showQuestion(qIdx + 1)
-              } else {
-                try { send({ id: e.id, result: { answers: collected } }) } catch {}
-              }
-              return true
-            }
-          })
-          emitStep({
-            id: stepId,
-            kind: 'tool',
-            title: stepTitle,
-            status: 'waiting',
-            interaction: {
-              provider: 'Codex',
-              interactionId,
-              cascadeId: interactionId,
-              stepIndex: qIdx,
-              kind: 'question',
-              title: questionText,
-              allowCustom: true,
-              options
-            }
-          })
-        }
-        showQuestion(0)
+        askCodexQuestions(questions, e.id, answers => send({ id: e.id, result: { answers } }))
       } else if (e.method==='item/commandExecution/requestApproval' || e.method==='item/fileChange/requestApproval') {
         if (accessMode === 'full') {
           send({ id: e.id, result: { decision: 'accept' } })
@@ -1202,6 +1228,21 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
           append((output?'\n\n':'')+p.item.text)
         }
       }
+      if (codex && !isSubThread && p.item?.type === 'agentMessage' && p.item.delivery === 'async'
+        && p.threadId === codexThreadId && p.turnId && (!codexTurnId || p.turnId === codexTurnId)
+        && Array.isArray(p.item.questions) && !asyncQuestionItems.has(p.item.id)) {
+        const questions = p.item.questions.filter(q => typeof q?.title === 'string' && q.title.trim())
+        if (questions.length) {
+          asyncQuestionItems.add(p.item.id)
+          askCodexQuestions(questions, p.item.id, answers => {
+            const text = questions.map((q, i) => q.title + '\n' + answers['q-' + i].answers[0]).join('\n\n')
+            return request('turn/steer', {
+              threadId: p.threadId, expectedTurnId: p.turnId,
+              input: [{ type: 'text', text, text_elements: [] }]
+            })
+          })
+        }
+      }
       if(p.item?.type==='reasoning' && !isSubThread){
         const rid=p.item.id||'codex-reason'
         const summary=Array.isArray(p.item.summary)?p.item.summary.join('\n'):(p.item.text||codexReasonBuf.get(rid)||'')
@@ -1251,6 +1292,14 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
       await exitPromise
       signal.throwIfAborted()
       if(explicitSession)emit('session',explicitSession)
+      if(kimi){
+        kimiWire?.stop()
+        const sid=stepAdapter?.sessionId||kimiWire?.sessionId
+        if(sid){
+          const usage=await readKimiContext(sid).catch(()=>null)
+          emit('context',{sessionId:sid,...(usage||{})})
+        }
+      }
       return
     }
     if(claude || workbuddy){
@@ -1364,6 +1413,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     if(deepseekPatchFile){try{unlinkSync(deepseekPatchFile)}catch{}}
     for (const id of runInteractionIds) pendingInteractions.delete(id)
     runInteractionIds.clear()
+    kimiWire?.stop()
     stepAdapter?.finalize()
     signal.removeEventListener('abort',aborted)
     if(codex){

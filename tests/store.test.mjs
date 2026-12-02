@@ -476,7 +476,7 @@ test('阶段 1 共享上下文：补全未读用户中途约束、注入客观�
 
     // 共享模式下 @Claude 应同时拿到：黑板约束 + 工作区客观事实（改动文件/命令结果）+ 未读用户中途约束 + Codex 最新回复
     const [clShared] = store.startBatch(r, '@Claude 评审一下改动', 'Claude', ['Claude'], [], {}, null, { contextMode: 'shared' })
-    assert.match(clShared.prompt, /房间共享共识黑板/)
+    assert.match(clShared.prompt, /项目共享共识黑板/)
     assert.match(clShared.prompt, /所有改动交付前必须执行 npm run package/)
     assert.match(clShared.prompt, /工作区客观事实快照/)
     assert.match(clShared.prompt, /src\/config\.ts/)
@@ -489,7 +489,7 @@ test('阶段 1 共享上下文：补全未读用户中途约束、注入客观�
     // 盲测独立模式下 @Gemini 不应看到黑板、客观事实或任何其他 Agent 回复
     const [gmIso] = store.startBatch(r, '@Gemini 独立评估一下', 'Gemini', ['Gemini'], [], {}, null, { contextMode: 'isolated' })
     assert.doesNotMatch(gmIso.prompt, /<group_context>/)
-    assert.doesNotMatch(gmIso.prompt, /房间共享共识黑板/)
+    assert.doesNotMatch(gmIso.prompt, /项目共享共识黑板/)
     assert.doesNotMatch(gmIso.prompt, /重构已完成/)
     const gmMsg = store.messages(r).find(m => m.id === gmIso.id)
     assert.match(gmMsg.log, /盲测独立模式/)
@@ -515,7 +515,7 @@ test('阶段 1 共享上下文：补全未读用户中途约束、注入客观�
     // 关闭黑板同步后，新提问不再注入黑板内容
     store.setBoardEnabled(r, false)
     const [k1] = store.startBatch(r, '@Kimi 看一下', 'Kimi', ['Kimi'], [], {}, null, { contextMode: 'shared' })
-    assert.doesNotMatch(k1.prompt, /房间共享共识黑板/)
+    assert.doesNotMatch(k1.prompt, /项目共享共识黑板/)
     store.finish(k1.id, '完成')
 
     store.remove('project', p)
@@ -547,6 +547,80 @@ test('Claude 外部转录解析跳过 <task-notification> 等系统合成伪 use
     assert.equal(turns[1].role, 'assistant')
     assert.equal(turns[1].text, '我同意主线清晰。')
   } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('手写共识条目完整保留，不截断也不改写', async () => {
+  const { cleanBoardContent } = await import('../desktop/store.mjs')
+  const body = '导师意见1：\n问题一：动机只给功能需求……' + '论证'.repeat(3000) + '\n\n\n问题二：相关工作对比，  也就是方法上贡献的论证'
+  assert.equal(cleanBoardContent('  ' + body.replace(/\n/g, '\r\n') + '\n'), body)
+})
+
+test('项目共识合并旧讨论，跨讨论编辑与注入，删除来源讨论后保留', () => {
+  const base = mkdtempSync(path.join(tmpdir(), 'project-board-'))
+  const file = path.join(base, 'store.sqlite')
+  let s = new Store(file)
+  try {
+    const folder = path.join(base, 'A')
+    const other = path.join(base, 'B')
+    mkdirSync(folder)
+    mkdirSync(other)
+    const project = s.project(folder)
+    const first = s.room(project)
+    s.renameRoom(first, '初稿')
+    const second = s.room(project)
+    const outside = s.room(s.project(other))
+
+    // Recreate the pre-project board schema, including a paused board and a resolved item.
+    s.db.exec(`
+      DROP TABLE project_board_items;
+      DROP TABLE project_boards;
+      CREATE TABLE room_boards(room TEXT PRIMARY KEY REFERENCES rooms(id),enabled INTEGER,updated_at INTEGER,distilled_by TEXT,distilled_at INTEGER);
+      CREATE TABLE board_items(id TEXT PRIMARY KEY,room TEXT REFERENCES rooms(id),category TEXT,content TEXT,source_agent TEXT,source_msg_id TEXT,status TEXT,pinned INTEGER,created_at INTEGER,updated_at INTEGER);
+    `)
+    s.run('INSERT INTO room_boards VALUES(?,?,?,?,?)', first, 0, 10, 'Claude', 8)
+    s.run('INSERT INTO room_boards VALUES(?,?,?,?,?)', second, 1, 15, 'Kimi', 12)
+    s.run('INSERT INTO board_items VALUES(?,?,?,?,?,?,?,?,?,?)', 'old-1', first, 'decision', '旧约定', '我', 'source-id', 'active', 1, 4, 5)
+    s.run('INSERT INTO board_items VALUES(?,?,?,?,?,?,?,?,?,?)', 'old-2', second, 'open', '已解决', 'Claude', '', 'resolved', 0, 7, 8)
+    s.db.close()
+    s = new Store(file)
+
+    const board = s.getBoard(second)
+    assert.equal(board.project, project)
+    assert.equal(board.enabled, false)
+    assert.equal(board.distilledBy, 'Kimi')
+    assert.deepEqual(board.items.map(i => [i.id, i.room, i.source_msg_id, i.status]), [
+      ['old-1', first, 'source-id', 'active'], ['old-2', second, '', 'resolved']
+    ])
+    s.updateBoardItem(second, 'old-1', { content: '项目级约定' })
+    s.setBoardEnabled(second, true)
+    assert.equal(s.getBoard(first).enabled, true)
+
+    s.applyDistilledBoard(first, [{ category: 'decision', content: '来自初稿的提炼' }], 'Codex')
+    s.applyDistilledBoard(second, [{ category: 'decision', content: '来自初稿的提炼' }, { category: 'open', content: '来自复核的待办' }], 'Kimi')
+    assert.equal(s.getBoard(first).items.length, 4)
+    assert.match(readFileSync(path.join(roomArchiveDir(folder, first), 'board.md'), 'utf8'), /来自复核的待办/)
+    assert.equal(s.getBoard(outside).items.length, 0)
+    assert.throws(() => s.updateBoardItem(outside, 'old-1', { content: '越界修改' }))
+    assert.doesNotMatch(s.buildAgentPrompt(outside, 'Claude', '继续').prompt, /项目级约定/)
+    assert.match(s.buildAgentPrompt(second, 'Claude', '继续').prompt, /项目级约定/)
+    assert.doesNotMatch(s.buildAgentPrompt(second, 'Claude', '继续', '', 'Claude', null, { contextMode: 'isolated' }).prompt, /项目级约定/)
+
+    s.remove('room', first)
+    s.remove('room', second)
+    const fresh = s.room(project)
+    assert.equal(s.getBoard(fresh).items.length, 4)
+    s.removeBoardItem(fresh, 'old-1')
+    s.db.close()
+    s = new Store(file)
+    assert.equal(s.getBoard(fresh).items.length, 3)
+    s.remove('project', project)
+    assert.equal(s.get('SELECT count(*) AS n FROM project_board_items WHERE project=?', project).n, 0)
+    assert.deepEqual(s.all('PRAGMA foreign_key_check'), [])
+  } finally {
+    s.db.close()
+    unlockTree(base)
     rmSync(base, { recursive: true, force: true })
   }
 })

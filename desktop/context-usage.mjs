@@ -6,7 +6,7 @@ import { open, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { homedir } from 'node:os'
 
-export const CONTEXT_AGENTS = ['Codex', 'Claude', 'Antigravity']
+export const CONTEXT_AGENTS = ['Codex', 'Claude', 'Antigravity', 'Kimi']
 
 function positive(value) {
   const n = typeof value === 'string' ? Number(value) : value
@@ -74,6 +74,15 @@ export function claudeUsageFromTranscript(text) {
   const lines = String(text || '').split('\n')
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i]
+    if (line.includes('"compact_boundary"')) {
+      try {
+        const e = JSON.parse(line)
+        if (e?.type === 'system' && e.subtype === 'compact_boundary') {
+          const at = Date.parse(e.timestamp || '')
+          return { usedTokens: null, compacted: true, ...(Number.isFinite(at) ? { measuredAt: at } : {}) }
+        }
+      } catch {}
+    }
     if (!line.includes('"assistant"') || !line.includes('"usage"')) continue
     try {
       const e = JSON.parse(line)
@@ -86,21 +95,63 @@ export function claudeUsageFromTranscript(text) {
   return null
 }
 
+/** Highest trajectory step index referenced by a generator metadata list (-1 when absent). */
+export function maxAntigravityGeneratorStep(list) {
+  if (!Array.isArray(list)) return -1
+  let maxStep = -1
+  for (const g of list) {
+    if (!Array.isArray(g?.stepIndices)) continue
+    for (const raw of g.stepIndices) {
+      const n = Number(raw)
+      if (Number.isInteger(n) && n > maxStep) maxStep = n
+    }
+  }
+  return maxStep
+}
+
 /**
  * Newest Antigravity reading. The model's reported usage (input + cache read + output) is what the
  * client itself shows; `estimatedTokensUsed` is a local pre-estimate that runs well above it
  * (641k estimated vs 496k billed on a 512k window), so it is only a fallback.
+ *
+ * When `/compact` completes, Antigravity writes a `CORTEX_STEP_TYPE_CHECKPOINT` step without
+ * appending a new generatorMetadata entry, leaving the last generator pointing at pre-compact
+ * usage until the next user turn. If `tailSteps` contains a completed checkpoint after the latest
+ * generator step, report the compacted summary token count instead of stale pre-compact usage.
  */
-export function antigravityContextFromGenerators(list) {
-  if (!Array.isArray(list)) return null
+export function antigravityContextFromGenerators(list, tailSteps = [], { tailOffset = null } = {}) {
+  const safeList = Array.isArray(list) ? list : []
   const metaOf = g => g?.chatModel?.chatStartMetadata?.contextWindowMetadata
   let windowTokens = 0, estimate = 0
-  for (let i = list.length - 1; i >= 0 && !(windowTokens && estimate); i--) {
-    windowTokens ||= positive(metaOf(list[i])?.maxContextTokens)
-    estimate ||= positive(metaOf(list[i])?.estimatedTokensUsed)
+  for (let i = safeList.length - 1; i >= 0 && !(windowTokens && estimate); i--) {
+    windowTokens ||= positive(metaOf(safeList[i])?.maxContextTokens)
+    estimate ||= positive(metaOf(safeList[i])?.estimatedTokensUsed)
   }
-  for (let i = list.length - 1; i >= 0; i--) {
-    const u = list[i]?.chatModel?.usage
+
+  const maxGenStep = maxAntigravityGeneratorStep(safeList)
+  if (Array.isArray(tailSteps) && tailSteps.length) {
+    const baseOffset = Number.isInteger(tailOffset) ? tailOffset : (maxGenStep >= 0 ? maxGenStep + 1 : 0)
+    for (let i = tailSteps.length - 1; i >= 0; i--) {
+      const st = tailSteps[i]
+      if (!st || st.type !== 'CORTEX_STEP_TYPE_CHECKPOINT' || st.status !== 'CORTEX_STEP_STATUS_DONE') continue
+      const reportedIdx = Number(st.metadata?.sourceTrajectoryStepInfo?.stepIndex)
+      const stepIdx = Number.isInteger(reportedIdx) ? reportedIdx : baseOffset + i
+      if (maxGenStep >= 0 && stepIdx <= maxGenStep) continue
+      const mu = st.metadata?.modelUsage
+      const summaryTokens = positive(mu?.responseOutputTokens) || positive(mu?.outputTokens)
+      const at = Date.parse(st.metadata?.completedAt || st.metadata?.createdAt || '')
+      return {
+        usedTokens: summaryTokens || null,
+        windowTokens: windowTokens || undefined,
+        compacted: true,
+        ...(Number.isFinite(at) ? { measuredAt: at } : {})
+      }
+    }
+  }
+
+  if (!safeList.length) return null
+  for (let i = safeList.length - 1; i >= 0; i--) {
+    const u = safeList[i]?.chatModel?.usage
     // A generator still streaming has no usage yet; the previous call is the latest real measurement.
     const used = positive(u?.inputTokens) + positive(u?.cacheReadTokens) + positive(u?.outputTokens)
     if (used) return { usedTokens: used, windowTokens: windowTokens || undefined }
@@ -133,6 +184,100 @@ async function readTail(file, bytes = 512 * 1024) {
   } finally {
     await fh.close()
   }
+}
+
+/** Tokens the model had in context for one Kimi `usage.record`. */
+function kimiUsageTokens(usage) {
+  if (!usage || typeof usage !== 'object') return 0
+  return positive(usage.inputOther) + positive(usage.inputCacheRead) + positive(usage.inputCacheCreation) + positive(usage.output)
+}
+
+/**
+ * Latest context reading from a Kimi Code `wire.jsonl` (or its tail).
+ * `token_counting.*` is Kimi's own count of the live context; `usage.record` (turn scope) is the
+ * last API call; a completed compaction empties the window until the next reading.
+ */
+export function kimiUsageFromWire(text) {
+  let used = 0, model = '', compacted = false, at = 0
+  for (const line of String(text || '').split('\n')) {
+    if (!line.includes('"type"')) continue
+    let e
+    try { e = JSON.parse(line) } catch { continue }
+    if (e.agentId && e.agentId !== 'main') continue
+    if (e.type === 'profile.bind' && e.modelAlias) model = String(e.modelAlias)
+    else if (e.type === 'usage.record') {
+      if (e.model) model = String(e.model)
+      if (e.usageScope === 'session') continue
+      const n = kimiUsageTokens(e.usage)
+      if (n) { used = n; compacted = false; at = positive(e.time) }
+    } else if (e.type === 'token_counting.measured' || e.type === 'token_counting.turn_recorded') {
+      const n = positive(e.tokens)
+      if (n) { used = n; compacted = false; at = positive(e.time) }
+    } else if (e.type === 'full_compaction.complete' || e.type === 'context.apply_compaction') {
+      used = 0; compacted = true; at = positive(e.time)
+    }
+  }
+  if (!used && !compacted && !model) return null
+  return {
+    ...(used ? { usedTokens: used } : {}),
+    ...(compacted ? { compacted: true } : {}),
+    ...(model ? { model } : {}),
+    ...(at ? { measuredAt: at } : {})
+  }
+}
+
+/** `max_context_size` of a model in Kimi Code's config.toml. */
+export function kimiWindowFromConfig(toml, model) {
+  if (!toml || !model) return 0
+  const headerRe = /^\s*\[models\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_./-]+))\]\s*$/gm
+  for (const m of String(toml).matchAll(headerRe)) {
+    if ((m[1] || m[2] || m[3] || '').trim() !== model) continue
+    const start = (m.index ?? 0) + m[0].length
+    const rest = toml.slice(start)
+    const next = rest.search(/^\s*\[/m)
+    const block = next >= 0 ? rest.slice(0, next) : rest
+    return positive(block.match(/^\s*max_context_size\s*=\s*(\d+)/m)?.[1])
+  }
+  return 0
+}
+
+function kimiHomes() {
+  return [path.join(homedir(), '.kimi-code'), path.join(homedir(), '.kimi')]
+}
+
+export function kimiWindowFor(model) {
+  for (const home of kimiHomes()) {
+    try {
+      const w = kimiWindowFromConfig(readFileSync(path.join(home, 'config.toml'), 'utf8'), model)
+      if (w) return w
+    } catch {}
+  }
+  return 0
+}
+
+const kimiWireCache = new Map()
+/** `~/.kimi-code/sessions/<workdir>/<sessionId>/agents/main/wire.jsonl`. */
+export async function findKimiWire(sessionId) {
+  if (!sessionId) return ''
+  const cached = kimiWireCache.get(sessionId)
+  if (cached && existsSync(cached)) return cached
+  for (const home of kimiHomes()) {
+    const root = path.join(home, 'sessions')
+    for (const dir of await readdir(root).catch(() => [])) {
+      const file = path.join(root, dir, sessionId, 'agents', 'main', 'wire.jsonl')
+      if (existsSync(file)) { kimiWireCache.set(sessionId, file); return file }
+    }
+  }
+  return ''
+}
+
+/** Context reading for a finished or idle Kimi session, window included. */
+export async function readKimiContext(sessionId) {
+  const sessionFile = await findKimiWire(sessionId)
+  if (!sessionFile) return null
+  const usage = kimiUsageFromWire(await readTail(sessionFile))
+  const windowTokens = usage?.model ? kimiWindowFor(usage.model) : 0
+  return { sessionFile, ...(usage || {}), ...(windowTokens ? { windowTokens } : {}) }
 }
 
 async function findClaudeTranscript(sessionId) {
@@ -243,6 +388,7 @@ async function resolveSessionFile(agent, sessionId) {
   if (!sessionId) return ''
   if (agent === 'Codex') return findCodexRollout(sessionId)
   if (agent === 'Claude') return findClaudeTranscript(sessionId)
+  if (agent === 'Kimi') return findKimiWire(sessionId)
   const f = antigravitySessionFile(sessionId)
   return existsSync(f) ? f : ''
 }
@@ -273,6 +419,11 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
     // v2 read Antigravity's inflated pre-estimate; drop it so the next read uses reported usage.
     for (const rows of Object.values(state.rooms)) if (rows?.Antigravity) delete rows.Antigravity.usedTokens
     state.v = 3
+  }
+  if (state.v === 3) {
+    // v3 did not reset cached Antigravity usage after /compact checkpoints; drop it so rooms re-hydrate accurately.
+    for (const rows of Object.values(state.rooms)) if (rows?.Antigravity) delete rows.Antigravity.usedTokens
+    state.v = 4
   }
   let saveTimer = null
   const hydrating = new Set()
@@ -310,6 +461,9 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
     }
     if (positive(patch.usedTokens)) {
       e.usedTokens = positive(patch.usedTokens)
+      e.measuredAt = positive(patch.measuredAt) || Date.now()
+    } else if (patch.compacted) {
+      delete e.usedTokens
       e.measuredAt = positive(patch.measuredAt) || Date.now()
     }
     if (patch.compacted) e.compactedAt = Date.now()
@@ -362,7 +516,7 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
     const last = lookups.get(key)
     if (last && Date.now() - last < 8000) return
     lookups.set(key, Date.now())
-    const find = agent === 'Codex' ? findCodexRollout : findClaudeTranscript
+    const find = agent === 'Codex' ? findCodexRollout : agent === 'Kimi' ? findKimiWire : findClaudeTranscript
     void find(e.sessionId).then(found => {
       if (found && found !== e.sessionFile && state.rooms[room]?.[agent] === e) { e.sessionFile = found; save() }
     }).catch(() => {})
@@ -444,14 +598,18 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
         if (!sessionId) continue
         const e = state.rooms[room]?.[agent]
         const key = roomKey + ':' + sessionId
-        if (e?.sessionId === sessionId && (e.usedTokens || hydrated.has(key))) continue
+        let fileMtime = 0
+        try { if (sessionFile) fileMtime = (await stat(sessionFile)).mtimeMs } catch {}
+        const fileAdvanced = fileMtime > 0 && (!e?.measuredAt || fileMtime > e.measuredAt + 1000)
+        if (e?.sessionId === sessionId && !fileAdvanced && (e.usedTokens || hydrated.has(key))) continue
         if (live.has(room + '\u0000' + agent)) continue
         let usage = null
         if (agent === 'Codex') usage = sessionFile ? codexUsageFromRollout(await readTail(sessionFile)) : null
         else if (agent === 'Claude') usage = sessionFile ? claudeUsageFromTranscript(await readTail(sessionFile)) : null
+        else if (agent === 'Kimi') usage = await readKimiContext(sessionId).catch(() => null)
         else if (agent === 'Antigravity') {
           usage = readAntigravityContext ? await readAntigravityContext(sessionId).catch(() => null) : null
-          if (usage && sessionFile) { try { usage.measuredAt = (await stat(sessionFile)).mtimeMs } catch {} }
+          if (usage && fileMtime && !usage.measuredAt) usage.measuredAt = fileMtime
         }
         update(room, agent, { sessionId, sessionFile, ...(usage || {}) })
         hydrated.add(key)

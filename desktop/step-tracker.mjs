@@ -21,12 +21,16 @@ export function extractToolResultText(content) {
 export function summarizeToolTitle(name, input) {
   const n = name || '调用工具'
   if (input && typeof input === 'object') {
+    const explicitTitle = typeof input.title === 'string' ? input.title.trim() : ''
+    if (explicitTitle && /^(?:js|cua_repl(?:\.js)?|browser|computer[-_]?use)$/i.test(n)) {
+      return explicitTitle.length > 72 ? explicitTitle.slice(0, 72) + '…' : explicitTitle
+    }
     const cmd = input.command || input.cmd
     if (typeof cmd === 'string' && cmd.trim()) {
       const s = cmd.trim().replace(/\s+/g, ' ')
       return `${n} · ${s.length > 72 ? s.slice(0, 72) + '…' : s}`
     }
-    const fp = input.file_path || input.path || input.file || input.filename || input.pattern || input.query || input.url || input.glob
+    const fp = explicitTitle || input.file_path || input.path || input.file || input.filename || input.pattern || input.query || input.url || input.glob
     if (typeof fp === 'string' && fp.trim()) {
       const s = fp.trim()
       return `${n} · ${s.length > 72 ? s.slice(0, 72) + '…' : s}`
@@ -480,8 +484,71 @@ export class SimpleCliAdapter extends AgentStepTracker {
   }
 }
 
+/**
+ * Adapter for Kimi Code (`kimi -p … --output-format stream-json`).
+ * Kimi prints whole OpenAI-style chat messages: `role:assistant` (content + tool_calls),
+ * `role:tool` (tool_call_id + content) and `role:meta` lines that carry the session id.
+ */
+export class KimiStreamAdapter extends AgentStepTracker {
+  constructor(opts) {
+    super({ ...opts, prefix: opts.prefix || 'kimi' })
+    this.sessionId = ''
+    // Kimi writes its thinking only to the session wire; the run pulls it in through this hook.
+    this.beforeLine = typeof opts.beforeLine === 'function' ? opts.beforeLine : null
+  }
+
+  /** One complete thinking block, each as its own step. */
+  addThought(text) {
+    if (!text || typeof text !== 'string' || !text.trim()) return
+    this.thinkActive = false
+    this.thinkId = ''
+    this.finishThinking(text)
+  }
+
+  handleLine(line) {
+    if (!line || !line.trim()) return
+    this.beforeLine?.()
+    let e
+    try { e = JSON.parse(line) } catch {
+      this.emitText(line + '\n')
+      return
+    }
+    if (e.session_id) {
+      this.sessionId = String(e.session_id)
+      this.emit('session', e.session_id)
+    }
+    if (e.role === 'meta') return
+
+    if (e.role === 'assistant') {
+      const content = e.content
+      if (typeof content === 'string') this.emitText(content)
+      else if (Array.isArray(content)) {
+        for (const part of content) {
+          if (part?.type === 'think' && typeof part.think === 'string') this.addThought(part.think)
+          else if (typeof part?.text === 'string') this.emitText(part.text)
+        }
+      }
+      for (const tc of Array.isArray(e.tool_calls) ? e.tool_calls : []) {
+        const fn = tc?.function || {}
+        let input = fn.arguments
+        if (typeof input === 'string') { try { input = JSON.parse(input) } catch {} }
+        this.startTool(tc?.id, fn.name || tc?.name, input)
+      }
+      return
+    }
+
+    if (e.role === 'tool') {
+      this.finishTool(e.tool_call_id, { output: e.content, isError: Boolean(e.is_error || e.isError) })
+      return
+    }
+
+    if (typeof e.content === 'string' && !e.role) this.emitText(e.content)
+  }
+}
+
 export function createStepAdapter(agent, opts) {
   if (agent === 'OhMyPi' || agent === 'Pi') return new PiStreamAdapter({ ...opts, prefix: agent.toLowerCase() })
+  if (agent === 'Kimi') return new KimiStreamAdapter(opts)
   if (agent === 'OpenCode') return new OpenCodeStreamAdapter(opts)
   if (agent === 'Qwen') return new QwenStreamAdapter(opts)
   if (agent === 'DeepSeek') return new DeepSeekStreamAdapter(opts)

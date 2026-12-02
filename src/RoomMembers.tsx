@@ -154,8 +154,7 @@ export function TargetSelector({
   isAllMode,
   busyAgents,
   inspected,
-  onSelectSingle,
-  onToggleMulti,
+  onToggleMember,
   onToggleAll,
   onInspect,
   onOpenInvite
@@ -165,8 +164,7 @@ export function TargetSelector({
   isAllMode: boolean
   busyAgents: Set<Agent>
   inspected: Agent
-  onSelectSingle: (a: Agent) => void
-  onToggleMulti: (a: Agent) => void
+  onToggleMember: (a: Agent) => void
   onToggleAll: () => void
   onInspect: (a: Agent) => void
   onOpenInvite: () => void
@@ -179,7 +177,7 @@ export function TargetSelector({
     ? `全体群员 (${members.length})`
     : activeTargets.length === 1
       ? agentShort(activeTargets[0])
-      : `${activeTargets.length} 位成员`
+      : activeTargets.length ? `${activeTargets.length} 位成员` : '选择发送对象'
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
@@ -187,7 +185,7 @@ export function TargetSelector({
         <button
           type="button"
           className={'target-capsule' + (activeTargets.length > 1 ? ' multi' : '')}
-          title={'当前发送给：' + activeTargets.map(agentLabel).join('、') + '（点击切换或群发）'}
+          title={activeTargets.length ? '当前发送给：' + activeTargets.map(agentLabel).join('、') : '选择发送对象'}
         >
           <span className="avatar-stack compact">
             {visible.map(a => (
@@ -205,7 +203,7 @@ export function TargetSelector({
       <Popover.Content side="top" align="start" sideOffset={8} width="268px" className="target-popover">
         <div className="target-pop-head">
           <span>发送对象（当前群成员）</span>
-          <span className="target-pop-hint">点名称单选 · 勾选多发</span>
+          <span className="target-pop-hint">点击选用，再点取消</span>
         </div>
 
         <div className="target-list">
@@ -213,7 +211,8 @@ export function TargetSelector({
             <button
               type="button"
               className={'target-row all' + (isAllMode ? ' active' : '')}
-              onClick={() => { onToggleAll() }}
+              aria-pressed={isAllMode}
+              onClick={onToggleAll}
             >
               <span className={'member-check' + (isAllMode ? ' checked' : '')}>
                 {isAllMode && <Check size={11} />}
@@ -229,28 +228,21 @@ export function TargetSelector({
             const busy = busyAgents.has(a)
             const isConfigTarget = inspected === a && activeTargets.length > 1
             return (
-              <div key={a} className={'target-row' + (selected ? ' active' : '') + (isConfigTarget ? ' inspecting' : '')}>
-                <button
-                  type="button"
-                  className="target-check-btn"
-                  title={selected ? '取消群发该成员' : '加入本次群发'}
-                  onClick={e => { e.stopPropagation(); onToggleMulti(a) }}
-                >
-                  <span className={'member-check' + (selected ? ' checked' : '')}>
-                    {selected && <Check size={11} />}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="target-main-btn"
-                  onMouseEnter={() => { if (selected) onInspect(a) }}
-                  onClick={() => { onSelectSingle(a) }}
-                >
-                  <AgentIcon name={a} size={16} />
-                  <span className="target-row-name">{agentLabel(a)}</span>
-                  {busy && <span className="pulse-dot mini" />}
-                </button>
-              </div>
+              <button
+                key={a}
+                type="button"
+                className={'target-row' + (selected ? ' active' : '') + (isConfigTarget ? ' inspecting' : '')}
+                aria-pressed={selected}
+                onMouseEnter={() => { if (selected) onInspect(a) }}
+                onClick={() => onToggleMember(a)}
+              >
+                <span className={'member-check' + (selected ? ' checked' : '')}>
+                  {selected && <Check size={11} />}
+                </span>
+                <AgentIcon name={a} size={16} />
+                <span className="target-row-name">{agentLabel(a)}</span>
+                {busy && <span className="pulse-dot mini" />}
+              </button>
             )
           })}
         </div>
