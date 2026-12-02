@@ -22,6 +22,64 @@ export type ClientInfo = {
   outcome?: { error?: boolean; message: string }
 }
 
+const EFFORT_META: Record<string, { short: string; compact: string; desc: string; bars: number }> = {
+  auto:    { short: 'Auto',    compact: 'Auto',  desc: '跟随默认', bars: 2 },
+  off:     { short: 'Off',     compact: 'Off',   desc: '关闭思考', bars: 0 },
+  minimal: { short: 'Minimal', compact: 'Min',   desc: '极简思考', bars: 1 },
+  low:     { short: 'Low',     compact: 'Low',   desc: '轻量快速', bars: 1 },
+  medium:  { short: 'Medium',  compact: 'Med',   desc: '均衡推理', bars: 2 },
+  high:    { short: 'High',    compact: 'High',  desc: '深度思考', bars: 3 },
+  xhigh:   { short: 'XHigh',   compact: 'XHigh', desc: '超深推演', bars: 4 },
+  max:     { short: 'Max',     compact: 'Max',   desc: '极限推演', bars: 4 },
+  ultra:   { short: 'Ultra',   compact: 'Ultra', desc: '极限推演', bars: 4 }
+}
+
+function effortLabel(raw: string, compact = false): string {
+  const key = (raw || '').toLowerCase()
+  const hit = EFFORT_META[key]
+  if (!hit) return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : 'Auto'
+  return compact ? hit.compact : hit.short
+}
+
+function effortDesc(raw: string): string {
+  const key = (raw || '').toLowerCase()
+  return EFFORT_META[key]?.desc || '自动匹配'
+}
+
+/** 4-bar ascending reasoning depth meter (replaces the generic lightning bolt). */
+function ReasoningMeterIcon({ level, size = 13 }: { level: string; size?: number }) {
+  const key = (level || '').toLowerCase()
+  const activeBars = EFFORT_META[key]?.bars ?? (key ? 2 : 2)
+  const heights = [4.5, 7, 9.5, 12]
+  const xs = [1.5, 5, 8.5, 12]
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 15 14"
+      fill="none"
+      className="reasoning-meter-ico"
+      aria-hidden="true"
+    >
+      {heights.map((h, idx) => {
+        const lit = idx < activeBars
+        return (
+          <rect
+            key={idx}
+            x={xs[idx]}
+            y={13 - h}
+            width="2.2"
+            height={h}
+            rx="1"
+            fill="currentColor"
+            fillOpacity={lit ? 1 : 0.22}
+          />
+        )
+      })}
+    </svg>
+  )
+}
+
 function EffortCapsuleSlider({
   steps,
   value,
@@ -38,12 +96,13 @@ function EffortCapsuleSlider({
   const activeIdx = Math.max(0, steps.indexOf(value))
   const displayPos = dragPos !== null ? dragPos : activeIdx
   const highlightedIdx = dragPos !== null ? Math.round(dragPos) : activeIdx
+  const useCompact = steps.length >= 5
 
   const getPosFromClientX = (clientX: number) => {
     const el = trackRef.current
     if (!el || steps.length <= 1) return 0
     const rect = el.getBoundingClientRect()
-    const pad = 3
+    const pad = 2.5
     const innerWidth = Math.max(1, rect.width - pad * 2)
     const segWidth = innerWidth / steps.length
     const raw = (clientX - (rect.left + pad) - segWidth / 2) / segWidth
@@ -54,7 +113,7 @@ function EffortCapsuleSlider({
     const el = trackRef.current
     if (!el || steps.length <= 1) return 0
     const rect = el.getBoundingClientRect()
-    const pad = 3
+    const pad = 2.5
     const innerWidth = Math.max(1, rect.width - pad * 2)
     const segWidth = innerWidth / steps.length
     const idx = Math.floor((clientX - (rect.left + pad)) / segWidth)
@@ -123,7 +182,7 @@ function EffortCapsuleSlider({
       <div
         className="effort-capsule-thumb"
         style={{
-          width: `calc((100% - 6px) / ${steps.length})`,
+          width: `calc((100% - 5px) / ${steps.length})`,
           transform: `translateX(${displayPos * 100}%)`,
         }}
         aria-hidden="true"
@@ -140,7 +199,7 @@ function EffortCapsuleSlider({
             if (e.detail === 0 && s !== value) onChange(s)
           }}
         >
-          {s}
+          {effortLabel(s, useCompact)}
         </button>
       ))}
     </div>
@@ -167,14 +226,17 @@ export function ModelEffortPicker({
   const active = selectableModels.find(m => m.id === model) || selectableModels.find(m => m.isDefault) || selectableModels[0]
   const activeId = active?.id || ''
   const unavailable = !loading && selectableModels.length === 0
-  const steps = active?.efforts || []
-  const level = effort || active?.defaultEffort || ''
+  const rawSteps = active?.efforts || []
+  const hasExplicitDefault = Boolean(active?.defaultEffort && rawSteps.includes(active.defaultEffort))
+  const steps = rawSteps.length > 1 && !hasExplicitDefault ? ['auto', ...rawSteps] : rawSteps
+  const level = effort || (hasExplicitDefault ? active!.defaultEffort! : (steps[0] || 'auto'))
   const modelLabel = active
     ? active.label
     : loading
       ? '读取模型…'
       : (!installed ? '未安装 CLI' : '不可用 · 未配置')
   const effortTitle = effort || level || 'auto'
+  const handleEffortSelect = (next: string) => onEffort(next === 'auto' ? '' : next)
   const canFast = agent === 'Codex' && Boolean(onToggleFast) && !unavailable
   const fastOn = canFast && Boolean(fast)
 
@@ -194,19 +256,20 @@ export function ModelEffortPicker({
           <span className="tool-chip-label">{modelLabel}</span>
           {!unavailable && steps.length > 1 ? (
             <span className={'tool-chip-sub' + (fastOn ? ' fast-on' : '')}>
-              <Zap size={11} fill={fastOn ? 'currentColor' : 'none'} />
-              {effortTitle || '自动'}
+              {fastOn && <Zap size={10.5} fill="currentColor" />}
+              <ReasoningMeterIcon level={effortTitle} size={12} />
+              <span>{effortLabel(effortTitle, true)}</span>
             </span>
           ) : !unavailable && fastOn ? (
             <span className="tool-chip-sub fast-on">
-              <Zap size={11} fill="currentColor" />
-              Fast
+              <Zap size={10.5} fill="currentColor" />
+              <span>Fast</span>
             </span>
           ) : null}
           <ChevronDown size={12} className="tool-chip-caret" />
         </button>
       </Popover.Trigger>
-      <Popover.Content side="top" align="start" sideOffset={8} width="300px" className="model-panel">
+      <Popover.Content side="top" align="start" sideOffset={8} width="308px" className="model-panel">
         <div className="panel-section">
           <div className="panel-head">
             <span>{agent} 已配置模型</span>
@@ -249,40 +312,49 @@ export function ModelEffortPicker({
           <div className="panel-section panel-effort">
             <div className="effort-top">
               <span className="effort-label">
-                {canFast ? (
+                <ReasoningMeterIcon level={level} size={13} />
+                <span>思考强度</span>
+              </span>
+              <span className="effort-head-right">
+                {canFast && (
                   <Tip
                     side="top"
                     content={fastOn ? 'Fast 模式已开启（1.5–2x 速度，用量更多）· 点击关闭' : '开启 Codex Fast 模式（1.5–2x 速度，用量更多）'}
                   >
                     <button
                       type="button"
-                      className={'fast-mode-btn' + (fastOn ? ' active' : '')}
+                      className={'fast-mode-pill' + (fastOn ? ' active' : '')}
                       aria-label={fastOn ? '关闭 Fast 模式' : '开启 Fast 模式'}
                       aria-pressed={fastOn}
                       onClick={onToggleFast}
                     >
-                      <Zap size={13} fill={fastOn ? 'currentColor' : 'none'} />
+                      <Zap size={10.5} fill={fastOn ? 'currentColor' : 'none'} />
+                      <span>Fast</span>
                     </button>
                   </Tip>
-                ) : (
-                  <Zap size={13} />
                 )}
-                思考强度
+                <span className="effort-desc-tag">{effortDesc(level)}</span>
+                {effort && (
+                  <Tip side="top" content="恢复模型默认强度">
+                    <button
+                      type="button"
+                      className="effort-reset-btn"
+                      aria-label="恢复默认强度"
+                      onClick={() => onEffort('')}
+                    >
+                      <RotateCcw size={11.5} />
+                    </button>
+                  </Tip>
+                )}
               </span>
-              <strong>{level || 'auto'}{!effort && level ? ' · default' : ''}</strong>
-              {effort && (
-                <IconButton variant="ghost" color="gray" size="1" title="恢复默认强度" aria-label="恢复默认强度" onClick={() => onEffort('')}>
-                  <RotateCcw size={13} />
-                </IconButton>
-              )}
             </div>
             {steps.length > 1 ? (
               <div className="effort-steps">
-                <EffortCapsuleSlider steps={steps} value={level} onChange={onEffort} />
+                <EffortCapsuleSlider steps={steps} value={level} onChange={handleEffortSelect} />
               </div>
             ) : (
               <p className="panel-note">
-                {steps.length ? '固定强度 · ' + steps[0] : '当前模型未提供可调思考档位'}
+                {steps.length ? '固定档位 · ' + effortLabel(steps[0]) : '当前模型自动管理思考深度'}
               </p>
             )}
             {agent === 'Claude' && (
