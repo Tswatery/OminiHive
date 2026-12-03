@@ -376,11 +376,44 @@ test('composer action state machine: stopped targets become resumable play butto
 })
 
 test('selection quote & inline file notes formatting produce clean actionable prompts', async () => {
-  const { formatQuotedSnippet, appendQuotedToDraft, formatInlineNotesPrompt } = await import('../src/quoteNotes.ts')
+  const {
+    formatQuotedSnippet,
+    appendQuotedToDraft,
+    formatInlineNotesPrompt,
+    parseStandaloneQuoteBlock,
+    composeMessageWithQuotes,
+    parseUserDisplayBlocks
+  } = await import('../src/quoteNotes.ts')
+  const { buildMentionTools } = await import('../src/mentions.ts')
+  const { LEADING_MENTIONS_RE, parseMentionedAgents } = buildMentionTools(['Codex', 'Claude'])
+
   assert.equal(formatQuotedSnippet('第一行\n\n第二行'), '> 第一行\n>\n> 第二行\n\n')
   assert.equal(formatQuotedSnippet('const x = 1', 'src/App.tsx'), '> [src/App.tsx]\n> const x = 1\n\n')
   assert.equal(appendQuotedToDraft('已有草稿', '> 引用\n\n'), '已有草稿\n\n> 引用\n\n')
   assert.equal(appendQuotedToDraft('', '> 引用\n\n'), '> 引用\n\n')
+
+  // Unpacking standalone blockquotes (e.g. from FilePreviewPanel) into structured quote chips
+  assert.deepEqual(parseStandaloneQuoteBlock(formatQuotedSnippet('const x = 1', 'src/App.tsx')), {
+    text: 'const x = 1',
+    sourceLabel: 'src/App.tsx'
+  })
+  assert.equal(parseStandaloneQuoteBlock('请修改以下代码：\n> const x = 1'), null)
+
+  // Leading @mentions stay at the very start so @Claude inside a quote never hijacks routing
+  const composed = composeMessageWithQuotes(
+    '@Codex 这段怎么看？',
+    [{ id: 'q1', text: '普通 CUA 是把 AI 当成 @Claude 那样用' }],
+    LEADING_MENTIONS_RE
+  )
+  assert.deepEqual(parseMentionedAgents(composed), { agents: ['Codex'], isAll: false })
+
+  // Sent user bubbles unpack `> ...` into structured quote cards + plain text
+  const blocks = parseUserDisplayBlocks(composed)
+  assert.deepEqual(blocks, [
+    { kind: 'text', text: '@Codex' },
+    { kind: 'quote', text: '普通 CUA 是把 AI 当成 @Claude 那样用' },
+    { kind: 'text', text: '这段怎么看？' }
+  ])
 
   const prompt = formatInlineNotesPrompt(
     '/repo/src/App.tsx',
@@ -394,6 +427,56 @@ test('selection quote & inline file notes formatting produce clean actionable pr
   assert.ok(prompt.indexOf('L10') < prompt.indexOf('L40-L42'), 'notes sorted by line order')
   assert.match(prompt, /批注：改个清晰命名/)
   assert.match(prompt, /批注：抽成工具函数/)
+})
+
+test('user bubble text parses inline code spans and fenced code blocks', async () => {
+  const { parseUserInlineParts, parseUserBubbleBlocks, parseUserDisplayBlocks } = await import('../src/quoteNotes.ts')
+
+  // Inline backticks become code spans; the visible text keeps surrounding punctuation/spacing.
+  assert.deepEqual(parseUserInlineParts('字段 `search_base_url`、`fetch_base_url`、`apikey` 开始测试'), [
+    { kind: 'text', text: '字段 ' },
+    { kind: 'code', text: 'search_base_url' },
+    { kind: 'text', text: '、' },
+    { kind: 'code', text: 'fetch_base_url' },
+    { kind: 'text', text: '、' },
+    { kind: 'code', text: 'apikey' },
+    { kind: 'text', text: ' 开始测试' }
+  ])
+  // Unclosed backticks stay literal instead of swallowing the rest of the message.
+  assert.deepEqual(parseUserInlineParts('未闭合 ` 反引号'), [{ kind: 'text', text: '未闭合 ` 反引号' }])
+  // Paired multi-backtick spans may contain single backticks.
+  assert.deepEqual(parseUserInlineParts('``a`b``'), [{ kind: 'code', text: 'a`b' }])
+
+  const blocks = parseUserBubbleBlocks('看这里：\n```json\n{"search_base_url": "x"}\n```\n然后 `apikey` 再测')
+  assert.deepEqual(blocks, [
+    { kind: 'text', text: '看这里：', parts: [{ kind: 'text', text: '看这里：' }] },
+    { kind: 'code', lang: 'json', text: '{"search_base_url": "x"}' },
+    {
+      kind: 'text',
+      text: '然后 `apikey` 再测',
+      parts: [{ kind: 'text', text: '然后 ' }, { kind: 'code', text: 'apikey' }, { kind: 'text', text: ' 再测' }]
+    }
+  ])
+
+  // Blockquote markers inside a fence must not turn into quote cards, and unclosed fences stay code.
+  assert.deepEqual(parseUserBubbleBlocks('说明\n```\n> 不是引用\n```'), [
+    { kind: 'text', text: '说明', parts: [{ kind: 'text', text: '说明' }] },
+    { kind: 'code', lang: '', text: '> 不是引用' }
+  ])
+  assert.deepEqual(parseUserBubbleBlocks('前\n```sh\nnpm test'), [
+    { kind: 'text', text: '前', parts: [{ kind: 'text', text: '前' }] },
+    { kind: 'code', lang: 'sh', text: 'npm test' }
+  ])
+
+  // @mentions inside code spans stay code (the renderer only resolves chips for text runs).
+  const mention = parseUserBubbleBlocks('`@Codex` 看')
+  assert.deepEqual(mention[0].parts, [{ kind: 'code', text: '@Codex' }, { kind: 'text', text: ' 看' }])
+
+  // Legacy quote parsing keeps its shape and simply omits fenced code blocks.
+  assert.deepEqual(parseUserDisplayBlocks('看：\n```\ncode\n```\n> 引用'), [
+    { kind: 'text', text: '看：' },
+    { kind: 'quote', text: '引用' }
+  ])
 })
 
 test('approval dock extracts only live waiting interactions and deduplicates keys', async () => {

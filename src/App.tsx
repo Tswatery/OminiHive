@@ -12,7 +12,7 @@ import { ModelEffortPicker, Settings, type ModelOption, type ClientInfo, type CC
 import { AgentIcon } from './AgentIcon'
 import { RoomMembersPicker, TargetSelector } from './RoomMembers'
 import { ALL_AGENTS, CORE_AGENTS, AGENT_CLASS, agentColor, finishedAgentsByRoom, runKey, agentShort, agentMatchesQuery, type Agent } from './agentMeta'
-import { MarkdownView } from './MarkdownView'
+import { MarkdownView, CodeBlock } from './MarkdownView'
 import { buildMentionTools } from './mentions'
 import type { QuotaResult } from './VolcQuota'
 import { FileDrawer, type FileEntry, type GitStatusResult, type PreviewResult } from './FileDrawer'
@@ -31,9 +31,19 @@ import { findResumableTargets, resolveComposerButtonMode, shouldStopOnEscape } f
 import { collectPendingInteractions } from './steps'
 import { ApprovalDock } from './ApprovalDock'
 import { SelectionQuotePopover } from './SelectionQuotePopover'
-import { appendQuotedToDraft, formatQuotedSnippet } from './quoteNotes'
+import {
+  appendQuotedToDraft,
+  composeMessageWithQuotes,
+  normalizeQuoteText,
+  parseStandaloneQuoteBlock,
+  parseUserBubbleBlocks,
+  quotePreviewLine,
+  type ComposerQuoteItem,
+  type UserInlinePart
+} from './quoteNotes'
 import { findRoomMessageMatches } from './searchTools'
 import { RoomFindBar } from './RoomFindBar'
+import { SidebarRoomList } from './SidebarRoomList'
 import { QuickJumpModal } from './QuickJumpModal'
 import { RoomBoardPanel, type BoardCategory, type BoardItem, type DistillEngineOption, type DistillPref, type RoomBoard, type RoomFacts } from './RoomBoardPanel'
 import { formatCompactTimeAgo } from './diffTools'
@@ -349,6 +359,56 @@ function BubbleImage({ path, dataUrl, alt, onClick, onContextMenu }: {
   )
 }
 
+/** Filled double opening quotation mark (`❝`) matching modern chat quote headers. */
+function DoubleQuoteMark({ size = 13 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className="double-quote-ico" aria-hidden="true">
+      <path
+        d="M6.4 3.4C4.2 4.4 2.8 6.4 2.8 9.1C2.8 11.1 4 12.4 5.5 12.4C6.9 12.4 7.9 11.4 7.9 10C7.9 8.7 7 7.8 5.8 7.8C5.5 7.8 5.2 7.9 5 8C5.2 6.5 6.1 5.3 7.3 4.6L6.4 3.4ZM13.3 3.4C11.1 4.4 9.7 6.4 9.7 9.1C9.7 11.1 10.9 12.4 12.4 12.4C13.8 12.4 14.8 11.4 14.8 10C14.8 8.7 13.9 7.8 12.7 7.8C12.4 7.8 12.1 7.9 11.9 8C12.1 6.5 13 5.3 14.2 4.6L13.3 3.4Z"
+        fill="currentColor"
+      />
+    </svg>
+  )
+}
+
+function renderTextWithMentions(text: string, keyPrefix = '') {
+  const parts = text.split(MENTION_SPLIT_RE)
+  return parts.map((part, i) => {
+    const k = `${keyPrefix}${i}`
+    if (part.toLowerCase() === '@all') {
+      return (
+        <span key={k} className="mention-chip all">
+          <Users size={12} />
+          @all
+        </span>
+      )
+    }
+    const matched = allAgents.find(a => part.toLowerCase() === '@' + a.toLowerCase())
+    if (matched) {
+      return (
+        <span key={k} className={'mention-chip agent-tinted ' + agentClass[matched]} style={agentTint(matched)}>
+          <Icon name={matched} size={13} />
+          @{matched}
+        </span>
+      )
+    }
+    return <React.Fragment key={k}>{part}</React.Fragment>
+  })
+}
+
+/** Render a user bubble text run, styling `backtick` spans as inline code while keeping @mention chips. */
+function renderUserInlineParts(parts: UserInlinePart[], keyPrefix: string) {
+  return parts.map((part, i) =>
+    part.kind === 'code' ? (
+      <code key={`${keyPrefix}c${i}`} className="mine-inline-code">{part.text}</code>
+    ) : (
+      <React.Fragment key={`${keyPrefix}t${i}`}>
+        {renderTextWithMentions(part.text, `${keyPrefix}t${i}-`)}
+      </React.Fragment>
+    )
+  )
+}
+
 const UserBubble = React.memo(function UserBubble({
   body, attachments, log, onPreviewFile, onOpenLightbox, onFileContextMenu
 }: {
@@ -365,7 +425,7 @@ const UserBubble = React.memo(function UserBubble({
   const [expanded, setExpanded] = useState(false)
   const [ctxOpen, setCtxOpen] = useState(false)
   const [copied, setCopied] = useState(false)
-  const parts = display.split(MENTION_SPLIT_RE)
+  const blocks = useMemo(() => parseUserBubbleBlocks(display), [display])
   let atts: { path: string; name: string; dataUrl?: string; mimeType?: string; isImage?: boolean }[] = []
   try { if (attachments) atts = JSON.parse(attachments) } catch {}
   const syncLabel = log && /^同步自\s+.+\s+客户端$/.test(log.trim()) ? log.trim().replace(/\s*客户端$/, '') : ''
@@ -426,25 +486,26 @@ const UserBubble = React.memo(function UserBubble({
             </div>
           )}
           <div className={'mine-body' + (isLong && !expanded ? ' clamped' : '')}>
-            {parts.map((part, i) => {
-              if (part.toLowerCase() === '@all') {
+            {blocks.map((blk, bi) => {
+              if (blk.kind === 'quote') {
                 return (
-                  <span key={i} className="mention-chip all">
-                    <Users size={12} />
-                    @all
-                  </span>
+                  <div key={bi} className="mine-quote-card" title={blk.text}>
+                    <DoubleQuoteMark size={13} />
+                    <div className="mine-quote-content">
+                      {blk.sourceLabel && <span className="mine-quote-source">{blk.sourceLabel}</span>}
+                      <span className="mine-quote-text">{blk.text}</span>
+                    </div>
+                  </div>
                 )
               }
-              const matched = allAgents.find(a => part.toLowerCase() === '@' + a.toLowerCase())
-              if (matched) {
-                return (
-                  <span key={i} className={'mention-chip agent-tinted ' + agentClass[matched]} style={agentTint(matched)}>
-                    <Icon name={matched} size={13} />
-                    @{matched}
-                  </span>
-                )
+              if (blk.kind === 'code') {
+                return <CodeBlock key={bi} lang={blk.lang} code={blk.text} />
               }
-              return <React.Fragment key={i}>{part}</React.Fragment>
+              return (
+                <div key={bi} className="mine-text-block">
+                  {renderUserInlineParts(blk.parts, `${bi}-`)}
+                </div>
+              )
             })}
           </div>
           {(isLong || assembledContext || syncLabel) && (
@@ -790,6 +851,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [tree, setTree] = useState<Tree>()
   const [ctxUsage, setCtxUsage] = useState<Record<string, ContextUsage>>({})
   const [room, setRoom] = useState(localStorage.getItem('room') || '')
+  const sidebarRooms = useMemo(() => [...(tree?.rooms || [])]
+    .sort((a, b) => (b.last_time || 0) - (a.last_time || 0)), [tree?.rooms])
   const [messages, setMessages] = useState<Msg[]>([])
   const [messagesRoom, setMessagesRoom] = useState('')
   const [drafts, setDrafts] = useState<Record<string, string>>(() => loadJson('ominihive:drafts', {}))
@@ -808,6 +871,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   } = useAgentPrefs()
   const [inspected, setInspected] = useState<Agent>(() => defaultTargets[0] || 'Codex')
   const [draftImages, setDraftImages] = useState<Record<string, ImageDraft[]>>({})
+  const [draftQuotes, setDraftQuotes] = useState<Record<string, ComposerQuoteItem[]>>(() => loadJson('ominihive:draft-quotes', {}))
+  useEffect(() => { localStorage.setItem('ominihive:draft-quotes', JSON.stringify(draftQuotes)) }, [draftQuotes])
   const [dragging, setDragging] = useState(false)
   const [error, setError] = useState('')
   const [collapsed, setCollapsed] = useState(false)
@@ -966,6 +1031,22 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   )
   const input = drafts[room] || ''
   const images = draftImages[room] || []
+  const quotes = draftQuotes[room] || []
+
+  function setQuotes(next: ComposerQuoteItem[] | ((prev: ComposerQuoteItem[]) => ComposerQuoteItem[]), targetRoom: string = room) {
+    if (!targetRoom) return
+    setDraftQuotes(prev => {
+      const cur = prev[targetRoom] || []
+      const resolved = typeof next === 'function' ? next(cur) : next
+      if (resolved.length === 0) {
+        if (!(targetRoom in prev)) return prev
+        const copy = { ...prev }
+        delete copy[targetRoom]
+        return copy
+      }
+      return { ...prev, [targetRoom]: resolved }
+    })
+  }
 
   function setImages(next: ImageDraft[] | ((prev: ImageDraft[]) => ImageDraft[]), targetRoom: string = room) {
     if (!targetRoom) return
@@ -1051,7 +1132,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   )
   const roomQueue = room ? (queuedByRoom[room] || []) : []
   const resumableTargets = findResumableTargets(roomMessages, activeTargets, busyAgents, freshAgents, roomQueue)
-  const hasDraft = Boolean(input.trim() || images.length)
+  const hasDraft = Boolean(input.trim() || images.length || quotes.length)
   const composerButtonMode = resolveComposerButtonMode({
     targetBusy,
     hasDraft,
@@ -1741,7 +1822,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   function resolveCurrentDraft() {
     const defaultAttText = images.length && images.every(i => i.isImage) ? '请查看附带的图片' : '请查看附带的文件'
-    const raw = input || (images.length ? defaultAttText : '')
+    const baseInput = input || (images.length && !quotes.length ? defaultAttText : '')
+    const raw = composeMessageWithQuotes(baseInput, quotes, LEADING_MENTIONS_RE)
     if (!raw.trim() || !room || !activeTargets.length) return null
     const pool = readyAgents.length ? readyAgents : agents
     const sendTargets: Agent[] | 'all' = parsedMentions.isAll
@@ -1817,6 +1899,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     historyDraftRef.current = ''
     setInput('')
     setImages([])
+    setQuotes([])
     setMention(null)
     setSlash(null)
     sendQueue.enqueue(item)
@@ -1830,6 +1913,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       historyDraftRef.current = ''
       setInput('')
       setImages([])
+      setQuotes([])
       setMention(null)
       setSlash(null)
     }
@@ -1863,7 +1947,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   async function send(overrideText?: string, overrideTarget?: Agent | Agent[] | 'all') {
     const defaultAttText = images.length && images.every(i => i.isImage) ? '请查看附带的图片' : '请查看附带的文件'
-    const raw = (overrideText ?? input) || (images.length ? defaultAttText : '')
+    const baseInput = (overrideText ?? input) || (images.length && (!quotes.length || overrideText !== undefined) ? defaultAttText : '')
+    const raw = overrideText !== undefined
+      ? baseInput
+      : composeMessageWithQuotes(baseInput, quotes, LEADING_MENTIONS_RE)
     if (!raw.trim() || !room) return
     const pool = readyAgents.length ? readyAgents : agents
     const parsedRaw = overrideText ? parseMentionedAgents(raw, pool) : parsedMentions
@@ -1883,6 +1970,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       historyDraftRef.current = ''
       setInput('')
       setImages([])
+      setQuotes([])
     }
     await dispatchPayload({
       room,
@@ -1905,8 +1993,29 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (task) void send('@' + a + ' ' + task, a)
   }
 
+  function addComposerQuote(rawText: string, sourceLabel?: string) {
+    if (!room) return
+    const text = normalizeQuoteText(rawText)
+    if (!text) return
+    setQuotes(prev => {
+      if (prev.some(q => q.text === text && q.sourceLabel === sourceLabel)) return prev
+      return [
+        ...prev.slice(-5),
+        { id: 'qt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6), text, ...(sourceLabel ? { sourceLabel } : {}) }
+      ]
+    })
+    requestAnimationFrame(() => {
+      textarea.current?.focus()
+    })
+  }
+
   function insertIntoComposer(snippet: string) {
     if (!room || !snippet) return
+    const parsedQuote = parseStandaloneQuoteBlock(snippet)
+    if (parsedQuote) {
+      addComposerQuote(parsedQuote.text, parsedQuote.sourceLabel)
+      return
+    }
     setDrafts(prev => ({
       ...prev,
       [room]: appendQuotedToDraft(prev[room] || '', snippet)
@@ -1945,9 +2054,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   const hasAnyRunning = Boolean(tree?.running?.length)
   useEffect(() => {
-    if (!hasAnyRunning) return
     setStallNow(Date.now())
-    const id = setInterval(() => setStallNow(Date.now()), 15000)
+    const id = setInterval(() => setStallNow(Date.now()), hasAnyRunning ? 15000 : 60000)
     return () => clearInterval(id)
   }, [hasAnyRunning])
 
@@ -2101,7 +2209,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             {tree?.projects.map(p => {
               const isOpen = Boolean(expandedProjects[p.id])
               const isCurrentProj = project?.id === p.id
-              const projRooms = tree.rooms.filter(r => r.project === p.id)
+              const projRooms = sidebarRooms.filter(r => r.project === p.id)
               const projRoomIds = new Set(projRooms.map(r => r.id))
               const projJobs = (tree.running || []).filter(j => projRoomIds.has(j.room))
               const projRunningAgents = [...new Set(projJobs.map(j => j.agent))]
@@ -2161,7 +2269,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                     )}
                   </div>
                   {isOpen && (
-                    <div className="rooms">
+                    <SidebarRoomList orderKey={projRooms.map(r => r.id).join(',')}>
                       {projRooms.map(r => {
                         const roomJobs = (tree.running || []).filter(j => j.room === r.id)
                         const roomJustDone = justDoneRooms[r.id] || []
@@ -2186,6 +2294,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                                 <button
                                   type="button"
                                   className="roomlink"
+                                  aria-current={r.id === room ? 'page' : undefined}
                                   onClick={() => setRoom(r.id)}
                                 >
                                   {r.last_agent && allAgents.includes(r.last_agent as Agent)
@@ -2219,7 +2328,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                           </div>
                         )
                       })}
-                    </div>
+                    </SidebarRoomList>
                   )}
                 </section>
               )
@@ -2439,8 +2548,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           containerRef={scroll}
           enabled={Boolean(project && roomMessages.length > 0)}
           onQuote={selected => {
-            const block = formatQuotedSnippet(selected)
-            if (block) insertIntoComposer(block)
+            addComposerQuote(selected)
           }}
           onPinToBoard={selected => {
             void handlePinToBoard(selected, '我', '', 'constraint')
@@ -2561,12 +2669,39 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                 </div>
               )}
 
+              {quotes.length > 0 && (
+                <div className="composer-quotes" role="list" aria-label="已引用的内容">
+                  {quotes.map(q => (
+                    <div key={q.id} className="composer-quote-row" role="listitem" title={q.text}>
+                      <DoubleQuoteMark size={13} />
+                      {q.sourceLabel && <span className="composer-quote-source">{q.sourceLabel}</span>}
+                      <span className="composer-quote-text">{quotePreviewLine(q.text)}</span>
+                      <button
+                        type="button"
+                        className="composer-quote-remove"
+                        aria-label="移除引用"
+                        title="移除此引用"
+                        onClick={() => setQuotes(prev => prev.filter(x => x.id !== q.id))}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="composer-input-wrap" ref={composerInputWrapRef}>
               <textarea
                 ref={textarea}
                 aria-label="任务"
                 rows={1}
-                placeholder={activeTargets.length ? `给 ${isAllMode ? '全部 Agent' : activeTargets.join('、')} 下达任务…` : '请先选择发送对象…'}
+                placeholder={
+                  !activeTargets.length
+                    ? '请先选择发送对象…'
+                    : quotes.length > 0
+                      ? `针对引用内容向 ${isAllMode ? '全部 Agent' : activeTargets.join('、')} 提问或补充说明…`
+                      : `给 ${isAllMode ? '全部 Agent' : activeTargets.join('、')} 下达任务…`
+                }
                 value={input}
                 onPaste={e => {
                   const files = Array.from(e.clipboardData.items)
@@ -2634,6 +2769,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                     const el = e.currentTarget
                     const selStart = el.selectionStart
                     const selEnd = el.selectionEnd
+                    if (e.key === 'Backspace' && !input && quotes.length > 0) {
+                      e.preventDefault()
+                      setQuotes(prev => prev.slice(0, -1))
+                      return
+                    }
                     if (e.key === 'ArrowUp' && sentHistory.length > 0 && selStart === 0 && selEnd === 0) {
                       e.preventDefault()
                       if (historyIdxRef.current === -1) {

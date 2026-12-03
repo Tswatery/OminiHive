@@ -336,6 +336,7 @@ aside nav {
 }
 
 .rooms {
+  position: relative;
   margin: 2px 0 6px 14px;
   padding-left: 8px;
   border-left: 1px solid var(--border-subtle);
@@ -8772,4 +8773,183 @@ main {
 
 :root[data-platform="win32"] .lightbox-bar {
   padding: 0 144px 0 16px;
+}
+
+/* ── Structured Quote Strip in Composer & User Bubbles ────────────────── */
+.double-quote-ico {
+  flex: none;
+  display: block;
+}
+
+.composer-quotes {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 4px 5px 4px;
+}
+
+.composer-quote-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 24px;
+  padding: 2px 6px 2px 2px;
+  border-radius: 7px;
+  color: #1e4b8f;
+  transition: background-color 0.14s ease;
+}
+
+.dark .composer-quote-row,
+[data-theme="dark"] .composer-quote-row {
+  color: #7ab3f5;
+}
+
+.composer-quote-row:hover {
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.composer-quote-source {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 550;
+  padding: 1px 5.5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+
+.composer-quote-text {
+  flex: 1;
+  min-width: 0;
+  max-width: 68ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 590;
+  letter-spacing: -0.006em;
+  line-height: 1.4;
+}
+
+.composer-quote-remove {
+  flex: none;
+  margin-left: auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 5px;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+.composer-quote-row:hover .composer-quote-remove,
+.composer-quote-row:focus-within .composer-quote-remove {
+  opacity: 1;
+}
+
+.composer-quote-remove:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* Rendered quote cards inside sent user message bubbles */
+.mine-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.mine-body.clamped {
+  max-height: 160px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+}
+
+.mine-text-block {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.mine-quote-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 6.5px;
+  padding: 6px 10px 6px 8px;
+  border-radius: 9px;
+  background: color-mix(in srgb, #1e4b8f 7%, var(--bg-elevated) 55%);
+  border: 1px solid color-mix(in srgb, #1e4b8f 14%, transparent);
+  color: #1e4b8f;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.dark .mine-quote-card,
+[data-theme="dark"] .mine-quote-card {
+  background: rgba(96, 165, 250, 0.10);
+  border-color: rgba(96, 165, 250, 0.18);
+  color: #8cc0f8;
+}
+
+.mine-quote-card .double-quote-ico {
+  margin-top: 3px;
+}
+
+.mine-quote-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.mine-quote-source {
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 560;
+  padding: 0.5px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+}
+
+.mine-quote-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-weight: 540;
+}
+
+.mine-body:not(.clamped) .mine-quote-text {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+
+/* Inline code spans & fenced code blocks inside sent user bubbles */
+.mine-inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  font-weight: 520;
+  letter-spacing: -0.01em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  white-space: pre-wrap;
+}
+
+.mine .code-block {
+  margin: 2px 0;
+  border-radius: 9px;
+}
+
+.mine .code-block pre {
+  white-space: pre;
 }

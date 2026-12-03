@@ -31,7 +31,7 @@ function highlightCode(code: string): React.ReactNode[] {
   return out
 }
 
-const CodeBlock = React.memo(function CodeBlock({ lang, code }: { lang: string; code: string }) {
+export const CodeBlock = React.memo(function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false)
   function copy() {
     void writeClipboardText(code)
