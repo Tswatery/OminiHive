@@ -871,8 +871,9 @@ export async function readDesktopTitle(cascadeId) {
   if (!rpc) return ''
   const signal = AbortSignal.timeout(3000)
   const meta = await rpc('GetAllCascadeTrajectories', { excludeSubtrajectories: true }, signal).catch(() => null)
-  const summary = meta?.trajectorySummaries?.[cascadeId]?.summary || ''
-  return typeof summary === 'string' ? summary.trim() : ''
+  const info = meta?.trajectorySummaries?.[cascadeId]
+  const title = info?.annotations?.title || info?.summary || ''
+  return typeof title === 'string' ? title.trim() : ''
 }
 
 export async function setDesktopTitle(cascadeId, title) {
@@ -913,7 +914,7 @@ export async function listDesktopSessions(projectDir = '') {
   const out = []
   for (const [id, info] of Object.entries(summaries)) {
     if (!info || Number(info.stepCount || 0) <= 0) continue
-    const title = String(info.summary || '').trim() || '未命名 Antigravity 会话'
+    const title = String(info?.annotations?.title || info?.summary || '').trim() || '未命名 Antigravity 会话'
     let cwd = ''
     const ws = Array.isArray(info.workspaces) ? info.workspaces : []
     for (const w of ws) {

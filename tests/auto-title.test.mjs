@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { cleanTitle, looksLikeSmartTitle, buildTitlePrompt, appendClaudeTitle } from '../desktop/auto-title.mjs'
 import { Store } from '../desktop/store.mjs'
+import { syncRoomExternal } from '../desktop/sync.mjs'
 
 test('cleanTitle strips labels, quotes and trailing punctuation', () => {
   assert.equal(cleanTitle('标题：“客户端项目同步修复”。\n多余的第二行'), '客户端项目同步修复')
@@ -28,14 +29,17 @@ test('buildTitlePrompt drops leading mentions and caps length', () => {
   assert.ok(p.length < 2600)
 })
 
-test('appendClaudeTitle writes ai-title or custom-title records on a new line', () => {
+test('appendClaudeTitle writes ai-title or custom-title records on a new line and deduplicates repeats', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'ominihive-claude-title-'))
   try {
     const file = path.join(dir, 's1.jsonl')
     writeFileSync(file, '{"type":"user"}')
     appendClaudeTitle(file, 's1', '客户端修复讨论')
+    appendClaudeTitle(file, 's1', '客户端修复讨论')
+    appendClaudeTitle(file, 's1', '我的标题', { custom: true })
     appendClaudeTitle(file, 's1', '我的标题', { custom: true })
     const lines = readFileSync(file, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.equal(lines.length, 3)
     assert.deepEqual(lines[1], { type: 'ai-title', aiTitle: '客户端修复讨论', sessionId: 's1' })
     assert.deepEqual(lines[2], { type: 'custom-title', customTitle: '我的标题', sessionId: 's1' })
   } finally {
@@ -59,6 +63,43 @@ test('Store.autoTitleRoom tracks title source and respects user renames', () => 
     store.renameRoom(rid, '我改的')
     assert.equal(store.autoTitleRoom(rid, '又一个 AI 标题', 2), false)
     assert.equal(store.roomTitleState(rid).title, '我改的')
+  } finally {
+    store.db.close()
+    try { rmSync(root, { recursive: true, force: true }) } catch {}
+  }
+})
+
+test('syncRoomExternal adopts a smart title once and never ping-pongs across divergent agent titles', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'ominihive-sync-title-'))
+  const projDir = path.join(root, 'Demo')
+  mkdirSync(projDir, { recursive: true })
+  const store = new Store(path.join(root, 'hive.db'))
+  try {
+    const rid = store.room(store.project(projDir))
+    const run = store.start(rid, '@Antigravity @Codex @Claude 帮我看看这一版PPT的节奏是不是太密了')
+    store.finish(run.id, '完成')
+    store.run('INSERT INTO sessions(room,agent,native,last_seen_rowid) VALUES(?,?,?,0)', rid, 'Antigravity', 'ag-1')
+    store.run('INSERT INTO sessions(room,agent,native,last_seen_rowid) VALUES(?,?,?,0)', rid, 'Claude:route:example', 'cl-1')
+    store.run('INSERT INTO sessions(room,agent,native,last_seen_rowid) VALUES(?,?,?,0)', rid, 'Codex', 'cx-1')
+
+    const deps = {
+      readDesktopTitle: async () => 'V7.6 可编辑 PPT 审核',
+      readDesktopHistory: async () => [],
+      readClaudeTitle: () => '赛力斯PPT内容重构与扩充',
+      readCodexTitle: () => '赛力斯PPT内容重构与扩充'
+    }
+
+    // First sync picks up the first smart title and marks title_auto = 1.
+    const added1 = await syncRoomExternal(store, rid, new Set(), deps)
+    assert.equal(added1, 1)
+    assert.equal(store.roomTitleState(rid).title, 'V7.6 可编辑 PPT 审核')
+    assert.equal(store.roomTitleState(rid).title_auto, 1)
+
+    // Subsequent syncs (even when Antigravity is busy or idle) must not flip the title to Claude/Codex's title.
+    assert.equal(await syncRoomExternal(store, rid, new Set(), deps), 0)
+    assert.equal(store.roomTitleState(rid).title, 'V7.6 可编辑 PPT 审核')
+    assert.equal(await syncRoomExternal(store, rid, new Set(['Antigravity']), deps), 0)
+    assert.equal(store.roomTitleState(rid).title, 'V7.6 可编辑 PPT 审核')
   } finally {
     store.db.close()
     try { rmSync(root, { recursive: true, force: true }) } catch {}

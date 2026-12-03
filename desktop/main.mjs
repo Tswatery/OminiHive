@@ -375,7 +375,11 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
           }
           if (type === 'title') {
             const clean = String(value || '').trim()
-            if (clean && store.autoTitleRoom(room, clean)) changed()
+            const st = store.roomTitleState(room)
+            if (clean && st && !st.title_locked && !st.title_auto && store.autoTitleRoom(room, clean, 1)) {
+              changed()
+              void writeBackTitle(room, clean, { skipAgents: [item.agent] }).catch(() => {})
+            }
             return
           }
           if (type === 'session' && item.agent === 'Antigravity') cascadeId = String(value || '')

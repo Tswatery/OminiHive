@@ -102,9 +102,24 @@ function endsWithNewline(file) {
 // Claude Code keeps titles as transcript records: `ai-title` for generated ones, `custom-title` for user renames.
 export function appendClaudeTitle(file, sessionId, title, { custom = false } = {}) {
   if (!file || !sessionId || !title) return false
+  const clean = String(title).trim()
+  if (!clean) return false
+  try {
+    const raw = readFileSync(file, 'utf8')
+    let last = ''
+    for (const line of raw.split('\n')) {
+      if (!line.includes('-title"')) continue
+      try {
+        const rec = JSON.parse(line)
+        if (custom && rec.type === 'custom-title' && typeof rec.customTitle === 'string') last = rec.customTitle.trim()
+        else if (!custom && rec.type === 'ai-title' && typeof rec.aiTitle === 'string') last = rec.aiTitle.trim()
+      } catch {}
+    }
+    if (last === clean) return true
+  } catch {}
   const rec = custom
-    ? { type: 'custom-title', customTitle: title, sessionId }
-    : { type: 'ai-title', aiTitle: title, sessionId }
+    ? { type: 'custom-title', customTitle: clean, sessionId }
+    : { type: 'ai-title', aiTitle: clean, sessionId }
   appendFileSync(file, (endsWithNewline(file) ? '' : '\n') + JSON.stringify(rec) + '\n')
   return true
 }
