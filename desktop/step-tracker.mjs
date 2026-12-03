@@ -56,11 +56,19 @@ export class AgentStepTracker {
     this.lastThinkEmit = 0
     this.tools = new Map()
     this.lastProgressEmit = 0
+    this.lastProgressPhase = ''
     this.hasTextOutput = false
   }
 
   emitStep(step) {
     this.emit('log', '::step::' + JSON.stringify(step))
+  }
+
+  /** Update liveness/phase without adding a visible log line; only fires when the phase changes. */
+  emitProgress(phase, label, extra) {
+    if (!phase || this.lastProgressPhase === phase) return
+    this.lastProgressPhase = phase
+    this.emit('progress', { phase, label, ...(extra || {}) })
   }
 
   startThinking(initial = '') {
@@ -69,6 +77,7 @@ export class AgentStepTracker {
       this.thinkBuf = typeof initial === 'string' ? initial : ''
       this.thinkActive = true
       this.lastThinkEmit = Date.now()
+      this.emitProgress('thinking', '正在推理')
       this.emitStep({
         id: this.thinkId,
         kind: 'thought',
@@ -134,6 +143,7 @@ export class AgentStepTracker {
     const title = summarizeToolTitle(name, input)
     const inStr = formatToolInput(input)
     this.tools.set(tid, { id: tid, name: name || '调用工具', title, inStr })
+    this.emitProgress('tool', '正在执行工具')
     this.emitStep({
       id: tid,
       kind: 'tool',
@@ -170,6 +180,7 @@ export class AgentStepTracker {
     const parts = []
     if (prev?.inStr) parts.push('输入：\n' + prev.inStr.slice(0, 800))
     if (outStr) parts.push('返回：\n' + outStr.slice(-1400))
+    this.emitProgress('thinking', '正在处理工具结果')
     this.emitStep({
       id: id || `${this.prefix}-tool-done`,
       kind: 'tool',
@@ -183,6 +194,7 @@ export class AgentStepTracker {
     if (!text || typeof text !== 'string') return
     this.finishThinking()
     this.hasTextOutput = true
+    this.emitProgress('streaming', '正在生成回复')
     this.append(text)
   }
 
@@ -502,6 +514,7 @@ export class KimiStreamAdapter extends AgentStepTracker {
     if (!text || typeof text !== 'string' || !text.trim()) return
     this.thinkActive = false
     this.thinkId = ''
+    this.emitProgress('thinking', '已收到推理内容')
     this.finishThinking(text)
   }
 

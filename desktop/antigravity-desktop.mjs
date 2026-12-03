@@ -750,6 +750,7 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
               const item = buildAgToolStep(step, idx, 'running')
               if (item) {
                 stepStates.set(idx, 'running')
+                emit('progress', {phase: 'tool', label: '正在执行工具'})
                 emit('log', '::step::' + JSON.stringify({ ...item, interaction: null }))
               }
             }
@@ -763,17 +764,25 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
         }
         const thinking = step.plannerResponse?.thinking
         if (typeof thinking === 'string' && thinking.trim()) {
+          emit('progress', {phase: 'thinking', label: '收到推理内容'})
           emit('log', '::step::' + JSON.stringify({ id: 'ag-think-' + idx, kind: 'thought', title: '思考过程', status: 'done', detail: thinking.trim().slice(-2000) }))
         }
         const text = step.plannerResponse?.modifiedResponse || step.plannerResponse?.response || step.notifyUser?.notificationContent
-        if (text) { emit('text', (output ? '\n\n' : '') + text); output = true }
+        if (text) {
+          emit('progress', {phase: 'streaming', label: '正在生成回复'})
+          emit('text', (output ? '\n\n' : '') + text); output = true
+        }
         if (step.errorMessage) {
           lastError = step.errorMessage.error?.userErrorMessage || step.errorMessage.error?.shortError || 'Antigravity 执行失败'
+          emit('progress', {phase: 'client_error', label: '客户端报错 · ' + String(lastError).slice(0, 120), detail: String(lastError), alert: true})
           emit('log', '::step::' + JSON.stringify({ id: 'ag-err-' + idx, kind: 'info', title: '客户端提示 · ' + String(lastError).slice(0, 160), status: 'error' }))
         }
         if (!step.plannerResponse && !step.errorMessage) {
           const item = buildAgToolStep(step, idx, step.error ? 'error' : 'done')
-          if (item) emit('log', '::step::' + JSON.stringify({ ...item, interaction: null }))
+          if (item) {
+            emit('progress', {phase: 'thinking', label: '正在处理工具结果'})
+            emit('log', '::step::' + JSON.stringify({ ...item, interaction: null }))
+          }
         }
       }
       while (settled.has(offset)) { settled.delete(offset); stepStates.delete(offset); offset++ }

@@ -843,6 +843,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
   let claudeModel=''
   const claudeCwd=()=>{try{return realpathSync(cwd)}catch{return cwd}}
   let claudeThinkSeq=0, claudeThinkId='', claudeThinkBuf='', lastClaudeThinkEmit=0, claudeThinkActive=false, claudeApiRetryActive=false
+  let claudeProgressPhase='', lastClaudeToolArgProgressAt=0
   // Background work (Bash run_in_background, background sub-agents). `claude -p` keeps running after
   // the turn's `result` while these are alive, then starts a follow-up turn when they report back,
   // so the run is only over once a result arrives with nothing left in the background.
@@ -865,10 +866,29 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     const detail=claudeThinkBuf.trim()
     emitStep({id:claudeThinkId,kind:'thought',title:'思考过程',status:'done',detail:detail?detail.slice(-2000):undefined})
   }
+  /**
+   * Publish liveness without rendering a log line. Claude streams reasoning/text/tool-argument
+   * deltas long before a step ends, so these events must refresh the idle timer even when the
+   * user cannot see the partial content. `tool_args` is throttled because partial_json can arrive
+   * many times per second.
+   */
+  function setClaudeProgress(phase, label, extra){
+    const now=Date.now()
+    if(phase==='tool_args' && claudeProgressPhase==='tool_args'){
+      if(now-lastClaudeToolArgProgressAt<400)return
+    } else if(phase!=='tool_args' && claudeProgressPhase===phase){
+      return
+    }
+    if(phase==='tool_args')lastClaudeToolArgProgressAt=now
+    claudeProgressPhase=phase
+    emit('progress',{phase,label,...(extra||{})})
+  }
   function clearClaudeRetry(){
     if(!claudeApiRetryActive)return
     claudeApiRetryActive=false
+    claudeProgressPhase=''
     emitStep({id:'claude-api-retry',kind:'info',title:'API 连接已恢复',status:'done'})
+    emit('progress',{phase:'streaming',label:'API 连接已恢复'})
   }
   if(provider)emitStep({id:'meta-provider',kind:'info',title:'渠道 · '+provider.name,status:'done'})
   function append(s){if(s){output+=s;emit('text',s)}}
@@ -882,6 +902,9 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
       onUsage:usage=>emit('context',usage)
     })
     kimiWire.start()
+    // Kimi's stream-json prints whole assistant messages; until the first line arrives the only
+    // honest status is "request sent, waiting for the model".
+    emit('progress',{phase:'waiting',label:'等待模型返回'})
   }
   if (stepAdapter && (openclaw || grok || hermes || minimax || deepseek)) {
     child.stderr.on('data', data => stepAdapter.onStderrChunk(data))
@@ -894,10 +917,11 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     if(gemini){
       let e; try{e=JSON.parse(line)}catch{if(line.trim())append(line+'\n');return}
       if(e.session_id)emit('session',e.session_id)
-      if(e.type==='message'&&e.role==='assistant'&&e.content)append(e.content)
-      else if(e.content&&typeof e.content==='string'&&e.role==='assistant')append(e.content)
-      if(e.delta?.text)append(e.delta.text)
+      if(e.type==='message'&&e.role==='assistant'&&e.content){emit('progress',{phase:'streaming',label:'正在生成回复'});append(e.content)}
+      else if(e.content&&typeof e.content==='string'&&e.role==='assistant'){emit('progress',{phase:'streaming',label:'正在生成回复'});append(e.content)}
+      if(e.delta?.text){emit('progress',{phase:'streaming',label:'正在生成回复'});append(e.delta.text)}
       if(e.type==='tool_use'){
+        emit('progress',{phase:'tool',label:'正在执行工具'})
         const tid=e.tool_id||e.tool_name||'tool'
         const input=e.parameters??e.input??e.arguments
         const title=summarizeToolTitle(e.tool_name||'调用工具',input)
@@ -906,6 +930,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
         emitStep({id:tid,kind:'tool',title,status:'running',detail:inStr?`输入：\n${inStr.slice(0,800)}`:undefined})
       }
       if(e.type==='tool_result'){
+        emit('progress',{phase:'thinking',label:'正在处理工具结果'})
         const tid=e.tool_id||'tool'
         const prev=toolSteps.get(tid)
         const title=prev?.title||e.tool_name||'工具完成'
@@ -936,7 +961,11 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
         else {
           const sysStep=formatClaudeSystemStep(e)
           if(sysStep){
-            if(sysStep.id==='claude-api-retry')claudeApiRetryActive=sysStep.status==='running'
+            if(sysStep.id==='claude-api-retry'){
+              claudeApiRetryActive=sysStep.status==='running'
+              // An explicit retry/error report is the one case where the UI should raise an alert.
+              emit('progress',{phase:'retry',label:sysStep.title,detail:sysStep.detail||sysStep.title,alert:true})
+            }
             if(claude && e.subtype==='compact_boundary')emit('context',{compacted:true})
             emitStep(sysStep)
           }
@@ -953,6 +982,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
         claudeThinkBuf=typeof block.content_block.thinking==='string'?block.content_block.thinking:''
         claudeThinkActive=true
         lastClaudeThinkEmit=Date.now()
+        setClaudeProgress('thinking','正在推理')
         emitStep({id:claudeThinkId,kind:'thought',title:'思考中',status:'running',detail:claudeThinkBuf?claudeThinkBuf.slice(-2000):undefined})
       }
       if(block?.type==='content_block_start'&&block.content_block?.type==='tool_use'){
@@ -964,6 +994,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
         const title=summarizeToolTitle(name,initInput)
         toolSteps.set(tid,{id:tid,name,inputJson:'',title,inStr})
         if(block.index!=null)blockIndexToToolId.set(block.index,tid)
+        setClaudeProgress('tool_args','正在生成工具参数')
         emitStep({id:tid,kind:'tool',title,status:'running',detail:inStr?`输入：\n${inStr.slice(0,800)}`:undefined})
       }
       if(block?.type==='content_block_delta'){
@@ -974,6 +1005,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
             claudeThinkActive=true
           }
           claudeThinkBuf=(claudeThinkBuf+block.delta.thinking).slice(-3000)
+          setClaudeProgress('thinking','正在推理')
           const now=Date.now()
           if(now-lastClaudeThinkEmit>300){
             lastClaudeThinkEmit=now
@@ -984,9 +1016,12 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
           const tid=blockIndexToToolId.get(block.index)
           const st=tid?toolSteps.get(tid):null
           if(st)st.inputJson=(st.inputJson+block.delta.partial_json).slice(0,4000)
+          // This used to be buffered silently, so long tool-argument generation looked idle.
+          setClaudeProgress('tool_args','正在生成工具参数')
         }
         if(block.delta?.text){
           finishClaudeThink()
+          setClaudeProgress('streaming','正在生成回复')
           append(block.delta.text)
         }
       }
@@ -995,6 +1030,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
           finishClaudeThink()
         }
         if(block.index!=null && blockIndexToToolId.has(block.index)){
+          setClaudeProgress('tool','正在执行工具')
           const tid=blockIndexToToolId.get(block.index)
           const st=tid?toolSteps.get(tid):null
           if(st && st.inputJson){
@@ -1028,6 +1064,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
       }
       if(e.type==='user'&&Array.isArray(e.message?.content)){
         claudeThinkId=''
+        setClaudeProgress('thinking','正在处理工具结果')
         for(const c of e.message.content){
           if(c.type==='tool_result'){
             const tid=c.tool_use_id||'tool-result'
@@ -1163,16 +1200,19 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
       const errMsg=String(p?.error?.message||p?.message||'网络连接异常').trim().slice(0,180)
       const retrying=Boolean(p?.willRetry)
       codexNetRetryActive=retrying
+      const netTitle=retrying?`网络连接重试中 · ${errMsg}`:`连接错误 · ${errMsg}`
+      emit('progress',{phase:'retry',label:netTitle,detail:errMsg,alert:true})
       emitStep({
         id:'codex-net-retry',
         kind:'info',
-        title:retrying?`网络连接重试中 · ${errMsg}`:`连接错误 · ${errMsg}`,
+        title:netTitle,
         status:retrying?'running':'error'
       })
       return
     }
     if(codex && codexNetRetryActive && !isSubThread && (e.method==='item/reasoning/summaryTextDelta'||e.method==='item/reasoning/textDelta'||e.method==='item/agentMessage/delta'||e.method==='item/started'||e.method==='item/completed')){
       codexNetRetryActive=false
+      emit('progress',{phase:'streaming',label:'网络连接已恢复'})
       emitStep({id:'codex-net-retry',kind:'info',title:'网络连接已恢复',status:'done'})
     }
     if(codex && e.method==='thread/tokenUsage/updated' && !isSubThread){
@@ -1188,6 +1228,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
       const now=Date.now()
       if(now-lastThoughtEmit>350){
         lastThoughtEmit=now
+        emit('progress',{phase:'thinking',label:'正在推理'})
         emitStep({id:'reason-'+rid,kind:'thought',title:'思考中',status:'running',detail:next.slice(-1800)})
       }
     }
@@ -1197,6 +1238,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     }
     if(e.method==='item/agentMessage/delta'){
       if(isSubThread)return
+      emit('progress',{phase:'streaming',label:'正在生成回复'})
       if(currentItem!==p.itemId){if(output)append('\n\n');currentItem=p.itemId;deltas=''}
       deltas+=p.delta;append(p.delta)
     }
@@ -1216,6 +1258,9 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
       }
       if(p.item?.type==='imageGeneration'){
         emitStep({id:p.item.id||('imggen-'+Date.now()),kind:'tool',title:subPrefix+'生成图像',status:'running'})
+      }
+      if(p.item?.type==='commandExecution'||p.item?.type==='mcpToolCall'||p.item?.type==='webSearch'||p.item?.type==='imageGeneration'){
+        emit('progress',{phase:'tool',label:subPrefix+'正在执行工具'})
       }
     }
     if(e.method==='item/completed'){
@@ -1249,7 +1294,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
         codexReasonBuf.delete(rid)
         if(summary.trim())emitStep({id:'reason-'+rid,kind:'thought',title:'思考过程',status:'done',detail:summary.trim().slice(-2000)})
       }
-      if(p.item?.type==='commandExecution')emitStep({id:p.item.id,kind:'cmd',title:subPrefix+(p.item.command||'执行命令'),status:p.item.exitCode===0?'done':'error',detail:(p.item.aggregatedOutput||('退出码 '+p.item.exitCode)).slice(-1200)})
+      if(p.item?.type==='commandExecution'){emit('progress',{phase:'thinking',label:'正在处理工具结果'});emitStep({id:p.item.id,kind:'cmd',title:subPrefix+(p.item.command||'执行命令'),status:p.item.exitCode===0?'done':'error',detail:(p.item.aggregatedOutput||('退出码 '+p.item.exitCode)).slice(-1200)})}
       if(p.item?.type==='mcpToolCall'){
         const title=subPrefix+summarizeToolTitle(p.item.tool||p.item.server||'MCP 工具',p.item.arguments)
         const inStr=formatToolInput(p.item.arguments)

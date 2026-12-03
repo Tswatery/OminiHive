@@ -23,6 +23,7 @@ import { generateTitleWithCodex, looksLikeSmartTitle, appendClaudeTitle } from '
 import { distillRoomBoard } from './board-distill.mjs'
 import { formatWorkspaceFactsBlock } from './context-facts.mjs'
 import { IS_MAC, IS_WIN, joinPathEnv } from './platform.mjs'
+import { normalizeRunProgress } from './run-progress.mjs'
 
 app.setName('OminiHive')
 protocol.registerSchemesAsPrivileged([
@@ -69,15 +70,26 @@ function issuePreviewUrl(filePath) {
 
 function allRunning() {
   const map = new Map()
-  for (const j of jobs.values()) map.set(j.room + ':' + j.agent, { room: j.room, agent: j.agent, startedAt: j.startedAt, lastActivityAt: j.lastActivityAt })
+  for (const j of jobs.values()) {
+    map.set(j.room + ':' + j.agent, {
+      room: j.room,
+      agent: j.agent,
+      startedAt: j.startedAt,
+      lastActivityAt: j.lastActivityAt,
+      ...(j.progress ? { progress: j.progress } : {})
+    })
+  }
   for (const j of bgRunning.values()) {
     const k = j.room + ':' + j.agent
     const prev = map.get(k)
+    const useBg = (j.lastActivityAt || 0) >= (prev?.lastActivityAt || 0)
+    const progress = useBg ? (j.progress || prev?.progress) : (prev?.progress || j.progress)
     map.set(k, {
       room: j.room,
       agent: j.agent,
       startedAt: prev?.startedAt || j.startedAt,
-      lastActivityAt: Math.max(prev?.lastActivityAt || 0, j.lastActivityAt || 0) || j.startedAt
+      lastActivityAt: Math.max(prev?.lastActivityAt || 0, j.lastActivityAt || 0) || j.startedAt,
+      ...(progress ? { progress } : {})
     })
   }
   return [...map.values()]
@@ -367,6 +379,23 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
         signal: controller.signal,
         emit(type, value) {
           if (stoppedMsgIds.has(item.id)) return
+          // Native progress (thinking/streaming/tool-args deltas) updates liveness and the last
+          // confirmed phase, but is deliberately not rendered as a log line or step.
+          if (type === 'progress') {
+            const ts = Date.now()
+            const progress = normalizeRunProgress(value, ts)
+            if (progress) {
+              job.lastActivityAt = ts
+              job.progress = progress
+              const bg = bgRunning.get(key)
+              if (bg && bg.msgId === item.id) {
+                bg.lastActivityAt = ts
+                bg.progress = progress
+              }
+              changed()
+            }
+            return
+          }
           if (type !== 'context' && type !== 'title') {
             const ts = Date.now()
             job.lastActivityAt = ts
@@ -394,7 +423,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
             if (value === '执行中') {
               const nowBg = Date.now()
               const prevBg = bgRunning.get(key)
-              bgRunning.set(key, { room, agent: item.agent, msgId: item.id, cascadeId, startedAt: prevBg?.startedAt || job.startedAt || nowBg, lastActivityAt: nowBg })
+              bgRunning.set(key, { room, agent: item.agent, msgId: item.id, cascadeId, startedAt: prevBg?.startedAt || job.startedAt || nowBg, lastActivityAt: nowBg, progress: job.progress })
               store.setStatus(item.id, '执行中')
             } else {
               if (bgRunning.get(key)?.msgId === item.id) bgRunning.delete(key)

@@ -501,9 +501,8 @@ test('approval dock extracts only live waiting interactions and deduplicates key
   assert.equal(items[0].interaction.title, 'Codex 请求执行命令')
 })
 
-test('room search, quick jump ranking, and inline queue editing behave consistently', async () => {
+test('room search and quick jump ranking behave consistently', async () => {
   const { findRoomMessageMatches, filterQuickJumpItems } = await import('../src/searchTools.ts')
-  const { updateItemText } = await import('../src/sendQueue.ts')
 
   const matches = findRoomMessageMatches(
     [
@@ -537,11 +536,6 @@ test('room search, quick jump ranking, and inline queue editing behave consisten
     'oh'
   )
   assert.deepEqual(filtered.map(x => x.roomId), ['r1'])
-
-  let qs = { r1: [{ id: 'q1', room: 'r1', raw: '旧内容', targets: ['Claude'], targetList: ['Claude'], images: [], error: '失败' }] }
-  qs = updateItemText(qs, 'r1', 'q1', '  新内容  ')
-  assert.equal(qs.r1[0].raw, '新内容')
-  assert.equal(qs.r1[0].error, undefined)
 })
 
 test('diffTools parses unified diffs, extracts edited files from steps, and formats compact relative ages', async () => {

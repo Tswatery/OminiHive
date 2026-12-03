@@ -50,27 +50,6 @@ export function removeItem<A extends string>(state: QueueState<A>, room: string,
   return setRoom(state, room, list.filter(x => x.id !== id))
 }
 
-/** Update the text of a queued item in place (clears any previous dispatch error). */
-export function updateItemText<A extends string>(
-  state: QueueState<A>,
-  room: string,
-  id: string,
-  nextRaw: string
-): QueueState<A> {
-  const clean = nextRaw.trim()
-  const list = state[room] || []
-  if (!clean || !list.some(x => x.id === id)) return state
-  return setRoom(
-    state,
-    room,
-    list.map(x => {
-      if (x.id !== id) return x
-      const { error: _err, ...rest } = x
-      return { ...rest, raw: clean } as QueuedMessage<A>
-    })
-  )
-}
-
 /**
  * Room heads that can be sent now: none of their target agents is running in that room,
  * and the room is not already mid-dispatch (`skipRooms`), so each room sends one at a time.

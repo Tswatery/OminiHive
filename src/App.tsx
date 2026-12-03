@@ -29,6 +29,7 @@ import type { ContextUsage, ProviderQuota } from './usageFormat'
 import { ComposerToolbar, type AccessMode } from './ComposerToolbar'
 import { findResumableTargets, resolveComposerButtonMode, shouldStopOnEscape } from './composerAction'
 import { collectPendingInteractions } from './steps'
+import { isRunQuiet, resolveRunStatus, type RunProgress } from './runStatus'
 import { ApprovalDock } from './ApprovalDock'
 import { SelectionQuotePopover } from './SelectionQuotePopover'
 import {
@@ -61,13 +62,9 @@ type Project = { id: string; name: string; dir: string }
 type Room = { id: string; project: string; title: string; title_locked?: number; title_auto?: number; last_time?: number; last_agent?: string }
 type Msg = { id: string; author: string; body: string; log: string; status: string; time: number; duration?: number; attachments?: string; session?: string }
 type ImageDraft = { id: string; name: string; dataUrl: string; isImage: boolean }
-type RunningJob = { room: string; agent: Agent; startedAt?: number; lastActivityAt?: number }
-const STALL_WARN_MS = 3 * 60 * 1000
+type RunningJob = { room: string; agent: Agent; startedAt?: number; lastActivityAt?: number; progress?: RunProgress }
 const FACTS_MIN_INTERVAL_MS = 1500
-const isJobStalled = (j: RunningJob, now: number) => {
-  const ref = j.lastActivityAt || j.startedAt || 0
-  return ref > 0 && now - ref >= STALL_WARN_MS
-}
+const isJobQuiet = (j: RunningJob, now: number) => isRunQuiet(j.lastActivityAt, j.startedAt, now)
 type SessionBinding = { room: string; agent: string; native?: string }
 type Tree = { projects: Project[]; rooms: Room[]; agents: Record<Agent, boolean>; running?: RunningJob[]; sessions?: SessionBinding[] }
 type SkillEntry = { id: string; name: string; description: string; source: string; path: string; kind?: 'slash' | 'skill' }
@@ -153,14 +150,14 @@ const STARTER_PROMPTS = [
 
 
 
-/** Sidebar status: breathing dots for running agents, amber alert dots for stalled ones, solid dots for finished ones. */
+/** Sidebar status: breathing dots for running agents, amber dots when a harness goes quiet, solid dots for finished ones. */
 function AgentStatusDots({ running, stalled = [], done, justDone, scope = '' }: { running: string[]; stalled?: string[]; done: string[]; justDone: string[]; scope?: string }) {
   const runningSet = new Set(running)
   const stalledSet = new Set(stalled)
   const finished = done.filter(a => !runningSet.has(a))
   if (!running.length && !finished.length) return null
   const title = [
-    ...running.map(a => `${agentShort(a)} ${stalledSet.has(a) ? '疑似卡住（长时间无输出）' : '执行中'}`),
+    ...running.map(a => `${agentShort(a)} ${stalledSet.has(a) ? '等待新进展（长时间无新事件）' : '执行中'}`),
     ...finished.map(a => `${agentShort(a)} 已完成`)
   ].join('、')
   return (
@@ -540,30 +537,28 @@ const UserBubble = React.memo(function UserBubble({
   )
 })
 
-function RunningStatusPill({ startTime, lastActivityAt, hasWaiting }: { startTime: number; lastActivityAt?: number; hasWaiting: boolean }) {
+function RunningStatusPill({ startTime, lastActivityAt, hasWaiting, progress }: {
+  startTime: number
+  lastActivityAt?: number
+  hasWaiting: boolean
+  progress?: RunProgress
+}) {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 500)
     return () => clearInterval(id)
   }, [])
-  const totalLabel = formatDuration(now - startTime)
-  const idleMs = lastActivityAt ? Math.max(0, now - lastActivityAt) : 0
-  const stalled = !hasWaiting && idleMs >= STALL_WARN_MS
-  const idleMin = Math.floor(idleMs / 60000)
-  const cls = hasWaiting ? 'waiting' : stalled ? 'stalled' : 'running'
-  const title = stalled
-    ? `总耗时 ${totalLabel}，已连续 ${idleMin} 分钟无新输出，可能因网络超时或代理中断卡住`
-    : undefined
+  const status = resolveRunStatus({ startTime, lastActivityAt, hasWaiting, progress, now })
   return (
-    <span className={'status-pill ' + cls} title={title}>
+    <span className={'status-pill ' + status.kind} title={status.title}>
       <span className="pulse-dot" />
-      {hasWaiting ? `等待确认 · ${totalLabel}` : stalled ? `疑似卡住 · 无响应 ${idleMin}m` : `执行中 · ${totalLabel}`}
+      {status.label}
     </span>
   )
 }
 
 const AgentMessage = React.memo(function AgentMessage({
-  m, roomId, projectDir, isLatest, ctx, lastActivityAt, fallbackSession, onStop, onRetry, onPinToBoard, onPreviewFile, onOpenLightbox, onFileContextMenu
+  m, roomId, projectDir, isLatest, ctx, lastActivityAt, progress, fallbackSession, onStop, onRetry, onPinToBoard, onPreviewFile, onOpenLightbox, onFileContextMenu
 }: {
   m: Msg
   /** the room's current native session for this agent, for replies saved before messages carried one */
@@ -572,6 +567,8 @@ const AgentMessage = React.memo(function AgentMessage({
   ctx?: ContextUsage
   /** last substantive event timestamp while this agent is running */
   lastActivityAt?: number
+  /** last native phase reported by the harness while this agent is running */
+  progress?: RunProgress
   roomId: string
   projectDir?: string
   isLatest?: boolean
@@ -660,7 +657,7 @@ const AgentMessage = React.memo(function AgentMessage({
             <span className="sync-tag">{syncOnlyLabel}</span>
           )}
           {isRunning && (
-            <RunningStatusPill startTime={m.time} lastActivityAt={lastActivityAt} hasWaiting={hasWaiting} />
+            <RunningStatusPill startTime={m.time} lastActivityAt={lastActivityAt} hasWaiting={hasWaiting} progress={progress} />
           )}
           {isFailed && <span className={'status-pill ' + (m.status === '失败' ? 'failed' : 'stopped')}>{m.status}</span>}
           {ctx && agent && <ContextInline usage={ctx} agent={agent} />}
@@ -835,6 +832,8 @@ const AgentMessage = React.memo(function AgentMessage({
   prev.projectDir === next.projectDir &&
   prev.isLatest === next.isLatest &&
   prev.ctx === next.ctx &&
+  prev.lastActivityAt === next.lastActivityAt &&
+  prev.progress === next.progress &&
   prev.fallbackSession === next.fallbackSession &&
   prev.m.session === next.m.session &&
   prev.m.id === next.m.id &&
@@ -1926,23 +1925,46 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     }
   }
 
-  function cancelQueued(roomId: string, itemId: string, restore = false) {
+  /** Pull a queued message back into the main composer so the user can revise it and press Enter. */
+  function restoreQueuedToComposer(roomId: string, itemId: string, opts?: { focus?: boolean; applyTargets?: boolean }) {
     const target = sendQueue.remove(roomId, itemId)
-    if (restore && target) {
-      // Merge into whatever is already being typed instead of silently discarding the queued text.
-      setDrafts(prev => {
-        const cur = prev[roomId] || ''
-        return { ...prev, [roomId]: cur.trim() ? cur.trimEnd() + '\n' + target.raw : target.raw }
-      })
-      if (target.images?.length) {
-        setImages(prev => [...prev, ...target.images.map(img => ({
-          id: Math.random().toString(36).slice(2),
-          name: img.name,
-          dataUrl: img.dataUrl,
-          isImage: img.dataUrl.startsWith('data:image/')
-        }))].slice(0, 8), roomId)
-      }
+    if (!target) return
+    // Merge into whatever is already being typed instead of silently discarding the queued text.
+    setDrafts(prev => {
+      const cur = prev[roomId] || ''
+      return { ...prev, [roomId]: cur.trim() ? cur.trimEnd() + '\n' + target.raw : target.raw }
+    })
+    if (target.images?.length) {
+      setImages(prev => [...prev, ...target.images.map(img => ({
+        id: Math.random().toString(36).slice(2),
+        name: img.name,
+        dataUrl: img.dataUrl,
+        isImage: img.dataUrl.startsWith('data:image/')
+      }))].slice(0, 8), roomId)
     }
+    if (opts?.applyTargets && target.targetList.length) updateTargets(target.targetList, roomId)
+    historyIdxRef.current = -1
+    historyDraftRef.current = ''
+    setMention(null)
+    setSlash(null)
+    if (opts?.focus) {
+      requestAnimationFrame(() => {
+        const el = textarea.current
+        if (!el) return
+        el.focus()
+        const end = el.value.length
+        el.setSelectionRange(end, end)
+      })
+    }
+  }
+
+  function cancelQueued(roomId: string, itemId: string, restore = false) {
+    if (restore) restoreQueuedToComposer(roomId, itemId)
+    else sendQueue.remove(roomId, itemId)
+  }
+
+  function editQueuedInComposer(roomId: string, itemId: string) {
+    restoreQueuedToComposer(roomId, itemId, { focus: true, applyTargets: true })
   }
 
   async function send(overrideText?: string, overrideTarget?: Agent | Agent[] | 'all') {
@@ -2213,7 +2235,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               const projRoomIds = new Set(projRooms.map(r => r.id))
               const projJobs = (tree.running || []).filter(j => projRoomIds.has(j.room))
               const projRunningAgents = [...new Set(projJobs.map(j => j.agent))]
-              const projStalledAgents = [...new Set(projJobs.filter(j => isJobStalled(j, stallNow)).map(j => j.agent))]
+              const projStalledAgents = [...new Set(projJobs.filter(j => isJobQuiet(j, stallNow)).map(j => j.agent))]
               const projDoneAgents = [...new Set(projRooms.flatMap(r => [...(unreadDoneRooms[r.id] || []), ...(justDoneRooms[r.id] || [])]))]
               const projJustDone = [...new Set(projRooms.flatMap(r => justDoneRooms[r.id] || []))]
               return (
@@ -2303,7 +2325,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                                   <TypewriterTitle text={r.title} animate={isAutoTitle(r)} />
                                   <AgentStatusDots
                                     running={roomJobs.map(j => j.agent)}
-                                    stalled={roomJobs.filter(j => isJobStalled(j, stallNow)).map(j => j.agent)}
+                                    stalled={roomJobs.filter(j => isJobQuiet(j, stallNow)).map(j => j.agent)}
                                     done={roomDoneAgents}
                                     justDone={roomJustDone}
                                   />
@@ -2527,6 +2549,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                           isLatest={m.id === lastAgentMsgId}
                           ctx={lastByAgent.get(m.author) === m.id ? ctxUsage[m.author] : undefined}
                           lastActivityAt={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.lastActivityAt : undefined}
+                          progress={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.progress : undefined}
                           onStop={a => void api.stop(room, a)}
                           onRetry={messageHandlers.onRetry}
                           onPinToBoard={messageHandlers.onPinToBoard}
@@ -2590,7 +2613,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                 items={roomQueue}
                 onSendNow={q => void interruptAndSend(q)}
                 onWithdraw={q => cancelQueued(q.room, q.id, true)}
-                onEdit={(q, nextRaw) => sendQueue.updateText(q.room, q.id, nextRaw)}
+                onEdit={q => editQueuedInComposer(q.room, q.id)}
               />
               {images.length > 0 && (
                 <div className="draft-imgs">
@@ -2772,6 +2795,14 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                     if (e.key === 'Backspace' && !input && quotes.length > 0) {
                       e.preventDefault()
                       setQuotes(prev => prev.slice(0, -1))
+                      return
+                    }
+                    // With queued messages, ↑ pulls the newest one into the composer for editing,
+                    // matching the queue pencil action. Fall back to sent-history recall otherwise.
+                    if (e.key === 'ArrowUp' && !input && roomQueue.length > 0 && selStart === 0 && selEnd === 0) {
+                      e.preventDefault()
+                      const queued = roomQueue[roomQueue.length - 1]
+                      if (queued) editQueuedInComposer(queued.room, queued.id)
                       return
                     }
                     if (e.key === 'ArrowUp' && sentHistory.length > 0 && selStart === 0 && selEnd === 0) {

@@ -1014,15 +1014,20 @@ main {
   color: var(--write-color);
 }
 
-.status-pill.stalled {
+.status-pill.quiet {
   background: rgba(234, 88, 12, 0.14);
   color: #c2410c;
 }
 
-.dark .status-pill.stalled,
-[data-theme="dark"] .status-pill.stalled {
+.dark .status-pill.quiet,
+[data-theme="dark"] .status-pill.quiet {
   background: rgba(251, 146, 60, 0.18);
   color: #fb923c;
+}
+
+.status-pill.alert {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .status-pill.failed {
@@ -5993,31 +5998,8 @@ progress.quota-mini-progress::-moz-progress-bar {
   color: var(--text-primary);
 }
 
-/* === Inline Queue Editing === */
-.queue-item.editing {
-  background: var(--bg-elevated);
-  border-color: var(--border-focus);
-}
-
-.queue-item-input {
-  flex: 1;
-  min-width: 0;
-  height: 24px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
-  background: var(--bg-main);
-  color: var(--text-primary);
-  font-size: 12px;
-  outline: none;
-}
-
-.queue-item-input:focus {
-  border-color: var(--accent);
-}
-
-.queue-item-edit,
-.queue-item-save {
+/* === Queued Message Actions === */
+.queue-item-edit {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -6033,20 +6015,6 @@ progress.quota-mini-progress::-moz-progress-bar {
 .queue-item-edit:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
-}
-
-.queue-item-save {
-  background: var(--accent);
-  color: #fff;
-}
-
-.queue-item-save:hover:not(:disabled) {
-  background: var(--accent-hover);
-}
-
-.queue-item-save:disabled {
-  opacity: 0.45;
-  cursor: default;
 }
 
 /* === In-Room Search Bar (Cmd+F) === */

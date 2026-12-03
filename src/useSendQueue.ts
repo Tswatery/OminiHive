@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  appendItem, drainableHeads, prioritizeItem, removeItem, restoreFailed, updateItemText,
+  appendItem, drainableHeads, prioritizeItem, removeItem, restoreFailed,
   type QueuedMessage, type QueueState, type RunningJob
 } from './sendQueue'
 
@@ -60,10 +60,6 @@ export function useSendQueue<A extends string>(
       const target = queuedByRoom[room]?.find(x => x.id === id)
       setQueuedByRoom(prev => removeItem(prev, room, id))
       return target
-    },
-    /** Edit a queued message's text in place without withdrawing it to the composer. */
-    updateText(room: string, id: string, raw: string) {
-      setQueuedByRoom(prev => updateItemText(prev, room, id, raw))
     }
   }
 }
