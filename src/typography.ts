@@ -71,10 +71,18 @@ export function buildSansFontStack(prefs: TypographyPrefs): string {
   return `${latin}, ${cjk}, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif`
 }
 
+export function buildMonoFontStack(prefs: TypographyPrefs): string {
+  const norm = normalizeTypography(prefs)
+  const latin = LATIN_FONT_OPTIONS.find(o => o.id === norm.latinFont)?.stack || LATIN_FONT_OPTIONS[0].stack
+  const cjk = CJK_FONT_OPTIONS.find(o => o.id === norm.cjkFont)?.stack || CJK_FONT_OPTIONS[0].stack
+  return `${latin}, ${cjk}, "SF Mono", Menlo, Monaco, Consolas, monospace`
+}
+
 export function applyTypography(prefs: TypographyPrefs): void {
   if (typeof document === 'undefined') return
   const norm = normalizeTypography(prefs)
   const root = document.documentElement
   root.style.setProperty('--font-sans', buildSansFontStack(norm))
+  root.style.setProperty('--font-mono', buildMonoFontStack(norm))
   root.style.setProperty('--font-size-base', `${norm.fontSize}px`)
 }

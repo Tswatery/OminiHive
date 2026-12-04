@@ -3,7 +3,7 @@
   color-scheme: light;
 
   --font-sans: "Google Sans Code Variable", "Google Sans Code", "Ma Shan Zheng", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
-  --font-mono: "SF Mono", Menlo, Monaco, Consolas, monospace;
+  --font-mono: "Google Sans Code Variable", "Google Sans Code", "Ma Shan Zheng", "SF Mono", Menlo, Monaco, Consolas, monospace;
   --font-size-base: 14px;
 
   /* Surfaces — Atelier Alabaster & Ink */
@@ -145,4 +145,5 @@
 
 .radix-themes {
   --default-font-family: var(--font-sans);
+  --code-font-family: var(--font-mono);
 }

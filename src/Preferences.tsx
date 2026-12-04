@@ -620,7 +620,7 @@ export function Settings({
                     </Select.Root>
                   </div>
                   <div className="typography-field">
-                    <label>英文字体（非代码）</label>
+                    <label>英文字体</label>
                     <Select.Root
                       size="1"
                       value={typography.latinFont}
