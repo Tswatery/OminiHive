@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtempSync,mkdirSync,rmSync,existsSync,readFileSync,statSync,writeFileSync,chmodSync,readdirSync} from 'node:fs'
+import {mkdtempSync,mkdirSync,rmSync,existsSync,readFileSync,realpathSync,statSync,writeFileSync,chmodSync,readdirSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {Store,route,routeTargets} from '../desktop/store.mjs'
@@ -620,6 +620,64 @@ test('项目共识合并旧讨论，跨讨论编辑与注入，删除来源讨�
     assert.deepEqual(s.all('PRAGMA foreign_key_check'), [])
   } finally {
     s.db.close()
+    unlockTree(base)
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('reorderProjects persists sidebar order and room subdir scopes cwd safely', async () => {
+  const { listSubdirs } = await import('../desktop/workspace.mjs')
+  const base = mkdtempSync(path.join(tmpdir(), 'hive-order-subdir-'))
+  const p1Dir = path.join(base, 'Alpha')
+  const p2Dir = path.join(base, 'Beta')
+  const p3Dir = path.join(base, 'Gamma')
+  const ggaDir = path.join(p1Dir, 'GGA')
+  const nestedDir = path.join(ggaDir, 'models')
+  mkdirSync(nestedDir, { recursive: true })
+  mkdirSync(path.join(p1Dir, '.git'), { recursive: true })
+  mkdirSync(path.join(p1Dir, 'node_modules'), { recursive: true })
+  mkdirSync(p2Dir, { recursive: true })
+  mkdirSync(p3Dir, { recursive: true })
+  const dbPath = path.join(base, 'hive.sqlite')
+  let store = new Store(dbPath)
+  try {
+    const p1 = store.project(p1Dir)
+    const p2 = store.project(p2Dir)
+    const p3 = store.project(p3Dir)
+    assert.deepEqual(store.tree().projects.map(p => p.id), [p1, p2, p3])
+
+    store.reorderProjects([p3, p1])
+    assert.deepEqual(store.tree().projects.map(p => p.id), [p3, p1, p2])
+
+    // Reopen DB to verify persistence
+    store.db.close()
+    store = new Store(dbPath)
+    assert.deepEqual(store.tree().projects.map(p => p.id), [p3, p1, p2])
+
+    // Subdir discovery ignores hidden and node_modules directories
+    assert.deepEqual(listSubdirs(p1Dir), ['GGA', 'GGA/models'])
+
+    const rid = store.tree().rooms.find(r => r.project === p1).id
+    assert.equal(store.setRoomSubdir(rid, 'GGA'), 'GGA')
+    assert.equal(store.tree().rooms.find(r => r.id === rid).subdir, 'GGA')
+    assert.equal(store.roomDir(rid), realpathSync(ggaDir))
+
+    // Agent run uses the selected subdir as cwd
+    const runs = store.startBatch(rid, '@Codex 检查特征工程', ['Codex'])
+    assert.equal(runs[0].cwd, realpathSync(ggaDir))
+    store.finish(runs[0].id, '已停止')
+    const resumed = store.startResume(rid, ['Codex'])
+    assert.equal(resumed[0].cwd, realpathSync(ggaDir))
+
+    // Rejects path traversal and missing directories
+    assert.throws(() => store.setRoomSubdir(rid, '../Beta'))
+    assert.throws(() => store.setRoomSubdir(rid, 'does-not-exist'))
+
+    // Reset back to project root
+    assert.equal(store.setRoomSubdir(rid, ''), '')
+    assert.equal(store.roomDir(rid), realpathSync(p1Dir))
+  } finally {
+    store.db.close()
     unlockTree(base)
     rmSync(base, { recursive: true, force: true })
   }

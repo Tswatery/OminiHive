@@ -83,15 +83,37 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist-assets
           merge-multiple: true
+      - name: Build release notes from commits
+        id: notes
+        run: |
+          CUR_TAG="v${{ needs.build-macos.outputs.version }}"
+          PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${CUR_TAG}$" | head -n 1 || true)
+          if [ -n "$PREV_TAG" ]; then
+            ITEMS=$(git log --no-merges --pretty=format:"- %s" "${PREV_TAG}..HEAD" | grep -vE '^- chore\(release\):' || true)
+          else
+            ITEMS=$(git log --no-merges -n 10 --pretty=format:"- %s" | grep -vE '^- chore\(release\):' || true)
+          fi
+          {
+            echo "### 本次更新"
+            if [ -n "$ITEMS" ]; then
+              echo "$ITEMS"
+            else
+              echo "- 常规体验优化与问题修复"
+            fi
+          } > release-notes.md
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.build-macos.outputs.version }}
           name: OminiHive v${{ needs.build-macos.outputs.version }}
+          body_path: release-notes.md
           files: dist-assets/*.zip
           generate_release_notes: true

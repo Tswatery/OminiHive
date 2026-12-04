@@ -17,7 +17,8 @@ import { execute, availability, respondAgentInteraction, killAllAgentProcesses, 
 import { respondDesktopInteraction, focusDesktopApp, cancelDesktopBackground, ensureDesktopProject, readDesktopTitle, setDesktopTitle, readDesktopContext } from './antigravity-desktop.mjs'
 import { initClients, inventory, updates, upgrade, isUpgrading, binary, dirs } from './clients.mjs'
 import { ccSwitchSummary } from './ccswitch.mjs'
-import { listFiles, previewFile, listAgentSkills, resolveLocalFilePath, getGitStatus, getFileDiff, opensAsProgram } from './workspace.mjs'
+import { listFiles, listSubdirs, previewFile, listAgentSkills, resolveLocalFilePath, getGitStatus, getFileDiff, opensAsProgram } from './workspace.mjs'
+import { checkAppUpdate } from './app-update.mjs'
 import { syncRoomExternal, listCodexSessions, listExternalSessions, loadExternalSessionTurns, findClaudeTranscript } from './sync.mjs'
 import { generateTitleWithCodex, looksLikeSmartTitle, appendClaudeTitle } from './auto-title.mjs'
 import { distillRoomBoard } from './board-distill.mjs'
@@ -582,6 +583,19 @@ else app.whenReady().then(async () => {
     if (proj?.dir) syncExternalProjects(proj.dir, proj.name)
     changed()
   })
+  handle('reorderProjects', ids => {
+    store.reorderProjects(ids)
+    changed()
+  })
+  handle('listSubdirs', projectId => {
+    const proj = store.get('SELECT dir FROM projects WHERE id=?', projectId)
+    return proj?.dir ? listSubdirs(proj.dir) : []
+  })
+  handle('setRoomSubdir', (roomId, subdir) => {
+    const next = store.setRoomSubdir(roomId, subdir)
+    changed()
+    return next
+  })
   handle('renameRoom', (id, title) => {
     store.renameRoom(id, title)
     changed()
@@ -643,16 +657,16 @@ else app.whenReady().then(async () => {
     return getProxyStatus(agentEnv())
   })
   handle('files', (roomId, relDir = '') => {
-    const row = store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId)
-    return row ? listFiles(row.dir, relDir) : []
+    const dir = store.roomDir(roomId)
+    return dir ? listFiles(dir, relDir) : []
   })
   handle('gitStatus', roomId => {
-    const row = store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId)
-    return row ? getGitStatus(row.dir) : { isRepo: false, branch: '', files: {}, dirs: {}, changes: [] }
+    const dir = store.roomDir(roomId)
+    return dir ? getGitStatus(dir) : { isRepo: false, branch: '', files: {}, dirs: {}, changes: [] }
   })
   handle('fileDiff', (roomId, filePath) => {
-    const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
-    return row ? getFileDiff(row.dir, filePath) : { hasDiff: false, isUntracked: false, rawDiff: '' }
+    const dir = roomId ? store.roomDir(roomId) : ''
+    return dir ? getFileDiff(dir, filePath) : { hasDiff: false, isUntracked: false, rawDiff: '' }
   })
   handle('boardGet', roomId => store.getBoard(String(roomId || '')))
   handle('boardSetEnabled', (roomId, enabled) => {
@@ -703,8 +717,8 @@ else app.whenReady().then(async () => {
   })
   handle('roomFacts', roomId => store.getRoomFactsAsync(String(roomId || '')))
   handle('previewFile', async (roomId, filePath) => {
-    const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
-    const res = await previewFile(row?.dir || '', filePath)
+    const dir = roomId ? store.roomDir(roomId) : ''
+    const res = await previewFile(dir, filePath)
     if (res && res.kind === 'pdf' && res.pdfFilePath) {
       const { pdfFilePath, ...rest } = res
       return { ...rest, dataUrl: issuePreviewUrl(pdfFilePath) }
@@ -712,10 +726,15 @@ else app.whenReady().then(async () => {
     return res
   })
   handle('agentSkills', roomId => {
-    const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
-    return listAgentSkills(row?.dir || '')
+    const dir = roomId ? store.roomDir(roomId) : ''
+    return listAgentSkills(dir)
   })
   handle('updates', updates)
+  handle('appVersion', () => app.getVersion())
+  handle('checkAppUpdate', () => checkAppUpdate({
+    currentVersion: app.getVersion(),
+    fetchImpl: (url, opts) => net.fetch(url, opts)
+  }))
   handle('upgrade', async agent => {
     if ([...jobs.values()].some(job => job.agent === agent)) throw Error('请等待 ' + agent + ' 当前任务结束后再更新')
     await upgrade(agent, row => { if (win && !win.isDestroyed()) win.webContents.send('upgrade-state', row) })
@@ -748,8 +767,8 @@ else app.whenReady().then(async () => {
     await shell.openExternal(parsed.href)
   })
   handle('openPath', async (targetPath, roomId) => {
-    const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
-    const resolved = resolveLocalFilePath(row?.dir || '', targetPath)
+    const dir = roomId ? store.roomDir(roomId) : ''
+    const resolved = resolveLocalFilePath(dir, targetPath)
     if (!resolved || !existsSync(resolved)) return false
     // A click on a link in agent output must never launch an app or script; reveal it instead.
     if (opensAsProgram(resolved)) { shell.showItemInFolder(resolved); return true }
@@ -758,13 +777,13 @@ else app.whenReady().then(async () => {
     return true
   })
   handle('resolvePath', (targetPath, roomId) => {
-    const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
-    const resolved = resolveLocalFilePath(row?.dir || '', targetPath)
+    const dir = roomId ? store.roomDir(roomId) : ''
+    const resolved = resolveLocalFilePath(dir, targetPath)
     return resolved && existsSync(resolved) ? resolved : ''
   })
   handle('revealPath', (targetPath, roomId) => {
-    const row = roomId ? store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId) : null
-    const resolved = resolveLocalFilePath(row?.dir || '', targetPath)
+    const dir = roomId ? store.roomDir(roomId) : ''
+    const resolved = resolveLocalFilePath(dir, targetPath)
     if (!resolved || !existsSync(resolved)) return false
     shell.showItemInFolder(resolved)
     return true

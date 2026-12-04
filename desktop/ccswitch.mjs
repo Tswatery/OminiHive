@@ -144,7 +144,7 @@ export function ccSwitchSummary() {
     let prompts = []
     try {
       prompts = db.prepare('SELECT id, app_type, name, description, content, enabled FROM prompts WHERE enabled=1 ORDER BY rowid DESC').all()
-        .map(p => ({ id: p.id, appType: p.app_type, name: p.name, description: p.description || '', content: p.content }))
+        .map(p => ({ id: p.id, appType: p.app_type, agent: APP_TO_AGENT[p.app_type] || '', name: p.name, description: p.description || '', content: p.content }))
     } catch {}
 
     let mcps = []

@@ -383,7 +383,7 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
   const readClaude = deps.readClaudeTitle || readClaudeTitle
 
   const projectRow = store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId)
-  const cwd = projectRow?.dir || ''
+  const cwd = store.roomDir?.(roomId) || projectRow?.dir || ''
 
   const existing = store.messages(roomId)
   const firstUserBody = existing.find(m => m.author === '我')?.body || ''

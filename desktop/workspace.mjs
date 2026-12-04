@@ -140,6 +140,40 @@ export function listFiles(rootDir, relDir = '') {
   return out.sort((a, b) => (a.isDir === b.isDir ? a.name.localeCompare(b.name, 'zh-CN') : a.isDir ? -1 : 1))
 }
 
+/** Lists subdirectories under `rootDir` (up to `maxDepth` levels) as POSIX-style relative paths. */
+export function listSubdirs(rootDir, maxDepth = 2, maxCount = 200) {
+  if (!rootDir) return []
+  let root
+  try { root = realpathSync(rootDir) } catch { return [] }
+  if (!existsSync(root) || !statSync(root).isDirectory()) return []
+  const out = []
+  const walk = (dir, depth) => {
+    if (depth > maxDepth || out.length >= maxCount) return
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    const dirs = []
+    for (const ent of entries) {
+      if (ent.name.startsWith('.') || IGNORE_NAMES.has(ent.name)) continue
+      const full = path.join(dir, ent.name)
+      let isDir = ent.isDirectory()
+      if (!isDir && ent.isSymbolicLink?.()) {
+        try { isDir = statSync(full).isDirectory() } catch { isDir = false }
+      }
+      if (isDir) dirs.push({ name: ent.name, full })
+    }
+    dirs.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+    for (const item of dirs) {
+      if (out.length >= maxCount) break
+      const rel = path.relative(root, item.full).split(path.sep).join('/')
+      if (!rel || rel.startsWith('..')) continue
+      out.push(rel)
+      if (depth < maxDepth) walk(item.full, depth + 1)
+    }
+  }
+  walk(root, 1)
+  return out
+}
+
 async function convertOfficeToPdf(resolved, st) {
   const soffice = findSoffice()
   if (!soffice) return ''
@@ -534,8 +568,13 @@ export function listAgentSkills(projectDir = '') {
     Antigravity: dedupSkills([
       ANTIGRAVITY_BUILTIN_SLASH_COMMANDS,
       proj ? scanSkillsDir(path.join(proj, '.agent', 'skills'), '项目') : [],
+      // Antigravity's desktop/IDE reads the shared Gemini config skills (the paper skills live here).
+      scanSkillsDir(path.join(home, '.gemini', 'config', 'skills'), 'Antigravity 配置'),
+      scanSkillsDir(path.join(home, '.gemini', 'skills'), 'Gemini 配置'),
       scanSkillsDir(path.join(home, '.gemini', 'antigravity', 'skills'), 'Antigravity'),
       scanSkillsDir(path.join(home, '.gemini', 'antigravity', 'builtin', 'skills'), '内置'),
+      scanSkillsDir(path.join(home, '.gemini', 'antigravity-cli', 'skills'), 'Antigravity CLI'),
+      scanSkillsDir(path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'), '内置'),
       scanAntigravityPlugins()
     ]),
     Gemini: dedupSkills([

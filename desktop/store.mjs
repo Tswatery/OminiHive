@@ -229,6 +229,9 @@ export class Store {
     try { this.db.exec('ALTER TABLE rooms ADD COLUMN title_locked INTEGER DEFAULT 0') } catch {}
     // 0 = derived from the first message, 1 = synced from a native client, 2 = AI-generated summary.
     try { this.db.exec('ALTER TABLE rooms ADD COLUMN title_auto INTEGER DEFAULT 0') } catch {}
+    try { this.db.exec("ALTER TABLE rooms ADD COLUMN subdir TEXT DEFAULT ''") } catch {}
+    try { this.db.exec('ALTER TABLE projects ADD COLUMN sort_order INTEGER DEFAULT 0') } catch {}
+    try { this.db.exec('UPDATE projects SET sort_order=rowid WHERE COALESCE(sort_order,0)=0') } catch {}
     if (this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_boards'")) this._migrateRoomBoards()
   }
 
@@ -281,9 +284,37 @@ export class Store {
     const old = this.get('SELECT id FROM projects WHERE dir=?', dir)
     if (old) return old.id
     const id = randomUUID()
-    this.run('INSERT INTO projects VALUES(?,?,?)', id, dir, path.basename(dir))
+    const nextOrder = (Number(this.get('SELECT COALESCE(MAX(sort_order), 0) AS m FROM projects')?.m) || 0) + 1
+    this.run('INSERT INTO projects(id,dir,name,sort_order) VALUES(?,?,?,?)', id, dir, path.basename(dir), nextOrder)
     this.room(id)
     return id
+  }
+
+  reorderProjects(ids = []) {
+    if (!Array.isArray(ids) || !ids.length) return
+    const existing = this.all('SELECT id FROM projects ORDER BY COALESCE(sort_order,0) ASC, rowid ASC').map(r => r.id)
+    const existingSet = new Set(existing)
+    const ordered = []
+    const seen = new Set()
+    for (const raw of ids) {
+      const id = String(raw || '')
+      if (existingSet.has(id) && !seen.has(id)) {
+        seen.add(id)
+        ordered.push(id)
+      }
+    }
+    for (const id of existing) {
+      if (!seen.has(id)) ordered.push(id)
+    }
+    this.db.exec('BEGIN')
+    try {
+      const stmt = this.db.prepare('UPDATE projects SET sort_order=? WHERE id=?')
+      ordered.forEach((id, idx) => stmt.run(idx + 1, id))
+      this.db.exec('COMMIT')
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
   }
 
   room(project) {
@@ -307,6 +338,42 @@ export class Store {
     const clean = String(title || '').trim().slice(0, 60)
     if (!clean) throw Error('讨论标题不能为空')
     this.run('UPDATE rooms SET title=?, title_locked=1 WHERE id=?', clean, id)
+  }
+
+  setRoomSubdir(id, rawSubdir = '') {
+    const row = this.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', id)
+    if (!row?.dir) throw Error('未找到对应讨论')
+    const raw = String(rawSubdir || '').trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    if (!raw || raw === '.') {
+      this.run("UPDATE rooms SET subdir='' WHERE id=?", id)
+      return ''
+    }
+    const root = realpathSync(row.dir)
+    const target = path.resolve(root, raw)
+    if (!existsSync(target) || !statSync(target).isDirectory()) throw Error('所选子目录不存在')
+    const realTarget = realpathSync(target)
+    const rel = path.relative(root, realTarget)
+    if (rel.startsWith('..') || path.isAbsolute(rel)) throw Error('只能选择当前项目下的子文件夹')
+    const norm = rel ? rel.split(path.sep).join('/') : ''
+    this.run('UPDATE rooms SET subdir=? WHERE id=?', norm, id)
+    return norm
+  }
+
+  roomDir(id) {
+    const row = this.get("SELECT p.dir, COALESCE(r.subdir, '') AS subdir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?", id)
+    if (!row?.dir) return ''
+    const sub = String(row.subdir || '').trim()
+    if (!sub) return row.dir
+    const target = path.resolve(row.dir, sub)
+    try {
+      const root = realpathSync(row.dir)
+      const realTarget = realpathSync(target)
+      const rel = path.relative(root, realTarget)
+      if (!rel.startsWith('..') && !path.isAbsolute(rel) && statSync(realTarget).isDirectory()) {
+        return realTarget
+      }
+    } catch {}
+    return row.dir
   }
 
   autoTitleRoom(id, title, source = 1) {
@@ -370,7 +437,7 @@ export class Store {
 
   tree() {
     return {
-      projects: this.all('SELECT * FROM projects ORDER BY rowid'),
+      projects: this.all('SELECT * FROM projects ORDER BY COALESCE(sort_order, 0) ASC, rowid ASC'),
       rooms: this.all(`
         SELECT r.*,
                (SELECT MAX(m.time) FROM messages m WHERE m.room = r.id) AS last_time,
@@ -569,13 +636,13 @@ export class Store {
   }
 
   _roomFactsInput(room) {
-    const project = this.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
-    if (!project?.dir) return null
+    const dir = this.roomDir(room)
+    if (!dir) return null
     const recent = this.all(
       "SELECT id, author, log FROM messages WHERE room=? AND author!='我' AND status!='执行中' ORDER BY rowid DESC LIMIT 12",
       room
     ).reverse()
-    return { dir: project.dir, recent }
+    return { dir, recent }
   }
 
   getRoomFacts(room) {
@@ -828,6 +895,7 @@ export class Store {
     const task = parsed.task
     const project = this.get('SELECT p.dir, p.name FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
     if (!project || canonical(project.dir) !== project.dir) throw Error('项目目录已变化，请重新选择')
+    const workDir = this.roomDir(room) || project.dir
     const hasMention = new RegExp(`(?:^|\\s)@(?:${AGENT_PATTERN}|all)(?=\\s|$|[，。,.!?！？])`, 'i').test(text)
     const prefix = parsed.isAll ? '@all' : '@' + agents.join(' @')
     const displayText = hasMention ? text.trim() : prefix + ' ' + task
@@ -838,7 +906,7 @@ export class Store {
     const board = this.getBoard(room)
     const archiveMap = syncRoomArchive(project.dir, room, this.messages(room), board)
     const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
-    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: project.dir, board }
+    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: workDir, board }
 
     const agentPrompts = new Map()
     for (const agent of agents) {
@@ -877,7 +945,7 @@ export class Store {
           id,
           agent,
           session,
-          cwd: project.dir,
+          cwd: workDir,
           projectName: project.name,
           prompt,
           historyPrompt,
@@ -905,6 +973,7 @@ export class Store {
     if (!agents.length) throw Error('未指定可继续的 Agent')
     const project = this.get('SELECT p.dir, p.name FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
     if (!project || canonical(project.dir) !== project.dir) throw Error('项目目录已变化，请重新选择')
+    const workDir = this.roomDir(room) || project.dir
 
     const now = Date.now()
     const runs = []
@@ -912,7 +981,7 @@ export class Store {
     const board = this.getBoard(room)
     const archiveMap = syncRoomArchive(project.dir, room, allMessages, board)
     const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
-    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: project.dir, board }
+    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: workDir, board }
 
     const lastUserRow = this.get("SELECT rowid, body FROM messages WHERE room=? AND author='我' ORDER BY rowid DESC LIMIT 1", room)
     const fallbackTask = extractTaskFromUserBody(lastUserRow?.body || '') || SILENT_RESUME_PROMPT
@@ -952,7 +1021,7 @@ export class Store {
           id,
           agent,
           session,
-          cwd: project.dir,
+          cwd: workDir,
           projectName: project.name,
           prompt,
           historyPrompt,

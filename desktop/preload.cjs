@@ -1,9 +1,9 @@
 const { contextBridge, ipcRenderer } = require('electron')
 const api = {}
 for (const key of [
-  'tree', 'messages', 'messagesDelta', 'syncRoom', 'add', 'room', 'renameProject', 'renameRoom', 'externalSessions', 'searchCodexSessions', 'importSharedChat', 'importSession',
+  'tree', 'messages', 'messagesDelta', 'syncRoom', 'add', 'room', 'renameProject', 'reorderProjects', 'listSubdirs', 'setRoomSubdir', 'renameRoom', 'externalSessions', 'searchCodexSessions', 'importSharedChat', 'importSession',
   'send', 'resume', 'stop', 'remove',
-  'cachedModels', 'models', 'clients', 'ccSwitch', 'updates', 'upgrade', 'openExternal', 'openPath', 'revealPath', 'resolvePath', 'copyImage', 'copyText',
+  'cachedModels', 'models', 'clients', 'ccSwitch', 'updates', 'upgrade', 'appVersion', 'checkAppUpdate', 'openExternal', 'openPath', 'revealPath', 'resolvePath', 'copyImage', 'copyText',
   'volcQuota', 'volcLogin', 'agentQuota', 'agentQuotaCached', 'contextUsage', 'files', 'gitStatus', 'fileDiff', 'previewFile', 'agentSkills',
   'boardGet', 'boardSetEnabled', 'boardAddItem', 'boardUpdateItem', 'boardRemoveItem', 'boardDistill', 'roomFacts',
   'respondInteraction', 'focusAntigravity', 'setTheme', 'getProxyConfig', 'setProxyConfig'

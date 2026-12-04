@@ -54,12 +54,13 @@ import { useAgentPrefs, resolveConfiguredModel, type AgentPrefs } from './useAge
 import { useSendQueue, type QueuedMessage } from './useSendQueue'
 import { SendQueueBar } from './SendQueueBar'
 import { TypewriterTitle, isAutoTitle } from './TypewriterTitle'
+import { UpdateModal, type AppUpdateInfo } from './UpdateModal'
 import './tokens.css'
 import './style.css'
 import { writeClipboardText } from './clipboard'
 
-type Project = { id: string; name: string; dir: string }
-type Room = { id: string; project: string; title: string; title_locked?: number; title_auto?: number; last_time?: number; last_agent?: string }
+type Project = { id: string; name: string; dir: string; sort_order?: number }
+type Room = { id: string; project: string; title: string; subdir?: string; title_locked?: number; title_auto?: number; last_time?: number; last_agent?: string }
 type Msg = { id: string; author: string; body: string; log: string; status: string; time: number; duration?: number; attachments?: string; session?: string }
 type ImageDraft = { id: string; name: string; dataUrl: string; isImage: boolean }
 type RunningJob = { room: string; agent: Agent; startedAt?: number; lastActivityAt?: number; progress?: RunProgress }
@@ -78,6 +79,9 @@ declare global {
       add(): Promise<string | null>
       room(id: string): Promise<string>
       renameProject(id: string, name: string): Promise<void>
+      reorderProjects(ids: string[]): Promise<void>
+      listSubdirs(projectId: string): Promise<string[]>
+      setRoomSubdir(roomId: string, subdir: string): Promise<string>
       renameRoom(id: string, title: string): Promise<void>
       externalSessions(projectId: string): Promise<ExternalSessionItem[]>
       searchCodexSessions(projectId: string, query: string): Promise<ExternalSessionItem[]>
@@ -104,6 +108,8 @@ declare global {
       agentSkills(roomId?: string): Promise<Record<Agent, SkillEntry[]>>
       updates(): Promise<ClientInfo[]>
       upgrade(agent: string): Promise<void>
+      appVersion(): Promise<string>
+      checkAppUpdate(): Promise<AppUpdateInfo>
       onUpgrade(fn: (row: ClientInfo) => void): () => void
       cachedModels(agent: Agent): Promise<{ list: ModelOption[]; reference: boolean }>
       models(agent: Agent): Promise<ModelOption[]>
@@ -911,6 +917,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [roomMembersMap, setRoomMembersMap] = useState<Record<string, Agent[]>>(() => loadJson('ominihive:room-members', {}))
   const [membersOpen, setMembersOpen] = useState(false)
   const [syncing, setSyncing] = useState(false)
+  const [appVersion, setAppVersion] = useState('')
+  const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null)
+  const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findIdx, setFindIdx] = useState(0)
@@ -994,12 +1004,15 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [editTitle, setEditTitle] = useState('')
   const [editingProject, setEditingProject] = useState('')
   const [editProjectName, setEditProjectName] = useState('')
+  const renameCancelRef = useRef(false)
+  const [draggingProject, setDraggingProject] = useState('')
+  const [dropProject, setDropProject] = useState<{ id: string; pos: 'before' | 'after' } | null>(null)
 
   useEffect(() => {
     if (!editingProject && !editingRoom) return
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null
-      if (target?.closest('.rename-input')) return
+      if (target?.closest('.rename-box')) return
       const active = document.activeElement as HTMLElement | null
       if (active?.classList.contains('rename-input')) active.blur()
       else {
@@ -1184,9 +1197,52 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   useEffect(() => {
     let alive = true
+    void api.appVersion?.().then(v => { if (alive && v) setAppVersion(v) }).catch(() => {})
+    const timer = window.setTimeout(() => {
+      if (!alive || !api.checkAppUpdate) return
+      void api.checkAppUpdate().then(info => {
+        if (!alive || !info) return
+        if (info.currentVersion) setAppVersion(info.currentVersion)
+        setAppUpdate(info)
+        if (info.hasUpdate) {
+          const skipped = localStorage.getItem('ominihive:skipped-version') || ''
+          if (skipped !== info.latestVersion) setUpdateModalOpen(true)
+        }
+      }).catch(() => {})
+    }, 2800)
+    return () => { alive = false; clearTimeout(timer) }
+  }, [])
+
+  async function handleCheckAppUpdate(manual = true) {
+    if (checkingUpdate || !api.checkAppUpdate) return
+    setCheckingUpdate(true)
+    try {
+      const info = await api.checkAppUpdate()
+      if (info.currentVersion) setAppVersion(info.currentVersion)
+      setAppUpdate(info)
+      if (info.hasUpdate) {
+        setUpdateModalOpen(true)
+      } else if (manual) {
+        showToast(`当前已是最新版本（v${info.currentVersion}）`)
+      }
+    } catch (e) {
+      if (manual) showToast(cleanError(e), 'error')
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
+  function handleSkipUpdateVersion(ver: string) {
+    if (ver) localStorage.setItem('ominihive:skipped-version', ver)
+    setUpdateModalOpen(false)
+    showToast(`已跳过 v${ver}，有更新版本时会再次提醒`)
+  }
+
+  useEffect(() => {
+    let alive = true
     void api.agentSkills(room).then(res => { if (alive) setAgentSkills(res) }).catch(() => {})
     return () => { alive = false }
-  }, [room, project?.id])
+  }, [room, project?.id, current?.subdir])
 
   // A preview or lightbox belongs to the room it was opened in; relative links would
   // otherwise resolve against the next room's project.
@@ -1333,6 +1389,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const effort = activeModel?.efforts?.includes(efforts[effortKey]) ? efforts[effortKey] : ''
 
   const ownSkills = agentSkills[agent] || []
+  // CC Switch presets are per-app in the database. Showing every app's prompts/skills in the
+  // current agent's menu (for example Codex imports under Antigravity) is noise, not a preset.
+  const ccPrompts = (ccSwitch?.prompts || []).filter(p => !p.agent || p.agent === agent)
+  const ccSkills = (ccSwitch?.skills || []).filter(s => s.agents.includes(agent))
   const slashQuery = slash?.query || ''
   const slashOptions = [
     ...ownSkills.map(s => ({
@@ -1345,7 +1405,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         ? `/${s.name} `
         : (agent === 'Antigravity' ? `请加载并使用技能 ${s.name}：\n` : `$${s.name} `)
     })),
-    ...(ccSwitch?.prompts || []).map(p => ({
+    ...ccPrompts.map(p => ({
       id: 'p:' + p.id,
       title: p.name,
       searchTitle: p.name,
@@ -1353,7 +1413,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       desc: 'CC Switch · ' + p.appType + (p.description ? ' · ' + p.description : ''),
       text: p.content
     })),
-    ...(ccSwitch?.skills || []).map(s => ({
+    ...ccSkills.map(s => ({
       id: 's:' + s.id,
       title: 'Skill: ' + s.name,
       searchTitle: s.name,
@@ -1548,11 +1608,49 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   }
 
   async function commitRenameProject(id: string) {
+    if (renameCancelRef.current) { renameCancelRef.current = false; return }
     const name = editProjectName.trim()
     setEditingProject('')
     if (!name) return
     try { await api.renameProject(id, name) }
     catch (e) { setError(cleanError(e)) }
+  }
+
+  function cancelRenameProject() {
+    renameCancelRef.current = true
+    setEditingProject('')
+  }
+
+  async function reorderProjectList(dragId: string, targetId: string, pos: 'before' | 'after') {
+    if (!dragId || !targetId || dragId === targetId || !tree?.projects?.length) return
+    const list = [...tree.projects]
+    const fromIdx = list.findIndex(p => p.id === dragId)
+    if (fromIdx < 0) return
+    const [moved] = list.splice(fromIdx, 1)
+    let toIdx = list.findIndex(p => p.id === targetId)
+    if (toIdx < 0) return
+    if (pos === 'after') toIdx += 1
+    list.splice(toIdx, 0, moved)
+    const nextIds = list.map(p => p.id)
+    setTree(old => old ? { ...old, projects: list } : old)
+    try { await api.reorderProjects(nextIds) }
+    catch (e) { setError(cleanError(e)) }
+  }
+
+  async function selectRoomSubdir(nextSubdir: string) {
+    if (!room) return
+    try {
+      const saved = await api.setRoomSubdir(room, nextSubdir)
+      setTree(old => old ? {
+        ...old,
+        rooms: old.rooms.map(r => r.id === room ? { ...r, subdir: saved } : r)
+      } : old)
+      const hasSession = Boolean(tree?.sessions?.some(s => s.room === room))
+      const label = saved ? `子文件夹 ${saved}` : '项目根目录'
+      showToast(hasSession ? `工作目录已切换至${label}（若需切换已有会话上下文，请重置会话）` : `工作目录已切换至${label}`)
+    } catch (e) {
+      showToast(cleanError(e), 'error')
+    }
   }
 
   async function renameRoom(id: string, rawTitle: string) {
@@ -1564,8 +1662,14 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   /** Sidebar inline rename of a discussion. */
   async function commitRename(id: string) {
+    if (renameCancelRef.current) { renameCancelRef.current = false; return }
     setEditingRoom('')
     await renameRoom(id, editTitle)
+  }
+
+  function cancelRenameRoom() {
+    renameCancelRef.current = true
+    setEditingRoom('')
   }
 
   async function remove(kind: 'project' | 'room', id: string) {
@@ -1795,6 +1899,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     return null
   }
 
+  function unconfiguredMessage(a: Agent): string {
+    return tree && !tree.agents[a]
+      ? `${a} 尚未安装 CLI，不可用`
+      : `${a} 尚未配置可用模型，请先完成配置后再使用`
+  }
+
   async function addImageFiles(files: FileList | File[]) {
     const targetRoom = room
     if (!targetRoom) return
@@ -1839,6 +1949,19 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     }
   }
 
+  function restoreSentDraft(payload: { room: string; raw: string; images: { name: string; dataUrl: string }[] }) {
+    // Never overwrite something the user typed while the request was in flight.
+    setDrafts(prev => (prev[payload.room] ? prev : { ...prev, [payload.room]: payload.raw }))
+    if (payload.images.length) {
+      setImages(prev => prev.length ? prev : payload.images.map(img => ({
+        id: Math.random().toString(36).slice(2),
+        name: img.name,
+        dataUrl: img.dataUrl,
+        isImage: img.dataUrl.startsWith('data:image/')
+      })), payload.room)
+    }
+  }
+
   async function dispatchPayload(payload: {
     room: string
     raw: string
@@ -1849,10 +1972,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   }) {
     const unconfigured = findUnconfiguredAgent(payload.targetList)
     if (unconfigured) {
-      const msg = tree && !tree.agents[unconfigured]
-        ? `${unconfigured} 尚未安装 CLI，不可用`
-        : `${unconfigured} 尚未配置可用模型，请先完成配置后再使用`
+      const msg = unconfiguredMessage(unconfigured)
       setError(msg)
+      // A direct send clears the composer before this check; put the text back instead of
+      // making a long prompt disappear just because the model is not configured yet.
+      if (payload.restoreOnFail) restoreSentDraft(payload)
       return msg
     }
     setError('')
@@ -1876,17 +2000,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     } catch (e) {
       const message = cleanError(e)
       setError(message)
-      if (payload.restoreOnFail) {
-        setDrafts(prev => (prev[payload.room] ? prev : { ...prev, [payload.room]: payload.raw }))
-        if (payload.images.length) {
-          setImages(prev => prev.length ? prev : payload.images.map(img => ({
-            id: Math.random().toString(36).slice(2),
-            name: img.name,
-            dataUrl: img.dataUrl,
-            isImage: img.dataUrl.startsWith('data:image/')
-          })), payload.room)
-        }
-      }
+      if (payload.restoreOnFail) restoreSentDraft(payload)
       return message || '发送失败'
     }
   }
@@ -1894,6 +2008,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   function enqueueCurrent() {
     const item = resolveCurrentDraft()
     if (!item) return
+    const unconfigured = findUnconfiguredAgent(item.targetList)
+    if (unconfigured) {
+      setError(unconfiguredMessage(unconfigured))
+      return
+    }
     historyIdxRef.current = -1
     historyDraftRef.current = ''
     setInput('')
@@ -1907,6 +2026,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   async function interruptAndSend(queuedItem?: QueuedMessage<Agent>) {
     const item = queuedItem || resolveCurrentDraft()
     if (!item) return
+    const unconfigured = findUnconfiguredAgent(item.targetList)
+    if (unconfigured) {
+      setError(unconfiguredMessage(unconfigured))
+      return
+    }
     if (!queuedItem) {
       historyIdxRef.current = -1
       historyDraftRef.current = ''
@@ -1981,6 +2105,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       ? pool
       : (Array.isArray(sendTargets) ? sendTargets : [sendTargets])
     if (!sentList.length) { showToast('请先选择发送对象'); return }
+    // Validate before clearing the composer: an unconfigured model must not discard the draft.
+    const unconfigured = findUnconfiguredAgent(sentList)
+    if (unconfigured) { setError(unconfiguredMessage(unconfigured)); return }
     // If any target agent is currently busy and this is a normal user send, enqueue automatically.
     if (!overrideText && sentList.some(a => busyAgents.has(a))) {
       enqueueCurrent()
@@ -2058,9 +2185,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (!list.length) return
     const unconfigured = findUnconfiguredAgent(list)
     if (unconfigured) {
-      setError(tree && !tree.agents[unconfigured]
-        ? `${unconfigured} 尚未安装 CLI，不可用`
-        : `${unconfigured} 尚未配置可用模型，请先完成配置后再使用`)
+      setError(unconfiguredMessage(unconfigured))
       return
     }
     setError('')
@@ -2238,21 +2363,94 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               const projStalledAgents = [...new Set(projJobs.filter(j => isJobQuiet(j, stallNow)).map(j => j.agent))]
               const projDoneAgents = [...new Set(projRooms.flatMap(r => [...(unreadDoneRooms[r.id] || []), ...(justDoneRooms[r.id] || [])]))]
               const projJustDone = [...new Set(projRooms.flatMap(r => justDoneRooms[r.id] || []))]
+              const isDragging = draggingProject === p.id
+              const dropPos = dropProject?.id === p.id && draggingProject && draggingProject !== p.id ? dropProject.pos : null
               return (
-                <section key={p.id} className="project-group">
-                  <div className={'navrow projectrow ' + (isOpen ? 'open' : '') + (isCurrentProj ? ' current' : '')}>
+                <section
+                  key={p.id}
+                  className={
+                    'project-group' +
+                    (isDragging ? ' dragging' : '') +
+                    (dropPos === 'before' ? ' drop-before' : dropPos === 'after' ? ' drop-after' : '')
+                  }
+                  onDragOver={e => {
+                    if (!draggingProject || draggingProject === p.id) return
+                    e.preventDefault()
+                    e.dataTransfer.dropEffect = 'move'
+                    const rect = e.currentTarget.getBoundingClientRect()
+                    const pos: 'before' | 'after' = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+                    setDropProject(prev => (prev?.id === p.id && prev.pos === pos ? prev : { id: p.id, pos }))
+                  }}
+                  onDragLeave={e => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDropProject(prev => (prev?.id === p.id ? null : prev))
+                    }
+                  }}
+                  onDrop={e => {
+                    if (!draggingProject) return
+                    e.preventDefault()
+                    const src = draggingProject
+                    const pos = dropPos || 'before'
+                    setDraggingProject('')
+                    setDropProject(null)
+                    void reorderProjectList(src, p.id, pos)
+                  }}
+                >
+                  <div
+                    className={'navrow projectrow ' + (isOpen ? 'open' : '') + (isCurrentProj ? ' current' : '') + (editingProject === p.id ? ' editing' : '')}
+                    draggable={editingProject !== p.id}
+                    onDragStart={e => {
+                      if (editingProject === p.id) { e.preventDefault(); return }
+                      setDraggingProject(p.id)
+                      e.dataTransfer.effectAllowed = 'move'
+                      e.dataTransfer.setData('text/plain', p.id)
+                    }}
+                    onDragEnd={() => {
+                      setDraggingProject('')
+                      setDropProject(null)
+                    }}
+                  >
                     {editingProject === p.id ? (
-                      <input
-                        className="rename-input"
-                        autoFocus
-                        value={editProjectName}
-                        onChange={e => setEditProjectName(e.target.value)}
-                        onBlur={() => void commitRenameProject(p.id)}
-                        onKeyDown={e => {
-                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) void commitRenameProject(p.id)
-                          if (e.key === 'Escape') setEditingProject('')
-                        }}
-                      />
+                      <div className="rename-box">
+                        <span className="rename-ico" aria-hidden="true">
+                          {isOpen ? <FolderOpen size={14} /> : <Folder size={14} />}
+                        </span>
+                        <input
+                          className="rename-input"
+                          autoFocus
+                          spellCheck={false}
+                          value={editProjectName}
+                          onFocus={e => e.currentTarget.select()}
+                          onChange={e => setEditProjectName(e.target.value)}
+                          onBlur={() => void commitRenameProject(p.id)}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void commitRenameProject(p.id) }
+                            if (e.key === 'Escape') { e.preventDefault(); cancelRenameProject() }
+                          }}
+                        />
+                        <div className="rename-actions">
+                          <button
+                            type="button"
+                            className="rename-btn confirm"
+                            title="保存 (Enter)"
+                            aria-label="保存"
+                            onMouseDown={e => e.preventDefault()}
+                            onClick={() => void commitRenameProject(p.id)}
+                          >
+                            <Check size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="rename-btn cancel"
+                            title="取消 (Esc)"
+                            aria-label="取消"
+                            onMouseDown={e => e.preventDefault()}
+                            onClick={() => cancelRenameProject()}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
                     ) : (
                       <>
                         <button
@@ -2298,40 +2496,80 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                         const roomDoneAgents = [...new Set([...(unreadDoneRooms[r.id] || []), ...roomJustDone])]
                         const isEditing = editingRoom === r.id
                         return (
-                          <div key={r.id} className={'navrow roomrow ' + (r.id === room ? 'active' : '')}>
+                          <div key={r.id} className={'navrow roomrow ' + (r.id === room ? 'active' : '') + (isEditing ? ' editing' : '')}>
                             {isEditing ? (
-                              <input
-                                className="rename-input"
-                                autoFocus
-                                value={editTitle}
-                                onChange={e => setEditTitle(e.target.value)}
-                                onBlur={() => void commitRename(r.id)}
-                                onKeyDown={e => {
-                                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) void commitRename(r.id)
-                                  if (e.key === 'Escape') setEditingRoom('')
-                                }}
-                              />
+                              <div className="rename-box">
+                                <span className="rename-ico" aria-hidden="true">
+                                  <MessageSquare size={12} />
+                                </span>
+                                <input
+                                  className="rename-input"
+                                  autoFocus
+                                  spellCheck={false}
+                                  value={editTitle}
+                                  onFocus={e => e.currentTarget.select()}
+                                  onChange={e => setEditTitle(e.target.value)}
+                                  onBlur={() => void commitRename(r.id)}
+                                  onKeyDown={e => {
+                                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void commitRename(r.id) }
+                                    if (e.key === 'Escape') { e.preventDefault(); cancelRenameRoom() }
+                                  }}
+                                />
+                                <div className="rename-actions">
+                                  <button
+                                    type="button"
+                                    className="rename-btn confirm"
+                                    title="保存 (Enter)"
+                                    aria-label="保存"
+                                    onMouseDown={e => e.preventDefault()}
+                                    onClick={() => void commitRename(r.id)}
+                                  >
+                                    <Check size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="rename-btn cancel"
+                                    title="取消 (Esc)"
+                                    aria-label="取消"
+                                    onMouseDown={e => e.preventDefault()}
+                                    onClick={() => cancelRenameRoom()}
+                                  >
+                                    <X size={12} />
+                                  </button>
+                                </div>
+                              </div>
                             ) : (
                               <>
                                 <button
                                   type="button"
-                                  className="roomlink"
+                                  className={'roomlink' + (r.subdir ? ' has-subdir' : '')}
                                   aria-current={r.id === room ? 'page' : undefined}
+                                  title={r.subdir ? `${r.title} · 子目录：${r.subdir}` : undefined}
                                   onClick={() => setRoom(r.id)}
                                 >
                                   {r.last_agent && allAgents.includes(r.last_agent as Agent)
                                     ? <Icon name={r.last_agent} size={13} />
                                     : <MessageSquare size={13} />}
-                                  <TypewriterTitle text={r.title} animate={isAutoTitle(r)} />
-                                  <AgentStatusDots
-                                    running={roomJobs.map(j => j.agent)}
-                                    stalled={roomJobs.filter(j => isJobQuiet(j, stallNow)).map(j => j.agent)}
-                                    done={roomDoneAgents}
-                                    justDone={roomJustDone}
-                                  />
-                                  {!roomJobs.length && r.last_time ? (
-                                    <span className="room-age">{formatCompactTimeAgo(r.last_time, stallNow)}</span>
-                                  ) : null}
+                                  <span className="roomlink-body">
+                                    <span className="roomlink-top">
+                                      <TypewriterTitle text={r.title} animate={isAutoTitle(r)} />
+                                      <AgentStatusDots
+                                        running={roomJobs.map(j => j.agent)}
+                                        stalled={roomJobs.filter(j => isJobQuiet(j, stallNow)).map(j => j.agent)}
+                                        done={roomDoneAgents}
+                                        justDone={roomJustDone}
+                                      />
+                                      {!roomJobs.length && r.last_time ? (
+                                        <span className="room-age">{formatCompactTimeAgo(r.last_time, stallNow)}</span>
+                                      ) : null}
+                                    </span>
+                                    {r.subdir ? (
+                                      <span className="room-subdir-line">
+                                        <Folder size={10} />
+                                        <span>{r.subdir}</span>
+                                      </span>
+                                    ) : null}
+                                  </span>
                                 </button>
                                 <div className="row-actions">
                                   <button
@@ -2366,6 +2604,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               onToggleAgent={(ag, enabled) => setEnabledAgents(prev => ({ ...prev, [ag]: enabled }))}
               providers={providers}
               onProviderChange={(ag, pid) => setProviders(prev => ({ ...prev, [ag]: pid }))}
+              appVersion={appVersion}
+              appUpdate={appUpdate}
+              checkingUpdate={checkingUpdate}
+              onCheckUpdate={() => void handleCheckAppUpdate(true)}
+              onShowUpdate={() => setUpdateModalOpen(true)}
             />
             <Tip side="top" content={dark ? '切换到浅色模式' : '切换到深色模式'}>
               <button
@@ -2389,6 +2632,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           project={project || null}
           currentRoom={current || null}
           onOpenProjectDir={dir => void api.openPath(dir)}
+          onListSubdirs={pid => api.listSubdirs(pid)}
+          onSelectSubdir={selectRoomSubdir}
           members={
             <RoomMembersPicker
               open={membersOpen}
@@ -3041,8 +3286,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
       {showFiles && project && (
         <FileDrawer
+          key={room + ':' + (current?.subdir || '')}
           roomId={room}
-          projectName={project.name}
+          projectName={current?.subdir ? `${project.name}/${current.subdir}` : project.name}
           activePreviewPath={previewOpen ? previewData?.path : undefined}
           onClose={() => setShowFiles(false)}
           onInsertPath={relPath => {
@@ -3098,6 +3344,20 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           <span>{copyToast.message}</span>
         </div>
       )}
+
+      <UpdateModal
+        open={updateModalOpen}
+        info={appUpdate}
+        onClose={() => setUpdateModalOpen(false)}
+        onSkip={handleSkipUpdateVersion}
+        onDownload={url => {
+          setUpdateModalOpen(false)
+          if (url) void api.openExternal(url)
+        }}
+        onOpenRelease={url => {
+          if (url) void api.openExternal(url)
+        }}
+      />
 
       <QuickJumpModal
         open={quickJumpOpen}

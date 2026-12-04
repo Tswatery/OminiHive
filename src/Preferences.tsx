@@ -374,7 +374,7 @@ export type ProviderInfo = {
   isCurrent: boolean
   models: { id: string; label: string; role?: string; isDefault?: boolean }[]
 }
-export type CCSwitchPrompt = { id: string; appType: string; name: string; description: string; content: string }
+export type CCSwitchPrompt = { id: string; appType: string; agent?: string; name: string; description: string; content: string }
 export type CCSwitchItem = { id: string; name: string; description: string; agents: string[] }
 export type CCSwitchSummary = {
   installed: boolean
@@ -388,8 +388,11 @@ function AgentGlyph({ name, size = 20 }: { name: string; size?: number }) {
   return <AgentIcon name={name} size={size} />
 }
 
+import type { AppUpdateInfo } from './UpdateModal'
+
 export function Settings({
-  missingCount, ccSwitch, enabledAgents, onToggleAgent, providers, onProviderChange
+  missingCount, ccSwitch, enabledAgents, onToggleAgent, providers, onProviderChange,
+  appVersion, appUpdate, checkingUpdate, onCheckUpdate, onShowUpdate
 }: {
   missingCount?: number
   ccSwitch?: CCSwitchSummary
@@ -397,6 +400,11 @@ export function Settings({
   onToggleAgent: (agent: string, enabled: boolean) => void
   providers: Record<string, string>
   onProviderChange: (agent: string, providerId: string) => void
+  appVersion?: string
+  appUpdate?: AppUpdateInfo | null
+  checkingUpdate?: boolean
+  onCheckUpdate?: () => Promise<void> | void
+  onShowUpdate?: () => void
 }) {
   const [tab, setTab] = useState<'apps' | 'routes'>('apps')
   const [rows, setRows] = useState<ClientInfo[]>([])
@@ -463,7 +471,13 @@ export function Settings({
         <button type="button" className="settings-btn">
           <Settings2 size={15} />
           <span>设置与 CLI</span>
-          {!!missingCount && missingCount > 0 && <span className="settings-dot" title="部分已启用 CLI 未检测到" />}
+          {appUpdate?.hasUpdate ? (
+            <span className="settings-update-pill" title={`发现新版本 v${appUpdate.latestVersion}`}>
+              v{appUpdate.latestVersion}
+            </span>
+          ) : (
+            !!missingCount && missingCount > 0 && <span className="settings-dot" title="部分已启用 CLI 未检测到" />
+          )}
         </button>
       </Dialog.Trigger>
       <Dialog.Content maxWidth="650px" className="settings-dialog">
@@ -483,6 +497,34 @@ export function Settings({
 
         {tab === 'apps' ? (
           <>
+            {onCheckUpdate && (
+              <div className="app-update-card">
+                <div className="app-update-info">
+                  <strong>OminiHive</strong>
+                  {appVersion && <span className="app-ver-tag">v{appVersion}</span>}
+                  {appUpdate?.hasUpdate && (
+                    <span className="app-ver-new">新版本 v{appUpdate.latestVersion} 可用</span>
+                  )}
+                </div>
+                <div className="app-update-btns">
+                  {appUpdate?.hasUpdate && onShowUpdate ? (
+                    <Button size="1" onClick={onShowUpdate}>
+                      查看更新
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="1"
+                    variant="soft"
+                    color="gray"
+                    loading={checkingUpdate}
+                    onClick={() => void onCheckUpdate()}
+                  >
+                    <RefreshCw size={12} />
+                    <span>检查更新</span>
+                  </Button>
+                </div>
+              </div>
+            )}
             <div className="proxy-config-card">
               <div className="proxy-config-head">
                 <div className="proxy-config-title">
