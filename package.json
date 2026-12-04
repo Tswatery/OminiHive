@@ -17,6 +17,8 @@
     "test:live": "npm run build && node tests/live.mjs"
   },
   "dependencies": {
+    "@fontsource-variable/google-sans-code": "^5.3.2",
+    "@fontsource/ma-shan-zheng": "^5.3.1",
     "@radix-ui/themes": "^3.3.0",
     "katex": "^0.19.1",
     "lucide-react": "^0.560.0",

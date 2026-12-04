@@ -107,7 +107,7 @@ export function appendClaudeTitle(file, sessionId, title, { custom = false } = {
   try {
     const raw = readFileSync(file, 'utf8')
     let last = ''
-    for (const line of raw.split('\n')) {
+    for (const line of raw.split(/\r?\n/)) {
       if (!line.includes('-title"')) continue
       try {
         const rec = JSON.parse(line)

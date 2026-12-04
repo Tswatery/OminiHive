@@ -6,7 +6,7 @@ html, body, #root {
   margin: 0;
   height: 100%;
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: var(--font-size-base, 14px);
   color: var(--text-primary);
   background: transparent;
   -webkit-font-smoothing: antialiased;
@@ -7560,7 +7560,7 @@ main {
   border-radius: 16px 16px 4px 16px;
   background: var(--bg-user-bubble);
   border: 1px solid transparent;
-  font-size: 14px;
+  font-size: var(--font-size-base, 14px);
   line-height: 1.65;
   letter-spacing: -0.006em;
 }
@@ -7647,7 +7647,7 @@ main {
 
 /* Editorial Markdown Typography */
 .markdown {
-  font-size: 14.25px;
+  font-size: var(--font-size-base, 14px);
   line-height: 1.72;
   letter-spacing: -0.006em;
   color: var(--text-primary);
@@ -7705,7 +7705,7 @@ main {
 }
 
 .composer textarea {
-  font-size: 14px;
+  font-size: var(--font-size-base, 14px);
   line-height: 1.58;
   padding: 2px 8px 10px 2px;
 }
@@ -9477,4 +9477,112 @@ main {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+
+.ctx-kbd {
+  margin-left: auto;
+  padding-left: 12px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  opacity: 0.78;
+}
+
+
+/* Typography settings card */
+.typography-card {
+  margin-top: 10px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.typography-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.typography-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.typography-reset {
+  padding: 2px 7px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  border-radius: 5px;
+}
+
+.typography-reset:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.typography-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px 12px;
+}
+
+.typography-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.typography-field label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.typography-size-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.typography-size-row label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.typography-slider {
+  flex: 1;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.typography-size-val {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 34px;
+  text-align: right;
+}
+
+.typography-preview {
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-base, 14px);
+  color: var(--text-primary);
+  line-height: 1.5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

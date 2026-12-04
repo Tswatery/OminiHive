@@ -209,6 +209,26 @@ export async function focusDesktopApp() {
   return true
 }
 
+export function isDesktopCascadeActive(allSummaries, cascadeId) {
+  const summary = allSummaries?.[cascadeId]
+  if (!summary) return false
+  if (summary.status && !summary.status.endsWith('_IDLE')) return true
+  if (summary.notFullyIdle) return true
+  if (Number(summary.activeSubagentCount || summary.runningSubagentCount || 0) > 0) return true
+  for (const [subId, sub] of Object.entries(allSummaries || {})) {
+    if (!sub || subId === cascadeId) continue
+    const parentId =
+      sub.parentCascadeId ||
+      sub.trajectoryMetadata?.parentCascadeId ||
+      sub.subagentMetadata?.parentCascadeId ||
+      sub.subtrajectoryMetadata?.parentCascadeId ||
+      ''
+    if (parentId !== cascadeId) continue
+    if ((sub.status && !sub.status.endsWith('_IDLE')) || sub.notFullyIdle) return true
+  }
+  return false
+}
+
 async function pollCallbackWatchers() {
   const now = Date.now()
   for (const [cascadeId, w] of callbackWatchers) {
@@ -220,7 +240,7 @@ async function pollCallbackWatchers() {
     try {
       const rpc = w.rpc || await findDesktop(w.app)
       if (!rpc) continue
-      const summaries = (await rpc('GetAllCascadeTrajectories', {excludeSubtrajectories:true})).trajectorySummaries || {}
+      const summaries = (await rpc('GetAllCascadeTrajectories', {excludeSubtrajectories:false})).trajectorySummaries || {}
       const summary = summaries[cascadeId]
       if (!summary) {
         if (w.isActive) { w.isActive = false; w.onFollowup('status', '完成') }
@@ -228,10 +248,11 @@ async function pollCallbackWatchers() {
         continue
       }
       const stepCount = Number(summary.stepCount || 0)
-      const summaryActive = Boolean((summary.status && !summary.status.endsWith('_IDLE')) || summary.notFullyIdle)
+      const summaryActive = isDesktopCascadeActive(summaries, cascadeId)
       if (stepCount !== w.lastStepCount || summaryActive) {
         w.lastStepCount = stepCount
         w.lastProgressAt = now
+        if (summaryActive) w.expiresAt = Math.max(w.expiresAt, now + 30 * 60 * 1000)
       }
       if (stepCount <= w.offset && w.settled.size === 0 && !summaryActive && !w.isActive) continue
       const startOffset = w.offset
@@ -629,7 +650,7 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
   if (session) stopWatchingDesktopCallbacks(session)
   rpc ??= await connect(app, signal)
   const selected = await modelFor(rpc, model, effort, signal)
-  const summaries = async () => (await rpc('GetAllCascadeTrajectories', {excludeSubtrajectories:true}, signal)).trajectorySummaries || {}
+  const summaries = async () => (await rpc('GetAllCascadeTrajectories', {excludeSubtrajectories:false}, signal)).trajectorySummaries || {}
   const previous = session ? (await summaries())[session] : null
   const project = await projectFor(rpc, cwd, previous?.trajectoryMetadata?.projectId, projectName)
   const parsedSlashPre = extractAntigravitySlashCommand(prompt)
@@ -695,7 +716,8 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
     void emitDesktopContext(emit, rpc, id, signal)
     for (;;) {
       if (Date.now() - lastContextAt > 3000) { lastContextAt = Date.now(); void emitDesktopContext(emit, rpc, id, signal) }
-      const summary = (await summaries())[id]
+      const allSummaries = await summaries()
+      const summary = allSummaries[id]
       if (!summary) throw Error('Antigravity 会话已经不可用。')
       const trajectoryId = summary.trajectoryId || id
       const waitingByIndex = new Map()
@@ -787,8 +809,12 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
       }
       while (settled.has(offset)) { settled.delete(offset); stepStates.delete(offset); offset++ }
       const stepCount = Number(summary.stepCount || 0)
-      const fullyIdle = Boolean(summary.status?.endsWith('_IDLE') && !summary.notFullyIdle)
+      const cascadeActive = isDesktopCascadeActive(allSummaries, id)
+      const fullyIdle = !cascadeActive
       const reachedEnd = startOffset + steps.length >= stepCount
+      if (mine && cascadeActive && summary.status?.endsWith('_IDLE')) {
+        emit('progress', { phase: 'tool', label: '子代理后台执行中' })
+      }
       if (!mine && fullyIdle && Date.now() - sentAt > 20000) throw Error('客户端未确认这条消息，请检查该项目的原生会话。')
       if (nextUser) break
       if (mine && fullyIdle && reachedEnd && !pendingResponse) {

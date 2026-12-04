@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { runDesktopTurn, respondDesktopInteraction, stopWatchingDesktopCallbacks } from '../desktop/antigravity-desktop.mjs'
+import { runDesktopTurn, respondDesktopInteraction, stopWatchingDesktopCallbacks, isDesktopCascadeActive } from '../desktop/antigravity-desktop.mjs'
 
 test('waits for swarm / notFullyIdle completion and does not block on lingering RUNNING background steps', async () => {
   const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), 'oh-ag-')))
@@ -525,4 +525,18 @@ test('runDesktopTurn dispatches /compact as a native SlashCommandScopeItem and s
   assert.equal(lastCtx?.usedTokens, 5400)
   assert.equal(lastCtx?.windowTokens, 512000)
   assert.equal(lastCtx?.compacted, true)
+})
+
+
+test('isDesktopCascadeActive stays true while child subagent trajectories are still running', () => {
+  const summaries = {
+    'parent-1': { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: false, stepCount: 10 },
+    'sub-1': { status: 'CASCADE_RUN_STATUS_RUNNING', parentCascadeId: 'parent-1' },
+    'sub-2': { status: 'CASCADE_RUN_STATUS_IDLE', parentCascadeId: 'parent-1' }
+  }
+  assert.equal(isDesktopCascadeActive(summaries, 'parent-1'), true)
+  summaries['sub-1'].status = 'CASCADE_RUN_STATUS_IDLE'
+  assert.equal(isDesktopCascadeActive(summaries, 'parent-1'), false)
+  summaries['parent-1'].runningSubagentCount = 2
+  assert.equal(isDesktopCascadeActive(summaries, 'parent-1'), true)
 })

@@ -7,6 +7,9 @@ import {
 } from 'lucide-react'
 import { Theme, Button } from '@radix-ui/themes'
 import '@radix-ui/themes/styles.css'
+import '@fontsource-variable/google-sans-code'
+import '@fontsource-variable/google-sans-code/wght-italic.css'
+import '@fontsource/ma-shan-zheng'
 import { DeleteButton } from './Controls'
 import { ModelEffortPicker, Settings, type ModelOption, type ClientInfo, type CCSwitchSummary } from './Preferences'
 import { AgentIcon } from './AgentIcon'
@@ -55,6 +58,7 @@ import { useSendQueue, type QueuedMessage } from './useSendQueue'
 import { SendQueueBar } from './SendQueueBar'
 import { TypewriterTitle, isAutoTitle } from './TypewriterTitle'
 import { UpdateModal, type AppUpdateInfo } from './UpdateModal'
+import { applyTypography, loadTypography, saveTypography, type TypographyPrefs } from './typography'
 import './tokens.css'
 import './style.css'
 import { writeClipboardText } from './clipboard'
@@ -921,6 +925,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null)
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [typography, setTypography] = useState<TypographyPrefs>(() => loadTypography())
+
+  useEffect(() => {
+    applyTypography(typography)
+    saveTypography(typography)
+  }, [typography])
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findIdx, setFindIdx] = useState(0)
@@ -1005,6 +1015,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [editingProject, setEditingProject] = useState('')
   const [editProjectName, setEditProjectName] = useState('')
   const renameCancelRef = useRef(false)
+  const hoveredPathRef = useRef('')
+  const selectedFilePathRef = useRef('')
   const [draggingProject, setDraggingProject] = useState('')
   const [dropProject, setDropProject] = useState<{ id: string; pos: 'before' | 'after' } | null>(null)
 
@@ -1570,6 +1582,24 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         return
       }
       const primaryMod = isMac ? (e.metaKey && !e.ctrlKey) : (e.ctrlKey && !e.metaKey)
+      // macOS Finder: Option+Command+C (Windows/Linux: Ctrl+Alt+C) copies the absolute path.
+      if (primaryMod && e.altKey && !e.shiftKey && e.code === 'KeyC') {
+        const roomWorkDir = project?.dir
+          ? (current?.subdir
+              ? project.dir.replace(/[\\/]+$/, '') + (project.dir.includes('\\') && !project.dir.includes('/') ? '\\' : '/') + current.subdir
+              : project.dir)
+          : ''
+        const targetPath =
+          hoveredPathRef.current ||
+          selectedFilePathRef.current ||
+          (previewOpen ? previewData?.path : '') ||
+          roomWorkDir
+        if (targetPath) {
+          e.preventDefault()
+          void copyAbsPath(targetPath)
+        }
+        return
+      }
       if (!primaryMod || e.altKey) return
       if (e.key === 'k' || e.key === 'K') { e.preventDefault(); setQuickJumpOpen(v => !v) }
       else if (e.key === 'f' || e.key === 'F') {
@@ -2399,6 +2429,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                   <div
                     className={'navrow projectrow ' + (isOpen ? 'open' : '') + (isCurrentProj ? ' current' : '') + (editingProject === p.id ? ' editing' : '')}
                     draggable={editingProject !== p.id}
+                    onMouseEnter={() => { hoveredPathRef.current = p.dir }}
+                    onMouseLeave={() => { if (hoveredPathRef.current === p.dir) hoveredPathRef.current = '' }}
+                    onContextMenu={e => { if (editingProject !== p.id) messageHandlers.onFileContextMenu(e, p.dir, false) }}
                     onDragStart={e => {
                       if (editingProject === p.id) { e.preventDefault(); return }
                       setDraggingProject(p.id)
@@ -2609,6 +2642,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               checkingUpdate={checkingUpdate}
               onCheckUpdate={() => void handleCheckAppUpdate(true)}
               onShowUpdate={() => setUpdateModalOpen(true)}
+              typography={typography}
+              onChangeTypography={setTypography}
             />
             <Tip side="top" content={dark ? '切换到浅色模式' : '切换到深色模式'}>
               <button
@@ -3290,13 +3325,15 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           roomId={room}
           projectName={current?.subdir ? `${project.name}/${current.subdir}` : project.name}
           activePreviewPath={previewOpen ? previewData?.path : undefined}
-          onClose={() => setShowFiles(false)}
+          onClose={() => { hoveredPathRef.current = ''; selectedFilePathRef.current = ''; setShowFiles(false) }}
           onInsertPath={relPath => {
             setInput((input ? input.trimEnd() + ' ' : '') + relPath + ' ')
             textarea.current?.focus()
           }}
           onPreviewFile={messageHandlers.onPreviewFile}
           onFileContextMenu={messageHandlers.onFileContextMenu}
+          onHoverPath={p => { hoveredPathRef.current = p }}
+          onSelectPath={p => { selectedFilePathRef.current = p }}
         />
       )}
 
@@ -3317,6 +3354,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               <button type="button" onClick={() => void copyAbsPath(fileMenu.path)}>
                 <Copy size={13} />
                 <span>复制绝对路径</span>
+                <kbd className="ctx-kbd">{isMac ? '⌥⌘C' : 'Ctrl+Alt+C'}</kbd>
               </button>
               {fileMenu.allowPreview && (
                 // The side panel sits under the lightbox, so leave the lightbox first.

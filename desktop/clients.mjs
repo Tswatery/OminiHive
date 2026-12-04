@@ -174,7 +174,12 @@ export async function updates() {
       }
       let check
       try {
-        const { stdout } = await run('/usr/bin/curl', ['-fsSL', '--max-time', '10', releases[row.agent]], { timeout: 12000, maxBuffer: 1048576 })
+        const res = await fetch(releases[row.agent], {
+          headers: { 'User-Agent': 'OminiHive' },
+          signal: AbortSignal.timeout(10000)
+        })
+        if (!res.ok) throw Error(`HTTP ${res.status}`)
+        const stdout = await res.text()
         const raw = row.agent === 'Claude'
           ? stdout
           : JSON.parse(stdout)[row.agent === 'Codex' ? 'tag_name' : 'version']

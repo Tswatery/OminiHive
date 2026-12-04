@@ -1181,6 +1181,17 @@ export class Store {
     return id
   }
 
+  updateSyncedMessage(room, id, body, time) {
+    if (!id || !body) return false
+    if (Number.isFinite(time) && time > 0) {
+      this.run('UPDATE messages SET body=?, time=MAX(COALESCE(time, 0), ?) WHERE id=?', body, time, id)
+    } else {
+      this.run('UPDATE messages SET body=? WHERE id=?', body, id)
+    }
+    if (room) this.syncArchive(room)
+    return true
+  }
+
   setStatus(id, status) {
     this.run('UPDATE messages SET status=? WHERE id=?', status, id)
   }

@@ -41,7 +41,9 @@ export function FileDrawer({
   onClose,
   onInsertPath,
   onPreviewFile,
-  onFileContextMenu
+  onFileContextMenu,
+  onHoverPath,
+  onSelectPath
 }: {
   roomId: string
   projectName: string
@@ -50,9 +52,12 @@ export function FileDrawer({
   onInsertPath: (relPath: string) => void
   onPreviewFile: (filePath: string) => void
   onFileContextMenu?: (e: React.MouseEvent, absPath: string, allowPreview?: boolean) => void
+  onHoverPath?: (absPath: string) => void
+  onSelectPath?: (absPath: string) => void
 }) {
   const [childrenMap, setChildrenMap] = useState<Record<string, FileEntry[]>>({})
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [selectedPath, setSelectedPath] = useState('')
   const [loading, setLoading] = useState(false)
   const [git, setGit] = useState<GitStatusResult>({ isRepo: false, branch: '', files: {}, dirs: {}, changes: [] })
   const [tab, setTab] = useState<'all' | 'changes'>('all')
@@ -140,15 +145,26 @@ export function FileDrawer({
       const relKey = entry.relPath.replace(/\\/g, '/')
       const gitCode = entry.isDir ? undefined : git.files[relKey]
       const dirHasChange = entry.isDir && Boolean(git.dirs[relKey])
-      const isSelected = Boolean(activePreviewPath && activePreviewPath === entry.path)
+      const isSelected = Boolean((activePreviewPath && activePreviewPath === entry.path) || (selectedPath && selectedPath === entry.path))
 
       return (
         <div key={entry.relPath}>
           <div
             className={'file-row' + (isSelected ? ' selected' : '') + (gitCode ? ' git-' + gitCode.toLowerCase() : '')}
             style={{ paddingLeft: 10 + depth * 14 }}
-            onClick={() => (entry.isDir ? void toggleDir(entry) : onPreviewFile(entry.path))}
-            onContextMenu={e => { if (!entry.isDir) onFileContextMenu?.(e, entry.path, true) }}
+            onMouseEnter={() => onHoverPath?.(entry.path)}
+            onMouseLeave={() => onHoverPath?.('')}
+            onClick={() => {
+              setSelectedPath(entry.path)
+              onSelectPath?.(entry.path)
+              if (entry.isDir) void toggleDir(entry)
+              else onPreviewFile(entry.path)
+            }}
+            onContextMenu={e => {
+              setSelectedPath(entry.path)
+              onSelectPath?.(entry.path)
+              onFileContextMenu?.(e, entry.path, !entry.isDir)
+            }}
             title={entry.path}
           >
             {entry.isDir ? (
@@ -234,15 +250,25 @@ export function FileDrawer({
         {tab === 'changes' ? (
           git.changes.length > 0 ? (
             git.changes.map(entry => {
-              const isSelected = Boolean(activePreviewPath && activePreviewPath === entry.path)
+              const isSelected = Boolean((activePreviewPath && activePreviewPath === entry.path) || (selectedPath && selectedPath === entry.path))
               const dirLabel = entry.relPath.includes('/') ? entry.relPath.slice(0, entry.relPath.lastIndexOf('/')) : ''
               return (
                 <div
                   key={entry.relPath}
                   className={'file-row' + (isSelected ? ' selected' : '') + (entry.gitStatus ? ' git-' + entry.gitStatus.toLowerCase() : '')}
                   style={{ paddingLeft: 10 }}
-                  onClick={() => { if (entry.gitStatus !== 'D') onPreviewFile(entry.path) }}
-                  onContextMenu={e => onFileContextMenu?.(e, entry.path, entry.gitStatus !== 'D')}
+                  onMouseEnter={() => onHoverPath?.(entry.path)}
+                  onMouseLeave={() => onHoverPath?.('')}
+                  onClick={() => {
+                    setSelectedPath(entry.path)
+                    onSelectPath?.(entry.path)
+                    if (entry.gitStatus !== 'D') onPreviewFile(entry.path)
+                  }}
+                  onContextMenu={e => {
+                    setSelectedPath(entry.path)
+                    onSelectPath?.(entry.path)
+                    onFileContextMenu?.(e, entry.path, entry.gitStatus !== 'D')
+                  }}
                   title={entry.path}
                 >
                   <FileTypeIcon name={entry.name} ext={entry.ext} size={15} />

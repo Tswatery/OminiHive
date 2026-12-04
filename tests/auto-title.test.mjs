@@ -105,3 +105,51 @@ test('syncRoomExternal adopts a smart title once and never ping-pongs across div
     try { rmSync(root, { recursive: true, force: true }) } catch {}
   }
 })
+
+test('syncRoomExternal expands previously synced partial Codex commentary once the full reply finishes', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'ominihive-sync-expand-'))
+  const projDir = path.join(root, 'Kaggle')
+  mkdirSync(projDir, { recursive: true })
+  const store = new Store(path.join(root, 'hive.db'))
+  try {
+    const rid = store.room(store.project(projDir))
+    store.renameRoom(rid, 'GGA')
+    store.run('INSERT INTO sessions(room,agent,native,last_seen_rowid) VALUES(?,?,?,0)', rid, 'Codex', 'cx-gga')
+
+    const userPrompt = 'muse在云端回复了你在kaggle上的结果 opus估计也有建议了 你综合一下 规划下一步地优化方案'
+    const opening = '**GPT-6 + Codex（本地）**。我先核对 Muse 的 Kaggle 云端结果和 Opus 的原话，再对照本地逐游戏成绩，判断下一版先改什么、怎样验证。'
+    const fullReply = opening + '\n\n**GPT-6 + Codex（本地）**\n\n下一版我建议先修菜单和重开，再做地牢的有效探索，最后找回射击退步的分数。'
+
+    let currentTurns = [
+      { role: 'user', text: userPrompt, time: 1000 },
+      { role: 'assistant', text: opening, time: 1010 }
+    ]
+    const deps = {
+      readCodexTitle: () => '',
+      readTurns: async () => currentTurns
+    }
+
+    // First sync captures the user prompt + opening commentary while Codex is still running.
+    assert.equal(await syncRoomExternal(store, rid, new Set(), deps), 2)
+    assert.equal(store.messages(rid).length, 2)
+    assert.equal(store.messages(rid)[1].body, opening)
+
+    // Minutes later Codex finishes and writes the merged full reply.
+    currentTurns = [
+      { role: 'user', text: userPrompt, time: 1000 },
+      { role: 'assistant', text: fullReply, time: 5000 }
+    ]
+    assert.equal(await syncRoomExternal(store, rid, new Set(), deps), 1)
+    const msgs = store.messages(rid)
+    assert.equal(msgs.length, 2)
+    assert.equal(msgs[1].body, fullReply)
+    assert.equal(msgs[1].time, 5000)
+
+    // Subsequent sync is idempotent and does not duplicate or overwrite.
+    assert.equal(await syncRoomExternal(store, rid, new Set(), deps), 0)
+    assert.equal(store.messages(rid).length, 2)
+  } finally {
+    store.db.close()
+    try { rmSync(root, { recursive: true, force: true }) } catch {}
+  }
+})

@@ -125,9 +125,11 @@ function mergeConsecutiveAssistantTurns(turns) {
 }
 
 const STANDALONE_CODEX_DIRECTIVE_RE = /^[ \t]*::(?:browser-complete|created-thread|code-comment)\{[^\n]*\}[ \t]*$/gm
+const OAI_MEM_CITATION_RE = /<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi
 
 function stripStandaloneDirectives(text) {
   return String(text || '')
+    .replace(OAI_MEM_CITATION_RE, '')
     .replace(STANDALONE_CODEX_DIRECTIVE_RE, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
@@ -138,7 +140,7 @@ function parseCodexRollout(filePath) {
   try { raw = readFileSync(filePath, 'utf8') } catch { return [] }
   const eventTurns = []
   const itemTurns = []
-  for (const line of raw.split('\n')) {
+  for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue
     let rec
     try { rec = JSON.parse(line) } catch { continue }
@@ -193,7 +195,7 @@ export function parseClaudeTranscript(filePath) {
   let raw = ''
   try { raw = readFileSync(filePath, 'utf8') } catch { return [] }
   const turns = []
-  for (const line of raw.split('\n')) {
+  for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue
     let rec
     try { rec = JSON.parse(line) } catch { continue }
@@ -243,7 +245,7 @@ function readClaudeTitle(sessionId, cwd) {
   try { raw = readFileSync(filePath, 'utf8') } catch { return '' }
   // Latest of each kind wins; a user-set custom title beats the AI title, which beats a summary.
   let custom = '', ai = '', summary = ''
-  for (const line of raw.split('\n')) {
+  for (const line of raw.split(/\r?\n/)) {
     if (!line.includes('-title"') && !line.includes('"summary"')) continue
     let rec
     try { rec = JSON.parse(line) } catch { continue }
@@ -389,7 +391,7 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
   const firstUserBody = existing.find(m => m.author === '我')?.body || ''
   const knownFingerprints = new Set()
   const knownNormTexts = new Set()
-  const knownAssistantBodies = []
+  const knownAssistantEntries = []
   for (const m of existing) {
     const role = m.author === '我' ? 'user' : 'assistant'
     const fp = fingerprint(role, m.body)
@@ -397,7 +399,15 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
     const norm = normalizeText(m.body)
     if (norm) {
       knownNormTexts.add(role + ':' + norm.slice(0, 80))
-      if (role === 'assistant') knownAssistantBodies.push(norm)
+      if (role === 'assistant') {
+        knownAssistantEntries.push({
+          id: m.id,
+          author: m.author,
+          session: String(m.session || ''),
+          synced: /^同步自\s/.test(String(m.log || '').trim()),
+          norm
+        })
+      }
     }
   }
   const isKnownTurn = (role, text) => {
@@ -407,11 +417,30 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
     const shortKey = role + ':' + norm.slice(0, 80)
     if ((fp && knownFingerprints.has(fp)) || knownNormTexts.has(shortKey)) return true
     if (role === 'assistant' && norm.length >= 20) {
-      for (const body of knownAssistantBodies) {
+      for (const entry of knownAssistantEntries) {
+        const body = entry.norm
         if (body.includes(norm) || (body.length >= 40 && norm.includes(body))) return true
       }
     }
     return false
+  }
+  // When an external client (e.g. Codex Desktop) emits an opening commentary first and finishes
+  // with the full answer minutes later, the previously synced partial bubble is a strict prefix/substring
+  // of the completed merged turn. Expand that synced bubble in place instead of skipping the final answer.
+  const findExpandableSyncedAssistant = (agent, nativeId, text) => {
+    const norm = normalizeText(text)
+    if (!norm) return null
+    for (let i = knownAssistantEntries.length - 1; i >= 0; i--) {
+      const entry = knownAssistantEntries[i]
+      if (!entry.synced || entry.author !== agent) continue
+      if (entry.session && nativeId && entry.session !== nativeId) continue
+      const body = entry.norm
+      if (norm.length <= body.length) continue
+      if (norm.startsWith(body) || (body.length >= 40 && norm.includes(body))) {
+        return { entry, norm }
+      }
+    }
+    return null
   }
 
   let addedCount = 0
@@ -440,7 +469,9 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
     }
 
     let turns = null
-    if (agent === 'Codex') {
+    if (deps.readTurns) {
+      turns = await deps.readTurns(agent, nativeId, cwd).catch(() => null)
+    } else if (agent === 'Codex') {
       const rollout = findCodexRollout(nativeId)
       if (rollout) turns = cachedParse(rollout, parseCodexRollout)
     } else if (agent === 'Claude') {
@@ -457,6 +488,18 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
     for (let i = turns.length - 1; i >= 0; i--) {
       const t = turns[i]
       if (isKnownTurn(t.role, t.text)) {
+        if (t.role === 'assistant' && typeof store.updateSyncedMessage === 'function') {
+          const hit = findExpandableSyncedAssistant(agent, nativeId, t.text)
+          if (hit) {
+            const fullText = String(t.text || '').trim()
+            store.updateSyncedMessage(roomId, hit.entry.id, fullText, t.time || undefined)
+            hit.entry.norm = hit.norm
+            const fp = fingerprint('assistant', hit.norm)
+            if (fp) knownFingerprints.add(fp)
+            knownNormTexts.add('assistant:' + hit.norm.slice(0, 80))
+            addedCount++
+          }
+        }
         startIdx = i + 1
         break
       }
@@ -471,10 +514,18 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
 
       const author = t.role === 'user' ? '我' : agent
       const body = t.role === 'user' ? `@${agent} ${cleanText}` : t.text.trim()
-      store.insertSyncedMessage(roomId, author, body, `同步自 ${agent} 客户端`, t.time || Date.now(), nativeId)
+      const newId = store.insertSyncedMessage(roomId, author, body, `同步自 ${agent} 客户端`, t.time || Date.now(), nativeId)
       if (fp) knownFingerprints.add(fp)
       knownNormTexts.add(shortKey)
-      if (t.role === 'assistant') knownAssistantBodies.push(cleanText)
+      if (t.role === 'assistant') {
+        knownAssistantEntries.push({
+          id: newId,
+          author,
+          session: String(nativeId || ''),
+          synced: true,
+          norm: cleanText
+        })
+      }
       addedCount++
     }
   }

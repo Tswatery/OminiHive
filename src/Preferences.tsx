@@ -389,10 +389,19 @@ function AgentGlyph({ name, size = 20 }: { name: string; size?: number }) {
 }
 
 import type { AppUpdateInfo } from './UpdateModal'
+import {
+  CJK_FONT_OPTIONS,
+  DEFAULT_TYPOGRAPHY,
+  LATIN_FONT_OPTIONS,
+  MAX_FONT_SIZE,
+  MIN_FONT_SIZE,
+  type TypographyPrefs
+} from './typography'
 
 export function Settings({
   missingCount, ccSwitch, enabledAgents, onToggleAgent, providers, onProviderChange,
-  appVersion, appUpdate, checkingUpdate, onCheckUpdate, onShowUpdate
+  appVersion, appUpdate, checkingUpdate, onCheckUpdate, onShowUpdate,
+  typography, onChangeTypography
 }: {
   missingCount?: number
   ccSwitch?: CCSwitchSummary
@@ -405,6 +414,8 @@ export function Settings({
   checkingUpdate?: boolean
   onCheckUpdate?: () => Promise<void> | void
   onShowUpdate?: () => void
+  typography?: TypographyPrefs
+  onChangeTypography?: (next: TypographyPrefs) => void
 }) {
   const [tab, setTab] = useState<'apps' | 'routes'>('apps')
   const [rows, setRows] = useState<ClientInfo[]>([])
@@ -574,6 +585,75 @@ export function Settings({
                 )}
               </p>
             </div>
+            {typography && onChangeTypography && (
+              <div className="typography-card">
+                <div className="typography-head">
+                  <div className="typography-title">
+                    <strong>字体与字号</strong>
+                  </div>
+                  {(typography.latinFont !== DEFAULT_TYPOGRAPHY.latinFont ||
+                    typography.cjkFont !== DEFAULT_TYPOGRAPHY.cjkFont ||
+                    typography.fontSize !== DEFAULT_TYPOGRAPHY.fontSize) && (
+                    <button
+                      type="button"
+                      className="typography-reset"
+                      onClick={() => onChangeTypography({ ...DEFAULT_TYPOGRAPHY })}
+                    >
+                      恢复默认
+                    </button>
+                  )}
+                </div>
+                <div className="typography-grid">
+                  <div className="typography-field">
+                    <label>中文字体</label>
+                    <Select.Root
+                      size="1"
+                      value={typography.cjkFont}
+                      onValueChange={v => onChangeTypography({ ...typography, cjkFont: v })}
+                    >
+                      <Select.Trigger aria-label="中文字体" />
+                      <Select.Content position="popper" sideOffset={4}>
+                        {CJK_FONT_OPTIONS.map(opt => (
+                          <Select.Item key={opt.id} value={opt.id}>{opt.label}</Select.Item>
+                        ))}
+                      </Select.Content>
+                    </Select.Root>
+                  </div>
+                  <div className="typography-field">
+                    <label>英文字体（非代码）</label>
+                    <Select.Root
+                      size="1"
+                      value={typography.latinFont}
+                      onValueChange={v => onChangeTypography({ ...typography, latinFont: v })}
+                    >
+                      <Select.Trigger aria-label="英文字体" />
+                      <Select.Content position="popper" sideOffset={4}>
+                        {LATIN_FONT_OPTIONS.map(opt => (
+                          <Select.Item key={opt.id} value={opt.id}>{opt.label}</Select.Item>
+                        ))}
+                      </Select.Content>
+                    </Select.Root>
+                  </div>
+                </div>
+                <div className="typography-size-row">
+                  <label htmlFor="typography-size-slider">字体大小</label>
+                  <input
+                    id="typography-size-slider"
+                    type="range"
+                    className="typography-slider"
+                    min={MIN_FONT_SIZE}
+                    max={MAX_FONT_SIZE}
+                    step={1}
+                    value={typography.fontSize}
+                    onChange={e => onChangeTypography({ ...typography, fontSize: Number(e.target.value) })}
+                  />
+                  <span className="typography-size-val">{typography.fontSize}px</span>
+                </div>
+                <div className="typography-preview">
+                  OminiHive · 中英混排预览 Codex &amp; Claude 2026
+                </div>
+              </div>
+            )}
             <div className="app-list">
               {[
                 { label: '已安装', items: rows.filter(r => r.candidates.length > 0) },
