@@ -98,6 +98,36 @@ test('extractNodeScriptFromCmdShim and resolveSpawnSpec bypass cmd.exe for npm .
   }
 })
 
+test('DeepSeek desktop dsh.cmd retains the bundled runtime and startup flag', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'ominihive-deepseek-'))
+  try {
+    const binDir = path.join(root, 'resources', 'runtime', 'cli', 'bin')
+    const launcher = path.join(binDir, 'dsh.cmd')
+    const runtime = path.join(root, 'DeepSeek Harness.exe')
+    const archive = path.join(root, 'resources', 'app.asar')
+    const entry = path.join(archive, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
+    mkdirSync(binDir, { recursive: true })
+    writeFileSync(runtime, '')
+    writeFileSync(archive, '')
+    writeFileSync(launcher, [
+      '@echo off',
+      'setlocal DisableDelayedExpansion',
+      'set "ELECTRON_RUN_AS_NODE=1"',
+      '"%~dp0..\\..\\..\\..\\DeepSeek Harness.exe" --expose-internals "%~dp0..\\..\\..\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js" %*',
+      'exit /b %errorlevel%'
+    ].join('\r\n'))
+
+    const args = ['headless', '--json', '--', '请只回复 OK & 确认']
+    assert.deepEqual(resolveSpawnSpec(launcher, args, { EXAMPLE: 'preserved' }, 'win32'), {
+      cmd: runtime,
+      args: ['--expose-internals', entry, ...args],
+      env: { EXAMPLE: 'preserved', ELECTRON_RUN_AS_NODE: '1' }
+    })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('parseWindowsSystemProxy parses global and per-protocol registry proxy settings', () => {
   const disabled = [
     'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',

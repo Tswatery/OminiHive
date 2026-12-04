@@ -121,6 +121,24 @@ export function extractNodeScriptFromCmdShim(cmdFilePath, content = null) {
   }
 }
 
+function resolveDeepSeekDesktopLauncher(cmdFilePath) {
+  if (path.basename(cmdFilePath).toLowerCase() !== 'dsh.cmd') return null
+  try {
+    const launcher = readFileSync(cmdFilePath, 'utf8')
+    const command = /^[ \t]*@?"%~dp0([^"\r\n]*[\\/]DeepSeek Harness\.exe)"[ \t]+--expose-internals[ \t]+"%~dp0([^"\r\n]*[\\/]app\.asar)[\\/]dsh[\\/]node_modules[\\/]@deepseek-ai[\\/]dsh-desktop-host[\\/]lib[\\/]cli\.js"[ \t]+%\*[ \t]*\r?$/im
+    const match = launcher.match(command)
+    if (!match) return null
+    const baseDir = path.dirname(cmdFilePath)
+    const runtime = path.resolve(baseDir, match[1].replace(/\\/g, path.sep))
+    const archive = path.resolve(baseDir, match[2].replace(/\\/g, path.sep))
+    if (!existsSync(runtime) || !existsSync(archive)) return null
+    const entry = path.join(archive, 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
+    return { runtime, entry }
+  } catch {
+    return null
+  }
+}
+
 /**
  * Resolve `(exe, args, env)` into a safe cross-platform spawn/execFile invocation without `shell: true` injection risks.
  */
@@ -134,6 +152,12 @@ export function resolveSpawnSpec(exe, args = [], env = process.env, platform = p
   }
 
   if (platform === 'win32' && /\.(?:cmd|bat)$/i.test(cleanExe)) {
+    const deepSeek = resolveDeepSeekDesktopLauncher(cleanExe)
+    if (deepSeek) {
+      // The ASAR and its native modules require DeepSeek's bundled Electron.
+      nextEnv.ELECTRON_RUN_AS_NODE = '1'
+      return { cmd: deepSeek.runtime, args: ['--expose-internals', deepSeek.entry, ...args], env: nextEnv }
+    }
     const nodeEntry = extractNodeScriptFromCmdShim(cleanExe)
     if (nodeEntry) {
       nextEnv.ELECTRON_RUN_AS_NODE = '1'
