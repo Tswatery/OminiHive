@@ -14,7 +14,7 @@ import { createCatalog } from './catalog.mjs'
 import { readSharedChat } from './shared-chat.mjs'
 import { Store, routeTargets } from './store.mjs'
 import { execute, availability, respondAgentInteraction, killAllAgentProcesses, syncCodexProject, setCodexThreadName } from './agents.mjs'
-import { respondDesktopInteraction, focusDesktopApp, cancelDesktopBackground, ensureDesktopProject, readDesktopTitle, setDesktopTitle, readDesktopContext } from './antigravity-desktop.mjs'
+import { respondDesktopInteraction, focusDesktopApp, cancelDesktopBackground, ensureDesktopProject, readDesktopTitle, setDesktopTitle, readDesktopContext, readDesktopBackgroundTasks } from './antigravity-desktop.mjs'
 import { initClients, inventory, updates, upgrade, isUpgrading, binary, dirs } from './clients.mjs'
 import { ccSwitchSummary } from './ccswitch.mjs'
 import { listFiles, listSubdirs, previewFile, listAgentSkills, resolveLocalFilePath, getGitStatus, getFileDiff, opensAsProgram } from './workspace.mjs'
@@ -35,6 +35,10 @@ const page = path.join(root, 'dist/index.html')
 let win, store, timer, activeRoomId = '', contextUsage, liveSizeTimer = null, lastLiveSig = ''
 const jobs = new Map()
 const bgRunning = new Map()
+const roomBgTasks = new Map()
+let lastBgTasksSig = ''
+let bgTasksInflight = false
+let bgTasksTimer = null
 // Messages the user explicitly stopped: late events from a background watcher must not revive them.
 const stoppedMsgIds = new Set()
 // room:agent -> in-flight desktop cancellation, so an "interrupt and send" waits for it.
@@ -94,6 +98,49 @@ function allRunning() {
     })
   }
   return [...map.values()]
+}
+
+async function refreshAntigravityBgTasks() {
+  if (!store || bgTasksInflight) return
+  bgTasksInflight = true
+  try {
+    const rows = store.all("SELECT room, native FROM sessions WHERE agent='Antigravity' AND native!=''")
+    if (!rows.length) {
+      if (roomBgTasks.size > 0) {
+        roomBgTasks.clear()
+        lastBgTasksSig = ''
+        changed()
+      }
+      return
+    }
+    const cascadeToRooms = new Map()
+    const priorityIds = []
+    for (const r of rows) {
+      const id = String(r.native || '')
+      if (!id) continue
+      if (!cascadeToRooms.has(id)) cascadeToRooms.set(id, [])
+      cascadeToRooms.get(id).push(r.room)
+      if (r.room === activeRoomId || roomBgTasks.has(r.room)) priorityIds.push(id)
+    }
+    const byCascade = await readDesktopBackgroundTasks([...cascadeToRooms.keys()], { priorityIds }).catch(() => null)
+    if (!byCascade) return
+    const next = new Map()
+    for (const [cid, tasks] of Object.entries(byCascade)) {
+      if (!Array.isArray(tasks) || !tasks.length) continue
+      for (const rid of (cascadeToRooms.get(cid) || [])) {
+        next.set(rid, tasks)
+      }
+    }
+    const nextSig = JSON.stringify([...next.entries()].sort((a, b) => a[0].localeCompare(b[0])))
+    if (nextSig !== lastBgTasksSig) {
+      lastBgTasksSig = nextSig
+      roomBgTasks.clear()
+      for (const [k, v] of next) roomBgTasks.set(k, v)
+      changed()
+    }
+  } catch {} finally {
+    bgTasksInflight = false
+  }
 }
 
 async function syncRoom(roomId, { force = false } = {}) {
@@ -311,10 +358,21 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
   let runs
   let savedImages
   try {
-    await syncRoom(room, { force: true }).catch(() => 0)
-    // Interrupting a background Antigravity turn: cancel it in the desktop app first,
-    // otherwise the new turn is rejected because the session is still running.
-    await Promise.all(agents.map(agent => stopBackground(room + ':' + agent) || bgCancels.get(room + ':' + agent)))
+    const contextMode = options?.contextMode === 'isolated' ? 'isolated' : 'shared'
+    // Never block sending on external transcript sync: kick it off in the background if idle,
+    // and bound the git facts lookup so user & agent bubbles render immediately.
+    void syncRoom(room)
+    const [gitFacts] = await Promise.all([
+      contextMode === 'shared'
+        ? Promise.race([
+            store.getRoomFactsAsync(room).then(f => f?.git || null).catch(() => null),
+            new Promise(r => setTimeout(() => r(null), 100))
+          ])
+        : Promise.resolve(null),
+      // Interrupting a background Antigravity turn: cancel it in the desktop app first,
+      // otherwise the new turn is rejected because the session is still running.
+      Promise.all(agents.map(agent => stopBackground(room + ':' + agent) || bgCancels.get(room + ':' + agent)))
+    ])
     savedImages = isResume ? [] : saveAttachments(images)
   const sessionKeys = {}
   const freshAgents = new Set()
@@ -337,10 +395,12 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
     }
     if (prefs?.[agent]?.fresh) freshAgents.add(agent)
   }
-    const promptOptions = { contextMode: options?.contextMode === 'isolated' ? 'isolated' : 'shared' }
+    const promptOptions = { contextMode, gitFacts: gitFacts || { isRepo: false, branch: '', files: [], totalChanged: 0 } }
     runs = isResume
       ? store.startResume(room, agents, sessionKeys, freshAgents, promptOptions)
       : store.startBatch(room, text, targetAgents, agents, savedImages, sessionKeys, freshAgents, promptOptions)
+    // Paint the newly inserted user & agent bubbles immediately before launching child CLIs.
+    changed()
     // Name the room right away from the message; it doesn't need to wait for a reply.
     if (!isResume) void autoNameRoom(room)
   } catch (e) {
@@ -415,6 +475,14 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
           if (type === 'session' && item.agent === 'Antigravity') cascadeId = String(value || '')
           if (type === 'context') {
             contextUsage.update(room, item.agent, value && typeof value === 'object' ? value : {})
+            changed()
+            return
+          }
+          if (type === 'bgTasks') {
+            const list = Array.isArray(value) ? value : []
+            if (list.length > 0) roomBgTasks.set(room, list)
+            else roomBgTasks.delete(room)
+            lastBgTasksSig = JSON.stringify([...roomBgTasks.entries()].sort((a, b) => a[0].localeCompare(b[0])))
             changed()
             return
           }
@@ -556,14 +624,15 @@ else app.whenReady().then(async () => {
   handle('tree', () => ({
     ...store.tree(),
     agents: availability(),
-    running: allRunning()
+    running: allRunning(),
+    bgTasks: Object.fromEntries(roomBgTasks)
   }))
-  handle('messages', room => { activeRoomId = room; void syncRoom(room); return store.messages(room) })
+  handle('messages', room => { activeRoomId = room; void syncRoom(room); void refreshAntigravityBgTasks(); return store.messages(room) })
   // Streaming refreshes: only changed rows. External-client sync runs on the first load
   // of a room (empty `known`) and on the renderer's periodic syncRoom, not on every delta.
   handle('messagesDelta', (room, known) => {
     const first = !known || !Object.keys(known).length
-    if (first || activeRoomId !== room) { activeRoomId = room; void syncRoom(room) }
+    if (first || activeRoomId !== room) { activeRoomId = room; void syncRoom(room); void refreshAntigravityBgTasks() }
     return store.messagesDelta(room, known && typeof known === 'object' ? known : {})
   })
   handle('syncRoom', room => syncRoom(room, { force: true }))
@@ -576,7 +645,7 @@ else app.whenReady().then(async () => {
     return id
   })
   // Projects are synced when a folder is added and on every Codex/Antigravity turn; not per new room.
-  handle('room', id => store.room(id))
+  handle('room', (id, boardScope) => store.room(id, boardScope))
   handle('renameProject', (id, name) => {
     store.renameProject(id, name)
     const proj = store.get('SELECT dir, name FROM projects WHERE id=?', id)
@@ -669,6 +738,16 @@ else app.whenReady().then(async () => {
     return dir ? getFileDiff(dir, filePath) : { hasDiff: false, isUntracked: false, rawDiff: '' }
   })
   handle('boardGet', roomId => store.getBoard(String(roomId || '')))
+  handle('boardSetScope', (roomId, scope) => {
+    const board = store.setBoardScope(String(roomId || ''), String(scope || 'shared'))
+    changed()
+    return board
+  })
+  handle('boardImportProject', (roomId, itemIds) => {
+    const res = store.importProjectBoard(String(roomId || ''), Array.isArray(itemIds) ? itemIds : null)
+    changed()
+    return res
+  })
   handle('boardSetEnabled', (roomId, enabled) => {
     const board = store.setBoardEnabled(String(roomId || ''), Boolean(enabled))
     changed()
@@ -824,8 +903,16 @@ else app.whenReady().then(async () => {
     return isDark
   })
   openWindow()
+  void refreshAntigravityBgTasks()
+  if (!bgTasksTimer) {
+    bgTasksTimer = setInterval(() => {
+      if (win && !win.isDestroyed() && win.isVisible()) void refreshAntigravityBgTasks()
+    }, 6000)
+    bgTasksTimer.unref?.()
+  }
+  // Only warm up installed agents that have no cached model list yet (avoids spawning all 11 CLIs on every launch).
   for (const [agent, installed] of Object.entries(availability())) {
-    if (installed) void catalog.get(agent).catch(() => {})
+    if (installed && !catalog.peek(agent).list.length) void catalog.get(agent).catch(() => {})
   }
 })
 

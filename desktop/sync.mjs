@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { readFile, stat as statAsync } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -57,16 +58,18 @@ function fingerprint(role, text) {
 // Parsed transcripts keyed by path and invalidated by mtime/size: background sync runs often,
 // and re-reading + JSON-parsing a multi-MB rollout every time stalls the main process.
 const parsedCache = new Map()
-function cachedParse(filePath, parse) {
+async function cachedParseAsync(filePath, parseAsync) {
   let st
-  try { st = statSync(filePath) } catch { return [] }
+  try { st = await statAsync(filePath) } catch { return [] }
   const hit = parsedCache.get(filePath)
   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.turns
-  const turns = parse(filePath)
+  const turns = await parseAsync(filePath)
   parsedCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, turns })
   if (parsedCache.size > 64) parsedCache.delete(parsedCache.keys().next().value)
   return turns
 }
+
+const yieldTick = () => new Promise(resolve => setImmediate(resolve))
 
 const rolloutPathCache = new Map()
 function findCodexRollout(threadId) {
@@ -135,39 +138,57 @@ function stripStandaloneDirectives(text) {
     .trim()
 }
 
+function processCodexRolloutLine(line, eventTurns, itemTurns) {
+  if (!line.trim()) return
+  if (!line.includes('"event_msg"') && !line.includes('"response_item"')) return
+  let rec
+  try { rec = JSON.parse(line) } catch { return }
+  const ts = rec.timestamp ? Date.parse(rec.timestamp) || Date.now() : Date.now()
+  if (rec.type === 'event_msg' && rec.payload) {
+    const p = rec.payload
+    if (p.type === 'user_message' && typeof p.message === 'string' && p.message.trim()) {
+      eventTurns.push({ role: 'user', text: p.message.trim(), time: ts })
+    } else if (p.type === 'agent_message' && typeof p.message === 'string') {
+      const clean = stripStandaloneDirectives(p.message)
+      if (clean) eventTurns.push({ role: 'assistant', text: clean, time: ts })
+    }
+  } else if (rec.type === 'response_item' && rec.payload?.type === 'message') {
+    const role = rec.payload.role
+    if (role !== 'user' && role !== 'assistant') return
+    const content = Array.isArray(rec.payload.content) ? rec.payload.content : []
+    const rawText = content
+      .filter(c => c && (c.type === 'input_text' || c.type === 'output_text' || c.type === 'text') && typeof c.text === 'string')
+      .map(c => c.text)
+      .join('\n')
+      .trim()
+    const text = role === 'assistant' ? stripStandaloneDirectives(rawText) : rawText
+    if (!text) return
+    // Skip Codex injected system/environment instructions
+    if (role === 'user' && (/^<environment_context>/i.test(text) || /^<permissions/i.test(text) || /^#\s*AGENTS\.md/i.test(text))) return
+    itemTurns.push({ role, text, time: ts })
+  }
+}
+
 function parseCodexRollout(filePath) {
   let raw = ''
   try { raw = readFileSync(filePath, 'utf8') } catch { return [] }
   const eventTurns = []
   const itemTurns = []
   for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) continue
-    let rec
-    try { rec = JSON.parse(line) } catch { continue }
-    const ts = rec.timestamp ? Date.parse(rec.timestamp) || Date.now() : Date.now()
-    if (rec.type === 'event_msg' && rec.payload) {
-      const p = rec.payload
-      if (p.type === 'user_message' && typeof p.message === 'string' && p.message.trim()) {
-        eventTurns.push({ role: 'user', text: p.message.trim(), time: ts })
-      } else if (p.type === 'agent_message' && typeof p.message === 'string') {
-        const clean = stripStandaloneDirectives(p.message)
-        if (clean) eventTurns.push({ role: 'assistant', text: clean, time: ts })
-      }
-    } else if (rec.type === 'response_item' && rec.payload?.type === 'message') {
-      const role = rec.payload.role
-      if (role !== 'user' && role !== 'assistant') continue
-      const content = Array.isArray(rec.payload.content) ? rec.payload.content : []
-      const rawText = content
-        .filter(c => c && (c.type === 'input_text' || c.type === 'output_text' || c.type === 'text') && typeof c.text === 'string')
-        .map(c => c.text)
-        .join('\n')
-        .trim()
-      const text = role === 'assistant' ? stripStandaloneDirectives(rawText) : rawText
-      if (!text) continue
-      // Skip Codex injected system/environment instructions
-      if (role === 'user' && (/^<environment_context>/i.test(text) || /^<permissions/i.test(text) || /^#\s*AGENTS\.md/i.test(text))) continue
-      itemTurns.push({ role, text, time: ts })
-    }
+    processCodexRolloutLine(line, eventTurns, itemTurns)
+  }
+  return mergeConsecutiveAssistantTurns(eventTurns.length ? eventTurns : itemTurns)
+}
+
+async function parseCodexRolloutAsync(filePath) {
+  let raw = ''
+  try { raw = await readFile(filePath, 'utf8') } catch { return [] }
+  const eventTurns = []
+  const itemTurns = []
+  const lines = raw.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    processCodexRolloutLine(lines[i], eventTurns, itemTurns)
+    if (i > 0 && (i & 255) === 0) await yieldTick()
   }
   return mergeConsecutiveAssistantTurns(eventTurns.length ? eventTurns : itemTurns)
 }
@@ -191,31 +212,48 @@ export function findClaudeTranscript(sessionId, cwd) {
   return null
 }
 
+function processClaudeTranscriptLine(line, turns) {
+  if (!line.trim()) return
+  if (!line.includes('"user"') && !line.includes('"assistant"')) return
+  let rec
+  try { rec = JSON.parse(line) } catch { return }
+  const ts = rec.timestamp ? Date.parse(rec.timestamp) || Date.now() : Date.now()
+  if (rec.type === 'user' && !rec.isMeta) {
+    const msg = rec.message?.content
+    let text = ''
+    if (typeof msg === 'string') text = msg.trim()
+    else if (Array.isArray(msg)) {
+      const hasOnlyToolResult = msg.every(b => b?.type === 'tool_result')
+      if (hasOnlyToolResult) return
+      text = msg.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n').trim()
+    }
+    if (text && !isSyntheticClaudeUserText(text)) turns.push({ role: 'user', text, time: ts })
+  } else if (rec.type === 'assistant') {
+    if (rec.isApiErrorMessage) return
+    const content = Array.isArray(rec.message?.content) ? rec.message.content : []
+    const text = content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n').trim()
+    if (text && !/^API Error:/i.test(text)) turns.push({ role: 'assistant', text, time: ts })
+  }
+}
+
 export function parseClaudeTranscript(filePath) {
   let raw = ''
   try { raw = readFileSync(filePath, 'utf8') } catch { return [] }
   const turns = []
   for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) continue
-    let rec
-    try { rec = JSON.parse(line) } catch { continue }
-    const ts = rec.timestamp ? Date.parse(rec.timestamp) || Date.now() : Date.now()
-    if (rec.type === 'user' && !rec.isMeta) {
-      const msg = rec.message?.content
-      let text = ''
-      if (typeof msg === 'string') text = msg.trim()
-      else if (Array.isArray(msg)) {
-        const hasOnlyToolResult = msg.every(b => b?.type === 'tool_result')
-        if (hasOnlyToolResult) continue
-        text = msg.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n').trim()
-      }
-      if (text && !isSyntheticClaudeUserText(text)) turns.push({ role: 'user', text, time: ts })
-    } else if (rec.type === 'assistant') {
-      if (rec.isApiErrorMessage) continue
-      const content = Array.isArray(rec.message?.content) ? rec.message.content : []
-      const text = content.filter(b => b?.type === 'text' && typeof b.text === 'string').map(b => b.text).join('\n').trim()
-      if (text && !/^API Error:/i.test(text)) turns.push({ role: 'assistant', text, time: ts })
-    }
+    processClaudeTranscriptLine(line, turns)
+  }
+  return mergeConsecutiveAssistantTurns(turns)
+}
+
+async function parseClaudeTranscriptAsync(filePath) {
+  let raw = ''
+  try { raw = await readFile(filePath, 'utf8') } catch { return [] }
+  const turns = []
+  const lines = raw.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    processClaudeTranscriptLine(lines[i], turns)
+    if (i > 0 && (i & 255) === 0) await yieldTick()
   }
   return mergeConsecutiveAssistantTurns(turns)
 }
@@ -359,12 +397,12 @@ export async function loadExternalSessionTurns(agent, nativeId, cwd = '') {
   let turns = []
   if (agent === 'Codex') {
     const rollout = findCodexRollout(nativeId)
-    if (rollout) turns = parseCodexRollout(rollout)
+    if (rollout) turns = await parseCodexRolloutAsync(rollout)
   } else if (agent === 'Antigravity') {
     turns = (await readDesktopHistory(nativeId).catch(() => null)) || []
   } else if (agent === 'Claude') {
     const transcript = findClaudeTranscript(nativeId, cwd)
-    if (transcript) turns = parseClaudeTranscript(transcript)
+    if (transcript) turns = await parseClaudeTranscriptAsync(transcript)
   }
   return turns
     .map(t => ({
@@ -387,7 +425,7 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
   const projectRow = store.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', roomId)
   const cwd = store.roomDir?.(roomId) || projectRow?.dir || ''
 
-  const existing = store.messages(roomId)
+  const existing = typeof store.messagesForArchive === 'function' ? store.messagesForArchive(roomId) : store.messages(roomId)
   const firstUserBody = existing.find(m => m.author === '我')?.body || ''
   const knownFingerprints = new Set()
   const knownNormTexts = new Set()
@@ -473,10 +511,10 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
       turns = await deps.readTurns(agent, nativeId, cwd).catch(() => null)
     } else if (agent === 'Codex') {
       const rollout = findCodexRollout(nativeId)
-      if (rollout) turns = cachedParse(rollout, parseCodexRollout)
+      if (rollout) turns = await cachedParseAsync(rollout, parseCodexRolloutAsync)
     } else if (agent === 'Claude') {
       const transcript = findClaudeTranscript(nativeId, cwd)
-      if (transcript) turns = cachedParse(transcript, parseClaudeTranscript)
+      if (transcript) turns = await cachedParseAsync(transcript, parseClaudeTranscriptAsync)
     } else if (agent === 'Antigravity') {
       turns = await readAgHistory(nativeId).catch(() => null)
     }

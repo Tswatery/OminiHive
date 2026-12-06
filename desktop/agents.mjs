@@ -306,10 +306,9 @@ async function loadRawModelList(agent,cwd){
     return list
   }
   if(agent==='Codex'){
-    try{
-      const list=await execute({agent,cwd,signal:AbortSignal.timeout(16000),catalogOnly:true})
-      return Array.isArray(list)?list:[]
-    }catch{return []}
+    // app-server cold start can take >15s on a loaded machine; a probe failure must not read as "no models".
+    const list=await execute({agent,cwd,signal:AbortSignal.timeout(45000),catalogOnly:true})
+    return Array.isArray(list)?list:[]
   }
   if(agent==='Gemini'){
     const h=homedir()
@@ -390,8 +389,13 @@ async function loadRawModelList(agent,cwd){
   if(agent==='MiniMax'){
     const h=homedir()
     return parseMiniMaxConfiguredModels({
-      jsonText:readFileIfExists(path.join(h,'.minimax/config.json')),
-      envText:readFileIfExists(path.join(h,'.minimax/.env')),
+      jsonText:
+        readFileIfExists(path.join(h,'.minimax-code/config.json')) ||
+        readFileIfExists(path.join(h,'.minimax-code/settings.json')) ||
+        readFileIfExists(path.join(h,'.minimax/config.json')),
+      envText:
+        readFileIfExists(path.join(h,'.minimax-code/.env')) ||
+        readFileIfExists(path.join(h,'.minimax/.env')),
       processEnv:process.env
     })
   }
@@ -515,14 +519,11 @@ async function loadRawModelList(agent,cwd){
     }catch{}
     return []
   }
-  try{
-    const {stdout}=await execFileResolved(binary(agent),['models'],{cwd,timeout:16000,env:await antigravityEnv({...process.env,PATH:joinPathEnv(dirs)})})
-    const list=gravityModels(stdout)
-    if(list.length&&!list.some(m=>m.isDefault))list[0].isDefault=true
-    return list
-  }catch{
-    return []
-  }
+  // Errors propagate: a slow/failed probe is not the same as "no models configured".
+  const {stdout}=await execFileResolved(binary(agent),['models'],{cwd,timeout:30000,env:await antigravityEnv({...process.env,PATH:joinPathEnv(dirs)})})
+  const list=gravityModels(stdout)
+  if(list.length&&!list.some(m=>m.isDefault))list[0].isDefault=true
+  return list
 }
 function claudeConfig(env,args,model,provider=null) {
   // Restricted mode ignores user settings. Inherit only the user's provider configuration.
@@ -651,8 +652,9 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
     if(model)args.push('--model',model)
   }
   if(minimax){
-    args=['-p',imgPrompt]
+    args=['exec']
     if(model)args.push('--model',model)
+    args.push(imgPrompt)
   }
   let deepseekPatchFile=null
   if(deepseek){

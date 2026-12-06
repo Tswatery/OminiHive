@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import {
   Folder, FolderPlus, FolderOpen, MessageSquare, Plus, Square, Search, Pin,
   PanelLeft, Compass, Copy, Check,
-  RotateCcw, Sparkles, ChevronRight, ChevronDown, ChevronUp, X, Hash, Users, FileText, UserPlus, ExternalLink, Sun, Moon, Pencil, Eye, FolderSearch, Image as ImageIcon
+  RotateCcw, Sparkles, ChevronRight, ChevronDown, ChevronUp, X, Hash, Users, FileText, UserPlus, ExternalLink, Sun, Moon, Pencil, Eye, FolderSearch, Image as ImageIcon, Terminal
 } from 'lucide-react'
 import { Theme, Button } from '@radix-ui/themes'
 import '@radix-ui/themes/styles.css'
@@ -58,6 +58,7 @@ import { useSendQueue, type QueuedMessage } from './useSendQueue'
 import { SendQueueBar } from './SendQueueBar'
 import { TypewriterTitle, isAutoTitle } from './TypewriterTitle'
 import { UpdateModal, type AppUpdateInfo } from './UpdateModal'
+import { NewRoomConsensusDialog } from './NewRoomConsensusDialog'
 import { applyTypography, loadTypography, saveTypography, type TypographyPrefs } from './typography'
 import './tokens.css'
 import './style.css'
@@ -70,8 +71,9 @@ type ImageDraft = { id: string; name: string; dataUrl: string; isImage: boolean 
 type RunningJob = { room: string; agent: Agent; startedAt?: number; lastActivityAt?: number; progress?: RunProgress }
 const FACTS_MIN_INTERVAL_MS = 1500
 const isJobQuiet = (j: RunningJob, now: number) => isRunQuiet(j.lastActivityAt, j.startedAt, now)
+type BgTask = { id: string; title: string }
 type SessionBinding = { room: string; agent: string; native?: string }
-type Tree = { projects: Project[]; rooms: Room[]; agents: Record<Agent, boolean>; running?: RunningJob[]; sessions?: SessionBinding[] }
+type Tree = { projects: Project[]; rooms: Room[]; agents: Record<Agent, boolean>; running?: RunningJob[]; sessions?: SessionBinding[]; bgTasks?: Record<string, BgTask[]> }
 type SkillEntry = { id: string; name: string; description: string; source: string; path: string; kind?: 'slash' | 'skill' }
 declare global {
   interface Window {
@@ -81,7 +83,7 @@ declare global {
       messagesDelta(id: string, known: Record<string, string>): Promise<{ ids: string[]; rows: (Msg & { sig: string })[] }>
       syncRoom(id: string): Promise<number>
       add(): Promise<string | null>
-      room(id: string): Promise<string>
+      room(id: string, boardScope?: 'shared' | 'own'): Promise<string>
       renameProject(id: string, name: string): Promise<void>
       reorderProjects(ids: string[]): Promise<void>
       listSubdirs(projectId: string): Promise<string[]>
@@ -102,9 +104,11 @@ declare global {
       gitStatus(roomId: string): Promise<GitStatusResult>
       fileDiff(roomId: string, filePath: string): Promise<{ hasDiff: boolean; isUntracked: boolean; rawDiff: string }>
       boardGet(roomId: string): Promise<RoomBoard>
+      boardSetScope(roomId: string, scope: 'shared' | 'own'): Promise<RoomBoard>
+      boardImportProject(roomId: string, itemIds?: string[]): Promise<{ board: RoomBoard; addedCount: number }>
       boardSetEnabled(roomId: string, enabled: boolean): Promise<RoomBoard>
-      boardAddItem(roomId: string, item: { category: BoardCategory; content: string; source_agent?: string; source_msg_id?: string; pinned?: boolean }): Promise<{ item: BoardItem | null; board: RoomBoard }>
-      boardUpdateItem(roomId: string, itemId: string, patch: Partial<Pick<BoardItem, 'content' | 'category' | 'status' | 'pinned'>>): Promise<{ item: BoardItem | null; board: RoomBoard }>
+      boardAddItem(roomId: string, item: { category: BoardCategory; content: string; source_agent?: string; source_msg_id?: string; pinned?: boolean; scope?: 'room' | 'project' }): Promise<{ item: BoardItem | null; board: RoomBoard }>
+      boardUpdateItem(roomId: string, itemId: string, patch: Partial<Pick<BoardItem, 'content' | 'category' | 'status' | 'pinned' | 'scope'>>): Promise<{ item: BoardItem | null; board: RoomBoard }>
       boardRemoveItem(roomId: string, itemId: string): Promise<RoomBoard>
       boardDistill(roomId: string, opts?: { agent?: string; model?: string; modelLabel?: string }): Promise<{ board: RoomBoard; engine: string; model?: string; distilledBy?: string; addedCount: number }>
       roomFacts(roomId: string): Promise<RoomFacts>
@@ -568,7 +572,7 @@ function RunningStatusPill({ startTime, lastActivityAt, hasWaiting, progress }: 
 }
 
 const AgentMessage = React.memo(function AgentMessage({
-  m, roomId, projectDir, isLatest, ctx, lastActivityAt, progress, fallbackSession, onStop, onRetry, onPinToBoard, onPreviewFile, onOpenLightbox, onFileContextMenu
+  m, roomId, projectDir, isLatest, ctx, lastActivityAt, progress, bgTasks, fallbackSession, onStop, onRetry, onPinToBoard, onPreviewFile, onOpenLightbox, onFileContextMenu
 }: {
   m: Msg
   /** the room's current native session for this agent, for replies saved before messages carried one */
@@ -579,6 +583,8 @@ const AgentMessage = React.memo(function AgentMessage({
   lastActivityAt?: number
   /** last native phase reported by the harness while this agent is running */
   progress?: RunProgress
+  /** active Antigravity background tasks running in this room */
+  bgTasks?: BgTask[]
   roomId: string
   projectDir?: string
   isLatest?: boolean
@@ -591,6 +597,23 @@ const AgentMessage = React.memo(function AgentMessage({
 }) {
   const [copied, setCopied] = useState(false)
   const [idCopied, setIdCopied] = useState(false)
+  const [bgPopOpen, setBgPopOpen] = useState(false)
+  const bgPopRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!bgPopOpen) return
+    const onDown = (e: MouseEvent) => {
+      if (bgPopRef.current && !bgPopRef.current.contains(e.target as Node)) setBgPopOpen(false)
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setBgPopOpen(false)
+    }
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('keydown', onKey, true)
+    return () => {
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('keydown', onKey, true)
+    }
+  }, [bgPopOpen])
   const agent = allAgents.find(a => a === m.author)
   const sessionId = (m.session || fallbackSession || '').trim()
   const cls = agent ? agentClass[agent] : 'codex'
@@ -800,6 +823,47 @@ const AgentMessage = React.memo(function AgentMessage({
           </>
         )}
 
+        {isRunning && cleanBody.trim() && (
+          <div className="msg-running-foot" role="status" aria-live="polite">
+            <span className="live-spinner" aria-hidden="true" />
+            <span className="msg-running-label">{progress?.label || '后台任务运行中…'}</span>
+            {agent && (
+              <button type="button" className="msg-running-stop" onClick={() => onStop(agent)} title="停止当前运行中的任务">
+                <Square size={9} />
+                <span>停止</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {!isRunning && bgTasks && bgTasks.length > 0 && (
+          <div className="msg-bg-tasks-wrap" ref={bgPopRef}>
+            <button
+              type="button"
+              className={'msg-bg-tasks-trigger' + (bgPopOpen ? ' open' : '')}
+              onClick={() => setBgPopOpen(v => !v)}
+              aria-expanded={bgPopOpen}
+              title="查看 Antigravity 后台运行中的任务"
+            >
+              <Terminal size={12} className="bg-term-blink" />
+              <span>{bgTasks.length === 1 ? '1 task running' : `${bgTasks.length} tasks running`}</span>
+            </button>
+            {bgPopOpen && (
+              <div className="msg-bg-tasks-pop" role="region" aria-label="Background Tasks">
+                <div className="msg-bg-tasks-head">Background Tasks</div>
+                <div className="msg-bg-tasks-list">
+                  {bgTasks.map(t => (
+                    <div key={t.id} className="msg-bg-task-item" title={t.title}>
+                      <ChevronRight size={12} className="msg-bg-task-arrow" />
+                      <span>{t.title}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {!isRunning && steps.length > 0 && (
           <TurnChangedFilesBar
             steps={steps}
@@ -844,6 +908,7 @@ const AgentMessage = React.memo(function AgentMessage({
   prev.ctx === next.ctx &&
   prev.lastActivityAt === next.lastActivityAt &&
   prev.progress === next.progress &&
+  prev.bgTasks === next.bgTasks &&
   prev.fallbackSession === next.fallbackSession &&
   prev.m.session === next.m.session &&
   prev.m.id === next.m.id &&
@@ -924,6 +989,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [appVersion, setAppVersion] = useState('')
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null)
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [newRoomChoice, setNewRoomChoice] = useState<{ projectId: string; projectName: string; count: number } | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [typography, setTypography] = useState<TypographyPrefs>(() => loadTypography())
 
@@ -1252,9 +1318,24 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   useEffect(() => {
     let alive = true
+    const refreshSkills = () => {
+      void api.agentSkills(room).then(res => { if (alive) setAgentSkills(res) }).catch(() => {})
+    }
+    refreshSkills()
+    window.addEventListener('focus', refreshSkills)
+    return () => {
+      alive = false
+      window.removeEventListener('focus', refreshSkills)
+    }
+  }, [room, project?.id, current?.subdir])
+
+  const slashOpen = Boolean(slash)
+  useEffect(() => {
+    if (!slashOpen) return
+    let alive = true
     void api.agentSkills(room).then(res => { if (alive) setAgentSkills(res) }).catch(() => {})
     return () => { alive = false }
-  }, [room, project?.id, current?.subdir])
+  }, [slashOpen, room])
 
   // A preview or lightbox belongs to the room it was opened in; relative links would
   // otherwise resolve against the next room's project.
@@ -1630,11 +1711,39 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     } catch (e) { setError(cleanError(e)) }
   }
 
+  async function createRoomWithConsensus(pid: string, scope: 'shared' | 'own') {
+    try {
+      setNewRoomChoice(null)
+      setRoom(await api.room(pid, scope))
+    } catch (e) { setError(cleanError(e)) }
+  }
+
   async function newRoom(projectId?: string) {
     const pid = projectId || project?.id
     if (!pid) return
-    try { setRoom(await api.room(pid)) }
-    catch (e) { setError(cleanError(e)) }
+    const loaded = boardsByProject[pid]
+    let count = loaded
+      ? (loaded.scope === 'own'
+          ? Number(loaded.projectItemCount) || 0
+          : loaded.items.filter(i => i.status !== 'resolved').length)
+      : 0
+    if (!loaded) {
+      const anyRoom = tree?.rooms.find(r => r.project === pid)?.id
+      if (anyRoom) {
+        try {
+          const b = await api.boardGet(anyRoom)
+          count = b.scope === 'own'
+            ? Number(b.projectItemCount) || 0
+            : b.items.filter(i => i.status !== 'resolved').length
+        } catch {}
+      }
+    }
+    if (count > 0) {
+      const projectName = tree?.projects.find(p => p.id === pid)?.name || (project?.id === pid ? project?.name : '') || ''
+      setNewRoomChoice({ projectId: pid, projectName, count })
+      return
+    }
+    await createRoomWithConsensus(pid, 'shared')
   }
 
   async function commitRenameProject(id: string) {
@@ -2325,9 +2434,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   // AgentMessage is memoized and ignores callback identity, so hand it stable wrappers
   // that always call the latest handlers (otherwise retry on an old message
   // would send with stale access modes / models captured at that message's last render).
-  const latestHandlers = useRef({ handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu })
-  latestHandlers.current = { handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu }
+  const latestHandlers = useRef({ room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu })
+  latestHandlers.current = { room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu }
   const messageHandlers = useMemo(() => ({
+    onStop: (a: Agent) => { void api.stop(latestHandlers.current.room, a) },
     onRetry: (a: Agent, msgId: string) => latestHandlers.current.handleRetry(a, msgId),
     onPinToBoard: (content: string, sourceAgent: string, msgId: string) => { void latestHandlers.current.handlePinToBoard(content, sourceAgent, msgId) },
     onPreviewFile: (targetPath: string) => { void latestHandlers.current.handlePreviewFile(targetPath) },
@@ -2592,7 +2702,15 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                                         done={roomDoneAgents}
                                         justDone={roomJustDone}
                                       />
-                                      {!roomJobs.length && r.last_time ? (
+                                      {(tree?.bgTasks?.[r.id]?.length || 0) > 0 && (
+                                        <span
+                                          className="room-bg-term"
+                                          title={`后台任务运行中 (${tree!.bgTasks![r.id].length})：\n${tree!.bgTasks![r.id].map(t => '• ' + t.title).join('\n')}`}
+                                        >
+                                          <Terminal size={12} className="bg-term-blink" />
+                                        </span>
+                                      )}
+                                      {!roomJobs.length && !(tree?.bgTasks?.[r.id]?.length) && r.last_time ? (
                                         <span className="room-age">{formatCompactTimeAgo(r.last_time, stallNow)}</span>
                                       ) : null}
                                     </span>
@@ -2830,7 +2948,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                           ctx={lastByAgent.get(m.author) === m.id ? ctxUsage[m.author] : undefined}
                           lastActivityAt={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.lastActivityAt : undefined}
                           progress={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.progress : undefined}
-                          onStop={a => void api.stop(room, a)}
+                          bgTasks={m.author === 'Antigravity' && lastByAgent.get('Antigravity') === m.id ? tree?.bgTasks?.[room] : undefined}
+                          onStop={messageHandlers.onStop}
                           onRetry={messageHandlers.onRetry}
                           onPinToBoard={messageHandlers.onPinToBoard}
                           fallbackSession={roomSessions.get(m.author)}
@@ -3272,8 +3391,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
       {showBoard && project && room && (
         <RoomBoardPanel
-          key={project.id}
-          board={roomBoard ?? { room, project: project.id, enabled: true, updatedAt: 0, distilledBy: '', distilledAt: 0, items: [] }}
+          key={room}
+          board={roomBoard ?? { room, project: project.id, scope: 'shared', enabled: true, updatedAt: 0, distilledBy: '', distilledAt: 0, projectItemCount: 0, projectItems: [], items: [] }}
           facts={roomFacts}
           contextMode={contextMode}
           distilling={boardDistilling}
@@ -3292,6 +3411,19 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             catch (e) { showToast(cleanError(e), 'error') }
           }}
           onSwitchToShared={() => setContextModeFor('shared')}
+          onSetBoardScope={async scope => {
+            try {
+              setRoomBoard(await api.boardSetScope(room, scope))
+              showToast(scope === 'own' ? '本讨论已忽略项目共享共识' : '本讨论已开启继承项目共享共识')
+            } catch (e) { showToast(cleanError(e), 'error') }
+          }}
+          onImportProject={async itemIds => {
+            try {
+              const res = await api.boardImportProject(room, itemIds)
+              setRoomBoard(res.board)
+              showToast(res.addedCount > 0 ? `已导入 ${res.addedCount} 条到本讨论共识` : '本讨论已存在该共识')
+            } catch (e) { showToast(cleanError(e), 'error') }
+          }}
           onDistill={() => void handleDistillBoard()}
           onCopyItem={async content => {
             try {
@@ -3299,9 +3431,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               showToast('已复制整条共识')
             } catch (e) { showToast(cleanError(e), 'error') }
           }}
-          onAddItem={async (category, content) => {
+          onAddItem={async (category, content, scope) => {
             try {
-              const res = await api.boardAddItem(room, { category, content, source_agent: '我', pinned: true })
+              const res = await api.boardAddItem(room, { category, content, source_agent: '我', pinned: true, scope })
               setRoomBoard(res.board)
             } catch (e) { showToast(cleanError(e), 'error') }
           }}
@@ -3309,6 +3441,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             try {
               const res = await api.boardUpdateItem(room, id, patch)
               setRoomBoard(res.board)
+              if (patch.scope) {
+                showToast(patch.scope === 'project' ? '已设为项目共享共识' : '已转为仅本讨论生效')
+              }
             } catch (e) { showToast(cleanError(e), 'error') }
           }}
           onRemoveItem={async id => {
@@ -3394,6 +3529,16 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         }}
         onOpenRelease={url => {
           if (url) void api.openExternal(url)
+        }}
+      />
+
+      <NewRoomConsensusDialog
+        open={Boolean(newRoomChoice)}
+        projectName={newRoomChoice?.projectName || ''}
+        count={newRoomChoice?.count || 0}
+        onClose={() => setNewRoomChoice(null)}
+        onChoose={scope => {
+          if (newRoomChoice) void createRoomWithConsensus(newRoomChoice.projectId, scope)
         }}
       />
 

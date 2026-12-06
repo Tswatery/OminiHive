@@ -1,5 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
+import {DatabaseSync} from 'node:sqlite'
 import {mkdtempSync,mkdirSync,rmSync,existsSync,readFileSync,realpathSync,statSync,writeFileSync,chmodSync,readdirSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
@@ -679,6 +680,101 @@ test('reorderProjects persists sidebar order and room subdir scopes cwd safely',
   } finally {
     store.db.close()
     unlockTree(base)
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('同一文件夹的新讨论可选择项目共享共识或独立新共识', () => {
+  const base = mkdtempSync(path.join(tmpdir(), 'board-scope-'))
+  let s = new Store(path.join(base, 'store.sqlite'))
+  try {
+    const folder = path.join(base, 'project')
+    mkdirSync(folder)
+    const project = s.project(folder)
+    const shared = s.room(project, 'shared')
+    s.addBoardItem(shared, { category: 'constraint', content: '项目级硬约束：交付前必须打包', source_agent: '我', pinned: true })
+
+    const own = s.room(project, 'own')
+    const initial = s.getBoard(own)
+    assert.equal(initial.scope, 'own')
+    assert.equal(initial.items.length, 0)
+    assert.equal(initial.projectItemCount, 1)
+    assert.equal(s.get('SELECT board_scope FROM rooms WHERE id=?', own).board_scope, 'own')
+
+    const ownPrompt = s.buildAgentPrompt(own, 'Claude', '继续').prompt
+    assert.doesNotMatch(ownPrompt, /项目级硬约束/)
+    assert.doesNotMatch(ownPrompt, /项目共享共识黑板/)
+
+    s.addBoardItem(own, { category: 'decision', content: '本讨论自己的新背景', source_agent: '我' })
+    assert.equal(s.getBoard(shared).items.some(i => i.content === '本讨论自己的新背景'), false)
+    assert.equal(s.getBoard(own).items.some(i => i.content === '本讨论自己的新背景' && i.scope === 'room'), true)
+    assert.match(s.buildAgentPrompt(own, 'Claude', '继续').prompt, /本讨论共识黑板/)
+    assert.match(s.buildAgentPrompt(own, 'Claude', '继续').prompt, /本讨论自己的新背景/)
+
+    // Per-item scope toggle: promote a room item to project-wide shared, then demote back to room-only.
+    const ownItem = s.getBoard(own).items.find(i => i.content === '本讨论自己的新背景')
+    s.updateBoardItem(own, ownItem.id, { scope: 'project' })
+    assert.equal(s.getBoard(shared).items.some(i => i.id === ownItem.id && i.scope === 'project'), true)
+    s.updateBoardItem(own, ownItem.id, { scope: 'room' })
+    assert.equal(s.getBoard(shared).items.some(i => i.id === ownItem.id), false)
+    assert.equal(s.getBoard(own).items.some(i => i.id === ownItem.id && i.scope === 'room'), true)
+
+    // Per-item background import copies selected project-wide item into the own board without touching project board.
+    const projItem = s.getBoard(own).projectItems[0]
+    const imported = s.importProjectBoard(own, [projItem.id])
+    assert.equal(imported.addedCount, 1)
+    assert.equal(imported.board.items.length, 2)
+    assert.match(s.buildAgentPrompt(own, 'Claude', '继续').prompt, /项目级硬约束/)
+    assert.deepEqual(
+      s.getBoard(shared).items.map(i => i.content),
+      ['项目级硬约束：交付前必须打包'],
+    )
+
+    // Switching room to 'shared' keeps its session-level items visible alongside project-shared items.
+    const sharedView = s.setBoardScope(own, 'shared')
+    assert.equal(sharedView.scope, 'shared')
+    assert.equal(sharedView.items.some(i => i.content === '本讨论自己的新背景' && i.scope === 'room'), true)
+    assert.equal(sharedView.items.some(i => i.content === '项目级硬约束：交付前必须打包' && i.scope === 'project'), true)
+    assert.equal(s.setBoardScope(own, 'own').items.some(i => i.content === '本讨论自己的新背景'), true)
+
+    s.setBoardEnabled(own, false)
+    assert.doesNotMatch(s.buildAgentPrompt(own, 'Claude', '继续').prompt, /本讨论共识黑板/)
+    s.setBoardEnabled(own, true)
+
+    // Deleting the room must not leave its private items behind.
+    s.remove('room', own)
+    assert.equal(s.get('SELECT count(*) AS n FROM project_board_items WHERE scope_room=?', own).n, 0)
+  } finally {
+    s.db.close()
+    try { const d = path.join(base, 'project', '.ominihive', 'context'); chmodSync(d, 0o755); for (const n of readdirSync(d)) chmodSync(path.join(d, n), 0o755) } catch {}
+    rmSync(base, { recursive: true, force: true })
+  }
+})
+
+test('旧库缺少 project_board_items.scope_room 列时可平滑升级建索引', () => {
+  const base = mkdtempSync(path.join(tmpdir(), 'legacy-board-scope-'))
+  const file = path.join(base, 'workspace.sqlite')
+  try {
+    const legacy = new DatabaseSync(file)
+    legacy.exec(`
+      CREATE TABLE projects(id TEXT PRIMARY KEY,dir TEXT UNIQUE NOT NULL,name TEXT NOT NULL);
+      CREATE TABLE rooms(id TEXT PRIMARY KEY,project TEXT REFERENCES projects(id),title TEXT NOT NULL);
+      CREATE TABLE messages(id TEXT PRIMARY KEY,room TEXT REFERENCES rooms(id),author TEXT,body TEXT,log TEXT,status TEXT,time INTEGER);
+      CREATE TABLE project_boards(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,enabled INTEGER DEFAULT 1,updated_at INTEGER DEFAULT 0,distilled_by TEXT DEFAULT '',distilled_at INTEGER DEFAULT 0);
+      CREATE TABLE project_board_items(id TEXT PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,room TEXT NOT NULL,category TEXT NOT NULL,content TEXT NOT NULL,source_agent TEXT DEFAULT '',source_msg_id TEXT DEFAULT '',status TEXT DEFAULT 'active',pinned INTEGER DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+    `)
+    legacy.close()
+
+    const s = new Store(file)
+    try {
+      const cols = s.all('PRAGMA table_info(project_board_items)').map(c => c.name)
+      assert.equal(cols.includes('scope_room'), true)
+      const idxs = s.all('PRAGMA index_list(project_board_items)').map(i => i.name)
+      assert.equal(idxs.includes('by_board_scope'), true)
+    } finally {
+      s.db.close()
+    }
+  } finally {
     rmSync(base, { recursive: true, force: true })
   }
 })

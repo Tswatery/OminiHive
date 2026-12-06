@@ -27,15 +27,24 @@ function formatBoardPromptBlock(board) {
   if (!board || board.enabled === false) return ''
   const active = (board.items || []).filter(it => it && it.status !== 'resolved' && String(it.content || '').trim())
   if (!active.length) return ''
-  const lines = ['[项目共享共识黑板（高优先级背景，请严格遵守硬约束与已定决策）]']
-  for (const cat of ['constraint', 'decision', 'open', 'artifact']) {
-    for (const it of active) {
-      if (it.category !== cat) continue
-      const src = it.source_agent ? `（来源：${it.source_agent}）` : ''
-      const pin = it.pinned ? '📌 ' : ''
-      lines.push(`- [${BOARD_PROMPT_LABELS[cat]}] ${pin}${String(it.content).replace(/\n/g, '\n  ')}${src}`)
+  const roomItems = active.filter(it => it.scope === 'room')
+  const projectItems = active.filter(it => it.scope !== 'room')
+  const lines = []
+  const pushSection = (header, list) => {
+    if (!list.length) return
+    if (lines.length) lines.push('')
+    lines.push(header)
+    for (const cat of ['constraint', 'decision', 'open', 'artifact']) {
+      for (const it of list) {
+        if (it.category !== cat) continue
+        const src = it.source_agent ? `（来源：${it.source_agent}）` : ''
+        const pin = it.pinned ? '📌 ' : ''
+        lines.push(`- [${BOARD_PROMPT_LABELS[cat]}] ${pin}${String(it.content).replace(/\n/g, '\n  ')}${src}`)
+      }
     }
   }
+  pushSection('[本讨论共识黑板（高优先级背景，仅适用于当前讨论）]', roomItems)
+  pushSection('[项目共享共识黑板（高优先级背景，请严格遵守硬约束与已定决策）]', projectItems)
   return lines.join('\n')
 }
 
@@ -212,14 +221,15 @@ export class Store {
     // WAL + NORMAL stays crash-safe for the database while avoiding an fsync per streamed delta.
     this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,dir TEXT UNIQUE NOT NULL,name TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,project TEXT REFERENCES projects(id),title TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY,project TEXT REFERENCES projects(id),title TEXT NOT NULL,board_scope TEXT DEFAULT 'shared');
       CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,room TEXT REFERENCES rooms(id),author TEXT,body TEXT,log TEXT,status TEXT,time INTEGER,duration INTEGER DEFAULT 0,attachments TEXT DEFAULT '');
       CREATE INDEX IF NOT EXISTS by_room ON messages(room);
       CREATE TABLE IF NOT EXISTS sessions(room TEXT REFERENCES rooms(id),agent TEXT,native TEXT,PRIMARY KEY(room,agent));
       CREATE TABLE IF NOT EXISTS session_seen(room TEXT NOT NULL,agent TEXT NOT NULL,native TEXT NOT NULL,msg_id TEXT NOT NULL,PRIMARY KEY(room,agent,native,msg_id));
       CREATE TABLE IF NOT EXISTS project_boards(project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,enabled INTEGER DEFAULT 1,updated_at INTEGER DEFAULT 0,distilled_by TEXT DEFAULT '',distilled_at INTEGER DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS project_board_items(id TEXT PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,room TEXT NOT NULL,category TEXT NOT NULL,content TEXT NOT NULL,source_agent TEXT DEFAULT '',source_msg_id TEXT DEFAULT '',status TEXT DEFAULT 'active',pinned INTEGER DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS project_board_items(id TEXT PRIMARY KEY,project TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,room TEXT NOT NULL,category TEXT NOT NULL,content TEXT NOT NULL,source_agent TEXT DEFAULT '',source_msg_id TEXT DEFAULT '',status TEXT DEFAULT 'active',pinned INTEGER DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,scope_room TEXT DEFAULT '');
       CREATE INDEX IF NOT EXISTS by_board_project ON project_board_items(project);
+      CREATE TABLE IF NOT EXISTS room_board_meta(room TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,enabled INTEGER DEFAULT 1,updated_at INTEGER DEFAULT 0,distilled_by TEXT DEFAULT '',distilled_at INTEGER DEFAULT 0);
       UPDATE messages SET status='中断' WHERE status='执行中';`)
     try { this.db.exec('ALTER TABLE messages ADD COLUMN duration INTEGER DEFAULT 0') } catch {}
     try { this.db.exec("ALTER TABLE messages ADD COLUMN attachments TEXT DEFAULT ''") } catch {}
@@ -230,6 +240,9 @@ export class Store {
     // 0 = derived from the first message, 1 = synced from a native client, 2 = AI-generated summary.
     try { this.db.exec('ALTER TABLE rooms ADD COLUMN title_auto INTEGER DEFAULT 0') } catch {}
     try { this.db.exec("ALTER TABLE rooms ADD COLUMN subdir TEXT DEFAULT ''") } catch {}
+    try { this.db.exec("ALTER TABLE rooms ADD COLUMN board_scope TEXT DEFAULT 'shared'") } catch {}
+    try { this.db.exec("ALTER TABLE project_board_items ADD COLUMN scope_room TEXT DEFAULT ''") } catch {}
+    try { this.db.exec('CREATE INDEX IF NOT EXISTS by_board_scope ON project_board_items(project,scope_room)') } catch {}
     try { this.db.exec('ALTER TABLE projects ADD COLUMN sort_order INTEGER DEFAULT 0') } catch {}
     try { this.db.exec('UPDATE projects SET sort_order=rowid WHERE COALESCE(sort_order,0)=0') } catch {}
     if (this.get("SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_boards'")) this._migrateRoomBoards()
@@ -317,14 +330,20 @@ export class Store {
     }
   }
 
-  room(project) {
+  room(project, boardScope = 'shared') {
+    const scope = boardScope === 'own' ? 'own' : 'shared'
     const empty = this.get(
-      `SELECT r.id FROM rooms r WHERE r.project=? AND r.title='新讨论' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.room=r.id) ORDER BY r.rowid DESC LIMIT 1`,
-      project
+      `SELECT r.id FROM rooms r WHERE r.project=? AND r.title='新讨论' AND COALESCE(r.board_scope,'shared')=?
+       AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.room=r.id) ORDER BY r.rowid DESC LIMIT 1`,
+      project, scope
     )
-    if (empty) return empty.id
+    if (empty) {
+      if (scope === 'own') this._ensureRoomBoardMeta(empty.id)
+      return empty.id
+    }
     const id = randomUUID()
-    this.run('INSERT INTO rooms(id,project,title,title_locked) VALUES(?,?,?,0)', id, project, '新讨论')
+    this.run('INSERT INTO rooms(id,project,title,title_locked,board_scope) VALUES(?,?,?,0,?)', id, project, '新讨论', scope)
+    if (scope === 'own') this._ensureRoomBoardMeta(id)
     return id
   }
 
@@ -453,6 +472,11 @@ export class Store {
     return this.all('SELECT * FROM messages WHERE room=? ORDER BY rowid', room)
   }
 
+  /** Lightweight projection for context archive / external sync without multi-MB attachment blobs. */
+  messagesForArchive(room) {
+    return this.all('SELECT id, room, author, body, log, status, time, duration, session FROM messages WHERE room=? ORDER BY rowid', room)
+  }
+
   /**
    * Incremental read for the UI: `known` maps message id -> signature the renderer
    * already has. Only new/changed rows are returned (with attachment previews slimmed),
@@ -479,9 +503,18 @@ export class Store {
   syncArchive(room) {
     const project = this.get('SELECT p.dir, p.name FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
     if (!project) return new Map()
-    const allMsgs = this.messages(room)
+    const allMsgs = this.messagesForArchive(room)
     const board = this.getBoard(room)
     return syncRoomArchive(project.dir, room, allMsgs, board)
+  }
+
+  _ensureRoomBoardMeta(room) {
+    if (!room) return
+    this.run(
+      `INSERT INTO room_board_meta(room,enabled,updated_at) VALUES(?,1,0)
+       ON CONFLICT(room) DO NOTHING`,
+      room
+    )
   }
 
   _boardProject(room) {
@@ -490,41 +523,99 @@ export class Store {
     return row.project
   }
 
-  _syncBoardFiles(room) {
+  /** A room either follows the project-wide board or keeps its own new consensus. */
+  _roomBoardScope(room) {
+    const row = this.get('SELECT board_scope FROM rooms WHERE id=?', room)
+    return row?.board_scope === 'own' ? 'own' : 'shared'
+  }
+
+  _syncBoardFiles(room, syncAllShared = false) {
     const board = this.getBoard(room)
     const project = this.get('SELECT dir FROM projects WHERE id=?', board.project)
-    for (const r of this.all('SELECT id FROM rooms WHERE project=?', board.project)) {
-      syncRoomBoardFile(project.dir, r.id, board)
+    if (!project?.dir) return board
+    if (syncAllShared || board.scope === 'shared') {
+      const sharedRooms = this.all("SELECT id FROM rooms WHERE project=? AND COALESCE(board_scope,'shared')='shared'", board.project).map(r => r.id)
+      const targetSet = new Set([room, ...sharedRooms])
+      for (const id of targetSet) {
+        syncRoomBoardFile(project.dir, id, id === room ? board : this.getBoard(id))
+      }
+    } else {
+      syncRoomBoardFile(project.dir, room, board)
     }
     return board
   }
 
   getBoard(room) {
-    const project = this.get('SELECT project FROM rooms WHERE id=?', room)?.project || ''
-    const meta = this.get('SELECT enabled,updated_at,distilled_by,distilled_at FROM project_boards WHERE project=?', project)
-    const items = this.all(
-      `SELECT id, room, category, content, source_agent, source_msg_id, status, pinned, created_at, updated_at
-       FROM project_board_items WHERE project=?
-       ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, pinned DESC, created_at ASC, id ASC`,
-      project
-    ).map(r => ({
-      ...r,
+    const row = this.get('SELECT project, board_scope FROM rooms WHERE id=?', room)
+    const project = row?.project || ''
+    const scope = row?.board_scope === 'own' ? 'own' : 'shared'
+    const roomMeta = this.get('SELECT enabled,updated_at,distilled_by,distilled_at FROM room_board_meta WHERE room=?', room)
+    const projMeta = this.get('SELECT enabled,updated_at,distilled_by,distilled_at FROM project_boards WHERE project=?', project)
+    const meta = scope === 'own' ? roomMeta : (projMeta || roomMeta)
+    const mapRow = r => ({
+      id: r.id,
+      room: r.room,
+      scope: r.scope_room ? 'room' : 'project',
+      category: r.category,
+      content: r.content,
+      source_agent: r.source_agent,
+      source_msg_id: r.source_msg_id,
+      status: r.status,
       pinned: Boolean(r.pinned),
       created_at: Number(r.created_at) || 0,
       updated_at: Number(r.updated_at) || 0
-    }))
+    })
+    const items = (scope === 'own'
+      ? this.all(
+          `SELECT id, room, scope_room, category, content, source_agent, source_msg_id, status, pinned, created_at, updated_at
+           FROM project_board_items WHERE project=? AND scope_room=?
+           ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, pinned DESC, created_at ASC, id ASC`,
+          project, room
+        )
+      : this.all(
+          `SELECT id, room, scope_room, category, content, source_agent, source_msg_id, status, pinned, created_at, updated_at
+           FROM project_board_items WHERE project=? AND (scope_room='' OR scope_room=?)
+           ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, CASE WHEN scope_room='' THEN 1 ELSE 0 END, pinned DESC, created_at ASC, id ASC`,
+          project, room
+        )
+    ).map(mapRow)
+    const projectItems = scope === 'own'
+      ? this.all(
+          `SELECT id, room, scope_room, category, content, source_agent, source_msg_id, status, pinned, created_at, updated_at
+           FROM project_board_items WHERE project=? AND scope_room='' AND status!='resolved'
+           ORDER BY pinned DESC, created_at ASC, id ASC`,
+          project
+        ).map(mapRow)
+      : []
+    const updatedAt = Math.max(Number(roomMeta?.updated_at) || 0, scope === 'shared' ? (Number(projMeta?.updated_at) || 0) : 0)
+    const distilledAt = Math.max(Number(roomMeta?.distilled_at) || 0, scope === 'shared' ? (Number(projMeta?.distilled_at) || 0) : 0)
+    const distilledBy = (Number(roomMeta?.distilled_at) || 0) >= (Number(projMeta?.distilled_at) || 0)
+      ? String(roomMeta?.distilled_by || projMeta?.distilled_by || '')
+      : String(projMeta?.distilled_by || roomMeta?.distilled_by || '')
     return {
-      room, project,
+      room, project, scope,
       enabled: meta ? Boolean(meta.enabled) : true,
-      updatedAt: Number(meta?.updated_at) || 0,
-      distilledBy: String(meta?.distilled_by || ''),
-      distilledAt: Number(meta?.distilled_at) || 0,
+      updatedAt,
+      distilledBy,
+      distilledAt,
+      projectItemCount: projectItems.length,
+      projectItems,
       items
     }
   }
 
-  _touchBoard(project, enabled = null) {
+  _touchBoard(project, enabled = null, room = '', scope = 'shared') {
     const now = Date.now()
+    if (scope === 'own') {
+      if (!room) throw Error('讨论 ID 不能为空')
+      this._ensureRoomBoardMeta(room)
+      if (enabled === null) {
+        this.run('UPDATE room_board_meta SET updated_at=? WHERE room=?', now, room)
+      } else {
+        this.run('UPDATE room_board_meta SET enabled=?, updated_at=? WHERE room=?', enabled ? 1 : 0, now, room)
+      }
+      return now
+    }
     if (enabled === null) {
       this.run(
         `INSERT INTO project_boards(project,enabled,updated_at) VALUES(?,1,?)
@@ -543,30 +634,90 @@ export class Store {
 
   setBoardEnabled(room, enabled) {
     const project = this._boardProject(room)
-    this._touchBoard(project, Boolean(enabled))
+    const scope = this._roomBoardScope(room)
+    this._touchBoard(project, Boolean(enabled), room, scope)
     return this._syncBoardFiles(room)
   }
 
-  addBoardItem(room, { category = 'decision', content = '', source_agent = '', source_msg_id = '', pinned = true } = {}) {
+  /** Switch a room between the project-wide board and its own new-consensus board. */
+  setBoardScope(room, scope) {
     const project = this._boardProject(room)
+    const next = scope === 'own' ? 'own' : 'shared'
+    this.run('UPDATE rooms SET board_scope=? WHERE id=?', next, room)
+    if (next === 'own') this._ensureRoomBoardMeta(room)
+    return this._syncBoardFiles(room)
+  }
+
+  /** Copy active project consensus items (all or selected IDs) into a room's own consensus. */
+  importProjectBoard(room, itemIds = null) {
+    const project = this._boardProject(room)
+    const idFilter = Array.isArray(itemIds) && itemIds.length ? new Set(itemIds.map(String)) : null
+    if (!idFilter && this._roomBoardScope(room) !== 'own') throw Error('当前讨论使用的是项目共享共识，无需导入')
+    const norm = value => String(value || '').toLowerCase().replace(/[\s，。,.!?！？:：\-]+/g, '')
+    const existing = new Set(
+      this.all(
+        "SELECT category, content FROM project_board_items WHERE project=? AND scope_room=? AND status!='resolved'",
+        project, room
+      ).map(x => `${x.category}:${norm(x.content)}`)
+    )
+    const source = this.all(
+      `SELECT id, room, category, content, source_agent, source_msg_id, pinned
+       FROM project_board_items
+       WHERE project=? AND scope_room='' AND status!='resolved'
+       ORDER BY created_at ASC, id ASC`,
+      project
+    ).filter(row => !idFilter || idFilter.has(row.id))
+    const now = Date.now()
+    let addedCount = 0
+    this.db.exec('BEGIN')
+    try {
+      for (const row of source) {
+        const key = `${row.category}:${norm(row.content)}`
+        if (existing.has(key)) continue
+        existing.add(key)
+        this.run(
+          `INSERT INTO project_board_items(id,project,room,category,content,source_agent,source_msg_id,status,pinned,created_at,updated_at,scope_room)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+          randomUUID(), project, row.room, row.category, row.content, String(row.source_agent || ''),
+          String(row.source_msg_id || ''), 'active', row.pinned ? 1 : 0, now + addedCount, now + addedCount, room
+        )
+        addedCount++
+      }
+      this._touchBoard(project, null, room, 'own')
+      this.db.exec('COMMIT')
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
+    return { board: this._syncBoardFiles(room), addedCount }
+  }
+
+  addBoardItem(room, { category = 'decision', content = '', source_agent = '', source_msg_id = '', pinned = true, scope = '' } = {}) {
+    const project = this._boardProject(room)
+    const roomScope = this._roomBoardScope(room)
+    const itemScope = scope === 'room' ? 'room' : (scope === 'project' ? 'project' : (roomScope === 'own' ? 'room' : 'project'))
+    const scopeRoom = itemScope === 'room' ? room : ''
     const clean = cleanBoardContent(content)
     if (!clean) throw Error('共识条目内容不能为空')
     const cat = normalizeBoardCategory(category)
     const id = randomUUID()
     const now = Date.now()
     this.run(
-      `INSERT INTO project_board_items(id,project,room,category,content,source_agent,source_msg_id,status,pinned,created_at,updated_at)
-       VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-      id, project, room, cat, clean, String(source_agent || '').slice(0, 32), String(source_msg_id || '').slice(0, 64), 'active', pinned ? 1 : 0, now, now
+      `INSERT INTO project_board_items(id,project,room,category,content,source_agent,source_msg_id,status,pinned,created_at,updated_at,scope_room)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+      id, project, room, cat, clean, String(source_agent || '').slice(0, 32), String(source_msg_id || '').slice(0, 64), 'active', pinned ? 1 : 0, now, now, scopeRoom
     )
-    this._touchBoard(project)
-    const board = this._syncBoardFiles(room)
-    return { item: board.items.find(x => x.id === id) || null, board }
+    this._touchBoard(project, null, room, itemScope === 'room' ? 'own' : 'shared')
+    const board = this._syncBoardFiles(room, itemScope === 'project')
+    return { item: board.items.find(x => x.id === id) || board.projectItems?.find(x => x.id === id) || null, board }
   }
 
   updateBoardItem(room, itemId, patch = {}) {
     const project = this._boardProject(room)
-    const cur = this.get('SELECT * FROM project_board_items WHERE id=? AND project=?', itemId, project)
+    const cur = this.get(
+      "SELECT * FROM project_board_items WHERE id=? AND project=? AND (scope_room='' OR scope_room=?)",
+      itemId, project, room
+    )
     if (!cur) throw Error('未找到该共识条目')
     const nextCategory = patch.category != null ? normalizeBoardCategory(patch.category) : cur.category
     const nextContent = patch.content != null
@@ -575,29 +726,41 @@ export class Store {
     if (!nextContent) throw Error('共识条目内容不能为空')
     const nextStatus = patch.status === 'resolved' ? 'resolved' : (patch.status === 'active' ? 'active' : cur.status)
     const nextPinned = typeof patch.pinned === 'boolean' ? (patch.pinned ? 1 : 0) : cur.pinned
+    const nextScopeRoom = patch.scope === 'room' ? room : (patch.scope === 'project' ? '' : cur.scope_room)
     const now = Date.now()
     this.run(
-      'UPDATE project_board_items SET category=?, content=?, status=?, pinned=?, updated_at=? WHERE id=? AND project=?',
-      nextCategory, nextContent, nextStatus, nextPinned, now, itemId, project
+      'UPDATE project_board_items SET category=?, content=?, status=?, pinned=?, scope_room=?, updated_at=? WHERE id=? AND project=?',
+      nextCategory, nextContent, nextStatus, nextPinned, nextScopeRoom, now, itemId, project
     )
-    this._touchBoard(project)
-    const board = this._syncBoardFiles(room)
-    return { item: board.items.find(x => x.id === itemId) || null, board }
+    const touchedProject = cur.scope_room === '' || nextScopeRoom === ''
+    this._touchBoard(project, null, room, nextScopeRoom ? 'own' : 'shared')
+    if (touchedProject && nextScopeRoom) this._touchBoard(project, null, room, 'shared')
+    const board = this._syncBoardFiles(room, touchedProject)
+    return { item: board.items.find(x => x.id === itemId) || board.projectItems?.find(x => x.id === itemId) || null, board }
   }
 
   removeBoardItem(room, itemId) {
     const project = this._boardProject(room)
+    const cur = this.get(
+      "SELECT scope_room FROM project_board_items WHERE id=? AND project=? AND (scope_room='' OR scope_room=?)",
+      itemId, project, room
+    )
+    if (!cur) return this.getBoard(room)
     this.run('DELETE FROM project_board_items WHERE id=? AND project=?', itemId, project)
-    this._touchBoard(project)
-    return this._syncBoardFiles(room)
+    const wasProject = cur.scope_room === ''
+    this._touchBoard(project, null, room, wasProject ? 'shared' : 'own')
+    return this._syncBoardFiles(room, wasProject)
   }
 
   applyDistilledBoard(room, incoming = [], distilledBy = '') {
     const project = this._boardProject(room)
+    const scope = this._roomBoardScope(room)
+    const scopeClause = scope === 'own' ? 'scope_room=?' : "scope_room=''"
+    const scopeParams = scope === 'own' ? [room] : []
     const now = Date.now()
     const retained = this.all(
-      "SELECT category, content FROM project_board_items WHERE project=? AND (pinned=1 OR room<>?) AND status!='resolved'",
-      project, room
+      `SELECT category, content FROM project_board_items WHERE project=? AND ${scopeClause} AND (pinned=1 OR room<>?) AND status!='resolved'`,
+      project, ...scopeParams, room
     )
     const norm = s => String(s || '').toLowerCase().replace(/[\s，。,.!?！？:：\-]+/g, '')
     const retainedKeys = new Set(retained.map(x => `${x.category}:${norm(x.content)}`))
@@ -606,7 +769,7 @@ export class Store {
     this.db.exec('BEGIN')
     try {
       // Preserve every human-pinned item and resolved archive; replace only prior AI-distilled active entries.
-      this.run("DELETE FROM project_board_items WHERE project=? AND room=? AND pinned=0 AND status='active'", project, room)
+      this.run(`DELETE FROM project_board_items WHERE project=? AND ${scopeClause} AND room=? AND pinned=0 AND status='active'`, project, ...scopeParams, room)
       for (const row of incoming) {
         if (!row) continue
         const cat = normalizeBoardCategory(row.category)
@@ -616,17 +779,19 @@ export class Store {
         if (retainedKeys.has(key)) continue
         retainedKeys.add(key)
         this.run(
-          `INSERT INTO project_board_items(id,project,room,category,content,source_agent,source_msg_id,status,pinned,created_at,updated_at)
-           VALUES(?,?,?,?,?,?,?,?,0,?,?)`,
-          randomUUID(), project, room, cat, content, String(row.source_agent || '').slice(0, 32), '', 'active', now + addedCount, now + addedCount
+          `INSERT INTO project_board_items(id,project,room,category,content,source_agent,source_msg_id,status,pinned,created_at,updated_at,scope_room)
+           VALUES(?,?,?,?,?,?,?,?,0,?,?,?)`,
+          randomUUID(), project, room, cat, content, String(row.source_agent || '').slice(0, 32), '', 'active', now + addedCount, now + addedCount, scope === 'own' ? room : ''
         )
         addedCount++
       }
-      this._touchBoard(project)
-      this.run(
-        'UPDATE project_boards SET distilled_by=?, distilled_at=? WHERE project=?',
-        String(distilledBy || '').slice(0, 80), now, project
-      )
+      this._touchBoard(project, null, room, scope)
+      if (scope === 'own') {
+        this._ensureRoomBoardMeta(room)
+        this.run('UPDATE room_board_meta SET distilled_by=?, distilled_at=? WHERE room=?', String(distilledBy || '').slice(0, 80), now, room)
+      } else {
+        this.run('UPDATE project_boards SET distilled_by=?, distilled_at=? WHERE project=?', String(distilledBy || '').slice(0, 80), now, project)
+      }
       this.db.exec('COMMIT')
     } catch (e) {
       this.db.exec('ROLLBACK')
@@ -672,6 +837,8 @@ export class Store {
         this.run('DELETE FROM session_seen WHERE room=?', room.id)
         this.run('DELETE FROM sessions WHERE room=?', room.id)
         this.run('DELETE FROM messages WHERE room=?', room.id)
+        this.run('DELETE FROM room_board_meta WHERE room=?', room.id)
+        this.run('DELETE FROM project_board_items WHERE scope_room=?', room.id)
         this.run('DELETE FROM rooms WHERE id=?', room.id)
       }
       if (kind === 'project') this.run('DELETE FROM projects WHERE id=?', id)
@@ -798,7 +965,7 @@ export class Store {
     let factsBlock = ''
     if (unseen.length > 0 || shouldIncludeBoard) {
       const projectDir = options?.projectDir || this.get('SELECT p.dir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)?.dir || ''
-      const facts = collectWorkspaceFacts(projectDir, unseen)
+      const facts = collectWorkspaceFacts(projectDir, unseen, options?.gitFacts || null)
       factsBlock = formatWorkspaceFactsBlock(facts)
       if (factsBlock) blocks.push(factsBlock)
     }
@@ -904,9 +1071,9 @@ export class Store {
     const runs = []
 
     const board = this.getBoard(room)
-    const archiveMap = syncRoomArchive(project.dir, room, this.messages(room), board)
+    const archiveMap = syncRoomArchive(project.dir, room, this.messagesForArchive(room), board)
     const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
-    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: workDir, board }
+    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: workDir, board, gitFacts: options?.gitFacts || null }
 
     const agentPrompts = new Map()
     for (const agent of agents) {
@@ -977,11 +1144,11 @@ export class Store {
 
     const now = Date.now()
     const runs = []
-    const allMessages = this.messages(room)
+    const allMessages = this.messagesForArchive(room)
     const board = this.getBoard(room)
     const archiveMap = syncRoomArchive(project.dir, room, allMessages, board)
     const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
-    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: workDir, board }
+    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: workDir, board, gitFacts: options?.gitFacts || null }
 
     const lastUserRow = this.get("SELECT rowid, body FROM messages WHERE room=? AND author='我' ORDER BY rowid DESC LIMIT 1", room)
     const fallbackTask = extractTaskFromUserBody(lastUserRow?.body || '') || SILENT_RESUME_PROMPT

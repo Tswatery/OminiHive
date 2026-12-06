@@ -21,7 +21,7 @@ export const names = {
   Grok: 'grok',
   Hermes: 'hermes',
   Pi: 'pi',
-  MiniMax: 'minimax',
+  MiniMax: 'mcode',
   DeepSeek: 'dsh',
   OhMyPi: 'omp',
   WorkBuddy: 'codebuddy'

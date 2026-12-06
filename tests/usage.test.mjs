@@ -226,7 +226,7 @@ test('antigravity desktop tool policy follows access mode', async () => {
   assert.equal(autoApprovalPayload({ kind: 'question', options: [{ id: 'once', payload: {} }] }), null)
 })
 
-test('volcengine coding plan maps into unified ProviderQuota windows and states', () => {
+test('volcengine coding plan maps into unified ProviderQuota windows and states', async () => {
   const ready = mapVolcQuota({
     state: 'ready',
     checkedAt: 1796002100000,
@@ -251,6 +251,19 @@ test('volcengine coding plan maps into unified ProviderQuota windows and states'
 
   const empty = mapVolcQuota({ state: 'empty', message: '无生效套餐' })
   assert.equal(empty.state, 'unavailable')
+
+  // Coding Plan usage needs Ark SSO STS; a plain API-key login must surface as a login state,
+  // not as an authoritative empty/error quota.
+  const { readPlan } = await import('../desktop/volc-quota.mjs')
+  const sso = readPlan({
+    items: [{
+      product: 'coding-plan',
+      subscribed: false,
+      error: 'GetCodingPlanUsage requires Volcengine Ark SSO STS, please run `arkcli auth login volc-sso`: CredentialInvalid (HTTP 401)'
+    }]
+  })
+  assert.equal(sso.state, 'login')
+  assert.match(sso.message, /登录/)
 })
 
 test('antigravityContextFromGenerators resets usage after a completed checkpoint step', () => {

@@ -54,6 +54,8 @@ export function useAgentPrefs() {
   const [loadingModels, setLoadingModels] = useState<Partial<Record<Agent, boolean>>>({})
   const [hints, setHints] = useState<Partial<Record<Agent, string>>>({})
   const requests = useRef<Partial<Record<Agent, number>>>({})
+  const catalogRef = useRef(catalog)
+  catalogRef.current = catalog
 
   useEffect(() => { localStorage.setItem('ominihive:writes', JSON.stringify(accessModes)) }, [accessModes])
   useEffect(() => { localStorage.setItem('ominihive:providers', JSON.stringify(providers)) }, [providers])
@@ -84,9 +86,11 @@ export function useAgentPrefs() {
       setHints(h => ({ ...h, [a]: '' }))
     } catch {
       if (requests.current[a] !== request) return
-      setCatalog(c => ({ ...c, [a]: cached }))
+      // A failed refresh must not wipe a list we already know about.
+      const kept = cached.length ? cached : (catalogRef.current[a] || [])
+      setCatalog(c => ({ ...c, [a]: cached.length ? cached : (c[a] || []) }))
       setLoadedModels(l => ({ ...l, [a]: true }))
-      setHints(h => ({ ...h, [a]: cached.length ? '刷新失败，显示缓存' : '' }))
+      setHints(h => ({ ...h, [a]: kept.length ? '刷新失败，显示缓存' : '读取模型失败，点开重试' }))
     } finally {
       if (requests.current[a] === request) {
         setLoadingModels(prev => ({ ...prev, [a]: false }))

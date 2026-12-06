@@ -279,6 +279,27 @@ export function syncRoomBoardFile(projectDir, roomId, board) {
   }
 }
 
+const MANIFEST_NAME = '.manifest.json'
+
+function loadDiskManifest(dir) {
+  const file = path.join(dir, MANIFEST_NAME)
+  if (!existsSync(file)) return { entries: new Map(), boardKey: '' }
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    const entries = new Map()
+    if (parsed && typeof parsed.entries === 'object' && parsed.entries) {
+      for (const [id, val] of Object.entries(parsed.entries)) {
+        if (val && typeof val.key === 'string' && Array.isArray(val.files) && val.meta) {
+          entries.set(id, val)
+        }
+      }
+    }
+    return { entries, boardKey: String(parsed?.boardKey || '') }
+  } catch {
+    return { entries: new Map(), boardKey: '' }
+  }
+}
+
 export function syncRoomArchive(projectDir, roomId, messages = [], board = null) {
   const map = new Map()
   if (!projectDir || !roomId || !existsSync(projectDir)) return map
@@ -289,13 +310,40 @@ export function syncRoomArchive(projectDir, roomId, messages = [], board = null)
   const valid = numbered.filter(({ m }) => m && m.status !== '执行中' && String(m.body || '').trim().length > 0)
   if (!valid.length) return map
 
-  ensureGitExcluded(projectDir)
   const rootDir = path.join(projectDir, ARCHIVE_ROOT_NAME)
   const ctxDir = path.join(rootDir, 'context')
   const dir = path.join(ctxDir, roomId)
   const relDir = roomArchiveRelDir(roomId)
-  let cache = archiveCache.get(dir)
-  if (!cache) { cache = new Map(); archiveCache.set(dir, cache) }
+  let state = archiveCache.get(dir)
+  if (!state) {
+    state = loadDiskManifest(dir)
+    archiveCache.set(dir, state)
+  }
+  const cache = state.entries
+  const hasBoard = Boolean(board && Array.isArray(board.items) && board.items.length > 0)
+  const boardKey = hasBoard
+    ? `${board.updatedAt || 0}:${board.scope || ''}:${board.items.map(i => `${i.id}:${i.updated_at || 0}:${i.status}:${i.scope || ''}`).join(',')}`
+    : ''
+
+  // Fast path: if every message and the board match the cached/persisted manifest and index.md
+  // is present on disk, skip unlocking, writing, and re-locking the directory completely.
+  let needsWrite = !existsSync(path.join(dir, 'index.md')) || state.boardKey !== boardKey || cache.size !== valid.length
+  if (!needsWrite) {
+    for (const { m, seq } of valid) {
+      const pad = String(seq).padStart(3, '0')
+      const base = `${pad}-${safeName(m.author)}`
+      const body = String(m.body || '').trim()
+      const log = String(m.log || '')
+      const key = `${base}|${m.status}|${body.length}|${log.length}`
+      const entry = cache.get(m.id)
+      if (!entry || entry.key !== key) { needsWrite = true; break }
+      map.set(m.id, entry.meta)
+    }
+    if (!needsWrite) return map
+    map.clear()
+  }
+
+  ensureGitExcluded(projectDir)
 
   try {
     mkdirSync(ctxDir, { recursive: true })
@@ -309,7 +357,7 @@ export function syncRoomArchive(projectDir, roomId, messages = [], board = null)
       ''
     ]
     const keep = new Set(['index.md'])
-    if (board && Array.isArray(board.items) && board.items.length > 0) {
+    if (hasBoard) {
       writeReadOnlyFile(path.join(dir, 'board.md'), renderBoardMarkdown(board))
       keep.add('board.md')
     }
@@ -323,7 +371,8 @@ export function syncRoomArchive(projectDir, roomId, messages = [], board = null)
       const log = String(m.log || '')
       const key = `${base}|${m.status}|${body.length}|${log.length}`
       let entry = cache.get(m.id)
-      if (!entry || entry.key !== key || !existsSync(path.join(dir, msgFile))) {
+      const filesExist = entry && entry.key === key && entry.files.every(f => existsSync(path.join(dir, f)))
+      if (!filesExist) {
         writeReadOnlyFile(path.join(dir, msgFile), renderMessageMarkdown(m, seq))
         const steps = m.author === '我' ? [] : parseTraceSteps(log)
         let traceFile = ''
@@ -356,12 +405,14 @@ export function syncRoomArchive(projectDir, roomId, messages = [], board = null)
     }
 
     writeReadOnlyFile(path.join(dir, 'index.md'), indexLines.join('\n') + '\n')
+    const manifestObj = { boardKey, entries: Object.fromEntries(nextCache.entries()) }
+    writeReadOnlyFile(path.join(dir, MANIFEST_NAME), JSON.stringify(manifestObj))
     // Drop files from older numbering schemes / removed messages so stale paths cannot mislead.
     for (const name of readdirSync(dir)) {
       if (keep.has(name) || !name.endsWith('.md')) continue
       try { chmodSync(path.join(dir, name), 0o644); unlinkSync(path.join(dir, name)) } catch {}
     }
-    archiveCache.set(dir, nextCache)
+    archiveCache.set(dir, { entries: nextCache, boardKey })
     lockDir(dir)
   } catch {
     // Non-fatal: never block sending if filesystem denies archive write

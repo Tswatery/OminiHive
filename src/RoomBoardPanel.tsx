@@ -5,7 +5,10 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Download,
   GitBranch,
+  Globe,
+  MessageSquare,
   Pencil,
   Pin,
   PinOff,
@@ -25,6 +28,7 @@ export type BoardCategory = 'constraint' | 'decision' | 'open' | 'artifact'
 export type BoardItem = {
   id: string
   room: string
+  scope?: 'room' | 'project'
   category: BoardCategory
   content: string
   source_agent: string
@@ -38,10 +42,14 @@ export type BoardItem = {
 export type RoomBoard = {
   project: string
   room: string
+  scope: 'shared' | 'own'
   enabled: boolean
   updatedAt: number
   distilledBy?: string
   distilledAt?: number
+  /** Active items in the project-wide board, shown muted when room ignores project consensus so user can import per item. */
+  projectItemCount?: number
+  projectItems?: BoardItem[]
   items: BoardItem[]
 }
 
@@ -142,6 +150,8 @@ export function RoomBoardPanel({
   onClose,
   onToggleEnabled,
   onSwitchToShared,
+  onSetBoardScope,
+  onImportProject,
   onDistill,
   onAddItem,
   onCopyItem,
@@ -161,15 +171,18 @@ export function RoomBoardPanel({
   onClose: () => void
   onToggleEnabled: (enabled: boolean) => void
   onSwitchToShared: () => void
+  onSetBoardScope: (scope: 'shared' | 'own') => void | Promise<void>
+  onImportProject: (itemIds?: string[]) => void | Promise<void>
   onDistill: () => void
-  onAddItem: (category: BoardCategory, content: string) => Promise<void>
+  onAddItem: (category: BoardCategory, content: string, scope: 'room' | 'project') => Promise<void>
   onCopyItem: (content: string) => Promise<void>
-  onUpdateItem: (id: string, patch: Partial<Pick<BoardItem, 'content' | 'category' | 'status' | 'pinned'>>) => Promise<void>
+  onUpdateItem: (id: string, patch: Partial<Pick<BoardItem, 'content' | 'category' | 'status' | 'pinned' | 'scope'>>) => Promise<void>
   onRemoveItem: (id: string) => Promise<void>
   onPreviewFile: (path: string) => void
 }) {
   const [activeTab, setActiveTab] = useState<'all' | BoardCategory>('all')
   const [draftCat, setDraftCat] = useState<BoardCategory>('constraint')
+  const [draftScope, setDraftScope] = useState<'room' | 'project'>(() => (board.scope === 'own' ? 'room' : 'room'))
   const [draftText, setDraftText] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [editingId, setEditingId] = useState('')
@@ -177,12 +190,14 @@ export function RoomBoardPanel({
   const [showResolved, setShowResolved] = useState(false)
   const [factsExpanded, setFactsExpanded] = useState(false)
   const [distillPopOpen, setDistillPopOpen] = useState(false)
+  const [catMenuOpen, setCatMenuOpen] = useState(false)
   const [popEngineTab, setPopEngineTab] = useState<'Codex' | 'Claude' | 'Kimi'>('Codex')
 
   const composerInputRef = useRef<HTMLTextAreaElement>(null)
   const composerWrapRef = useRef<HTMLDivElement>(null)
   const editInputRef = useRef<HTMLTextAreaElement>(null)
   const distillPopRef = useRef<HTMLDivElement>(null)
+  const catMenuRef = useRef<HTMLDivElement>(null)
 
   const availableEngines = useMemo(
     () => distillEngines.filter(e => e.available && e.models.some(m => Boolean(m.id))),
@@ -228,6 +243,24 @@ export function RoomBoardPanel({
     }
   }, [distillPopOpen])
 
+  useEffect(() => {
+    if (!catMenuOpen) return
+    const onMouseDown = (e: MouseEvent) => {
+      if (catMenuRef.current && !catMenuRef.current.contains(e.target as Node)) {
+        setCatMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { e.stopPropagation(); setCatMenuOpen(false) }
+    }
+    document.addEventListener('mousedown', onMouseDown)
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown)
+      document.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, [catMenuOpen])
+
   const activeItems = useMemo(
     () => (board.items || []).filter(it => it.status !== 'resolved'),
     [board.items]
@@ -235,6 +268,16 @@ export function RoomBoardPanel({
   const resolvedItems = useMemo(
     () => (board.items || []).filter(it => it.status === 'resolved'),
     [board.items]
+  )
+  const roomActiveItems = useMemo(
+    () => activeItems.filter(it => it.scope === 'room'),
+    [activeItems]
+  )
+  const projectActiveItems = useMemo(
+    () => (board.scope === 'own'
+      ? (board.projectItems || []).filter(it => it.status !== 'resolved')
+      : activeItems.filter(it => it.scope !== 'room')),
+    [activeItems, board.scope, board.projectItems]
   )
 
   const grouped = useMemo(() => {
@@ -250,6 +293,12 @@ export function RoomBoardPanel({
     }
     return map
   }, [activeItems])
+
+  const filterByTab = (list: BoardItem[]) =>
+    activeTab === 'all' ? list : list.filter(it => it.category === activeTab)
+
+  const visibleRoomItems = useMemo(() => filterByTab(roomActiveItems), [roomActiveItems, activeTab])
+  const visibleProjectItems = useMemo(() => filterByTab(projectActiveItems), [projectActiveItems, activeTab])
 
   const effectiveTargetLabel = useMemo(() => {
     const chosen = distillPref.agent
@@ -269,7 +318,7 @@ export function RoomBoardPanel({
     if (!text) return
     setSubmitting(true)
     try {
-      await onAddItem(draftCat, text)
+      await onAddItem(draftCat, text, draftScope)
       setDraftText('')
     } finally {
       setSubmitting(false)
@@ -289,10 +338,7 @@ export function RoomBoardPanel({
     [facts]
   )
   const hasFactsSummary = Boolean((facts?.git?.isRepo && totalGit > 0) || recentCommands.length > 0)
-  const isEmpty = activeItems.length === 0 && resolvedItems.length === 0
-  const visibleSections = activeTab === 'all'
-    ? CATEGORIES.filter(c => grouped[c.key].length > 0)
-    : CATEGORIES.filter(c => c.key === activeTab)
+  const isEmpty = activeItems.length === 0 && projectActiveItems.length === 0 && resolvedItems.length === 0
   const activeEngineObj = availableEngines.find(e => e.agent === popEngineTab) || availableEngines[0]
 
   const copyButton = (item: BoardItem) => (
@@ -301,13 +347,14 @@ export function RoomBoardPanel({
     </button>
   )
 
-  const renderItem = (item: BoardItem) => {
+  const renderItem = (item: BoardItem, mutedProject = false) => {
     const isEditing = editingId === item.id
+    const isRoomScoped = item.scope === 'room'
     const sources = parseSourceBadges(item.source_agent)
     const sourceTitle = sources.map(s => s.name).join('、')
     return (
-      <li key={item.id} className={'board-row' + (item.pinned ? ' is-pinned' : '')}>
-        {item.category === 'open' ? (
+      <li key={item.id} className={'board-row' + (item.pinned ? ' is-pinned' : '') + (mutedProject ? ' is-muted-project' : '')}>
+        {item.category === 'open' && !mutedProject ? (
           <button
             type="button"
             className="board-row-check"
@@ -341,6 +388,7 @@ export function RoomBoardPanel({
           )}
           {!isEditing && (
             <div className="board-row-sub">
+              <span className={'board-cat-chip cat-' + item.category}>{CAT_LABEL_MAP[item.category]}</span>
               {copyButton(item)}
               {item.pinned && (
                 <span className="board-sub-pin" title="人工钉选，AI 提炼时永久保留">
@@ -369,49 +417,73 @@ export function RoomBoardPanel({
         </div>
 
         {!isEditing && (
-          <div className="board-row-actions">
-            <button
-              type="button"
-              title={item.pinned ? '取消锁定（允许 AI 提炼时更新）' : '钉选锁定（AI 提炼时永久保留）'}
-              aria-label={item.pinned ? '取消锁定' : '钉选锁定'}
-              onClick={() => void onUpdateItem(item.id, { pinned: !item.pinned })}
-            >
-              {item.pinned ? <PinOff size={12} /> : <Pin size={12} />}
-            </button>
-            <button
-              type="button"
-              title="编辑"
-              aria-label="编辑"
-              onClick={() => { setEditingId(item.id); setEditValue(item.content) }}
-            >
-              <Pencil size={12} />
-            </button>
-            <button
-              type="button"
-              className="danger"
-              title="删除"
-              aria-label="删除"
-              onClick={() => void onRemoveItem(item.id)}
-            >
-              <Trash2 size={12} />
-            </button>
-          </div>
+          mutedProject ? (
+            <div className="board-row-actions always">
+              <button
+                type="button"
+                className="board-row-import"
+                title="复制这一条到本讨论共识"
+                onClick={() => void onImportProject([item.id])}
+              >
+                <Download size={11} />
+                <span>导入</span>
+              </button>
+            </div>
+          ) : (
+            <div className="board-row-actions">
+              <button
+                type="button"
+                title={isRoomScoped ? '设为项目共享（同项目其他讨论也可使用）' : '改为仅本讨论（不再共享给其他讨论）'}
+                aria-label={isRoomScoped ? '设为项目共享' : '改为仅本讨论'}
+                onClick={() => void onUpdateItem(item.id, { scope: isRoomScoped ? 'project' : 'room' })}
+              >
+                {isRoomScoped ? <Globe size={12} /> : <MessageSquare size={12} />}
+              </button>
+              <button
+                type="button"
+                title={item.pinned ? '取消锁定（允许 AI 提炼时更新）' : '钉选锁定（AI 提炼时永久保留）'}
+                aria-label={item.pinned ? '取消锁定' : '钉选锁定'}
+                onClick={() => void onUpdateItem(item.id, { pinned: !item.pinned })}
+              >
+                {item.pinned ? <PinOff size={12} /> : <Pin size={12} />}
+              </button>
+              <button
+                type="button"
+                title="编辑"
+                aria-label="编辑"
+                onClick={() => { setEditingId(item.id); setEditValue(item.content) }}
+              >
+                <Pencil size={12} />
+              </button>
+              <button
+                type="button"
+                className="danger"
+                title="删除"
+                aria-label="删除"
+                onClick={() => void onRemoveItem(item.id)}
+              >
+                <Trash2 size={12} />
+              </button>
+            </div>
+          )
         )}
       </li>
     )
   }
 
   return (
-    <aside className="board-panel" aria-label="项目共享共识黑板">
+    <aside className="board-panel" aria-label="共识黑板">
       {/* 1. Quiet 46px Header — pixel-aligned with ChatHeader */}
       <header className="board-head">
         <div className="board-head-left">
-          <strong className="board-title">项目共识</strong>
+          <strong className="board-title">共识黑板</strong>
           <Tip
             side="bottom"
             content={
               board.enabled
-                ? '同步已开启：共享模式下自动注入给所有 Agent（点击暂停）'
+                ? (board.scope === 'own'
+                    ? '同步已开启：仅注入本讨论的 Agent（点击暂停）'
+                    : '同步已开启：共享模式下自动注入给所有 Agent（点击暂停）')
                 : '同步已暂停：暂不注入给 Agent（点击开启）'
             }
           >
@@ -429,7 +501,7 @@ export function RoomBoardPanel({
 
         <div className="board-head-right" ref={distillPopRef}>
           <div className="board-distill-group">
-            <Tip side="bottom" allowDisabled content={`由 ${effectiveTargetLabel} 从当前讨论提炼项目共识`}>
+            <Tip side="bottom" allowDisabled content={`由 ${effectiveTargetLabel} 从当前讨论提炼${board.scope === 'own' ? '本讨论' : '项目'}共识`}>
               <button
                 type="button"
                 className={'board-distill-run' + (distilling ? ' busy' : '')}
@@ -566,8 +638,10 @@ export function RoomBoardPanel({
                 <span className="board-row-dot cat-open" />
                 <span className="board-row-dot cat-artifact" />
               </div>
-              <strong>项目共识黑板</strong>
-              <p>本项目的所有讨论共用这些条目。共享模式下，Agent 会收到活跃共识。</p>
+              <strong>共识黑板</strong>
+              <p>
+                可记录当前讨论专属共识，也可设为项目共享供同目录其他讨论共用。
+              </p>
               {hasMessages && (
                 <button
                   type="button"
@@ -582,24 +656,62 @@ export function RoomBoardPanel({
             </div>
           ) : (
             <>
-              {visibleSections.length === 0 ? (
-                <div className="board-tab-empty">
-                  <span>暂无{activeTab !== 'all' ? CAT_LABEL_MAP[activeTab] : ''}记录，可在下方直接输入钉选</span>
-                </div>
-              ) : (
-                <div className="board-groups">
-                  {visibleSections.map(cat => (
-                    <section key={cat.key} className="board-group">
-                      {activeTab === 'all' && (
-                        <div className="board-group-label">{cat.label}</div>
-                      )}
+              <div className="board-groups">
+                {/* Section 1: Session-level (current room) consensus */}
+                <section className="board-scope-section">
+                  <div className="board-scope-sec-head">
+                    <span className="board-scope-sec-title">
+                      <MessageSquare size={12} />
+                      <span>本讨论共识</span>
+                      <em>{visibleRoomItems.length}</em>
+                    </span>
+                    <span className="board-scope-sec-hint">仅当前会话生效</span>
+                  </div>
+                  {visibleRoomItems.length > 0 ? (
+                    <ul className="board-rows">
+                      {visibleRoomItems.map(it => renderItem(it, false))}
+                    </ul>
+                  ) : (
+                    <div className="board-sec-empty">
+                      暂无{activeTab !== 'all' ? CAT_LABEL_MAP[activeTab] : ''}会话专属共识
+                    </div>
+                  )}
+                </section>
+
+                {/* Section 2: Project-level shared consensus */}
+                {(projectActiveItems.length > 0 || board.scope === 'shared') && (
+                  <section className={'board-scope-section' + (board.scope === 'own' ? ' is-ignored' : '')}>
+                    <div className="board-scope-sec-head">
+                      <span className="board-scope-sec-title">
+                        <Globe size={12} />
+                        <span>项目共享共识</span>
+                        <em>{visibleProjectItems.length}</em>
+                      </span>
+                      <button
+                        type="button"
+                        className={'board-inherit-toggle ' + (board.scope === 'shared' ? 'on' : 'off')}
+                        title={
+                          board.scope === 'shared'
+                            ? '当前讨论会继承项目共享共识（点击可忽略）'
+                            : '当前讨论已忽略项目共享共识（点击可重新继承）'
+                        }
+                        onClick={() => void onSetBoardScope(board.scope === 'shared' ? 'own' : 'shared')}
+                      >
+                        {board.scope === 'shared' ? '已继承' : '已忽略 · 点击继承'}
+                      </button>
+                    </div>
+                    {visibleProjectItems.length > 0 ? (
                       <ul className="board-rows">
-                        {grouped[cat.key].map(renderItem)}
+                        {visibleProjectItems.map(it => renderItem(it, board.scope === 'own'))}
                       </ul>
-                    </section>
-                  ))}
-                </div>
-              )}
+                    ) : (
+                      <div className="board-sec-empty">
+                        暂无{activeTab !== 'all' ? CAT_LABEL_MAP[activeTab] : ''}项目共享共识，可将上方条目设为共享
+                      </div>
+                    )}
+                  </section>
+                )}
+              </div>
 
               {resolvedItems.length > 0 && (activeTab === 'all' || activeTab === 'open') && (
                 <section className="board-resolved">
@@ -680,32 +792,63 @@ export function RoomBoardPanel({
             <OverlayScrollbar targetRef={composerInputRef} hoverRef={composerWrapRef} variant="input" insetTop={2} insetBottom={4} />
           </div>
           <div className="board-dock-bar">
-            <div className="board-dock-cats" role="radiogroup" aria-label="记录分类">
-              {CATEGORIES.map(c => (
-                <button
-                  key={c.key}
-                  type="button"
-                  className={'board-dock-cat' + (draftCat === c.key ? ' active' : '')}
-                  onClick={() => {
-                    setDraftCat(c.key)
-                    composerInputRef.current?.focus()
-                  }}
-                >
-                  <i className={'board-row-dot cat-' + c.key} aria-hidden="true" />
-                  <span>{c.short}</span>
-                </button>
-              ))}
+            <div className="board-dock-cat-picker" ref={catMenuRef}>
+              <button
+                type="button"
+                className={'board-dock-cat-trigger' + (catMenuOpen ? ' open' : '')}
+                aria-haspopup="listbox"
+                aria-expanded={catMenuOpen}
+                title="选择记录分类"
+                onClick={() => setCatMenuOpen(v => !v)}
+              >
+                <i className={'board-row-dot cat-' + draftCat} aria-hidden="true" />
+                <span>{CATEGORIES.find(c => c.key === draftCat)?.short || '约束'}</span>
+                <ChevronDown size={11} className="board-dock-cat-caret" />
+              </button>
+              {catMenuOpen && (
+                <div className="board-dock-cat-menu" role="listbox" aria-label="记录分类">
+                  {CATEGORIES.map(c => (
+                    <button
+                      key={c.key}
+                      type="button"
+                      role="option"
+                      aria-selected={draftCat === c.key}
+                      className={'board-dock-cat-opt' + (draftCat === c.key ? ' active' : '')}
+                      onClick={() => {
+                        setDraftCat(c.key)
+                        setCatMenuOpen(false)
+                        composerInputRef.current?.focus()
+                      }}
+                    >
+                      <i className={'board-row-dot cat-' + c.key} aria-hidden="true" />
+                      <span>{c.label}</span>
+                      {draftCat === c.key && <Check size={11} className="board-dock-cat-check" />}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-            <button
-              type="button"
-              className={'board-dock-send' + (draftText.trim() ? ' ready' : '')}
-              disabled={submitting || !draftText.trim()}
-              aria-label="钉入共识黑板"
-              title="钉入共识黑板 (Enter)"
-              onClick={() => void submitDraft()}
-            >
-              <ArrowUp size={14} />
-            </button>
+            <div className="board-dock-right">
+              <button
+                type="button"
+                className={'board-dock-scope ' + draftScope}
+                title={draftScope === 'room' ? '新条目仅对当前讨论生效（点击切换为项目共享）' : '新条目将共享给同项目所有讨论（点击切换为仅本讨论）'}
+                onClick={() => setDraftScope(s => (s === 'room' ? 'project' : 'room'))}
+              >
+                {draftScope === 'room' ? <MessageSquare size={11} /> : <Globe size={11} />}
+                <span>{draftScope === 'room' ? '本讨论' : '项目共享'}</span>
+              </button>
+              <button
+                type="button"
+                className={'board-dock-send' + (draftText.trim() ? ' ready' : '')}
+                disabled={submitting || !draftText.trim()}
+                aria-label="钉入共识黑板"
+                title="钉入共识黑板 (Enter)"
+                onClick={() => void submitDraft()}
+              >
+                <ArrowUp size={14} />
+              </button>
+            </div>
           </div>
         </div>
       </div>

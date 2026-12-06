@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { runDesktopTurn, respondDesktopInteraction, stopWatchingDesktopCallbacks, isDesktopCascadeActive } from '../desktop/antigravity-desktop.mjs'
+import { runDesktopTurn, respondDesktopInteraction, stopWatchingDesktopCallbacks, isDesktopCascadeActive, extractBackgroundTasksFromSteps, readDesktopBackgroundTasks } from '../desktop/antigravity-desktop.mjs'
 
 test('waits for swarm / notFullyIdle completion and does not block on lingering RUNNING background steps', async () => {
   const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), 'oh-ag-')))
@@ -539,4 +539,34 @@ test('isDesktopCascadeActive stays true while child subagent trajectories are st
   assert.equal(isDesktopCascadeActive(summaries, 'parent-1'), false)
   summaries['parent-1'].runningSubagentCount = 2
   assert.equal(isDesktopCascadeActive(summaries, 'parent-1'), true)
+})
+
+test('extractBackgroundTasksFromSteps and readDesktopBackgroundTasks return running Antigravity tasks', async () => {
+  const steps = [
+    { status: 'CORTEX_STEP_STATUS_DONE', userInput: { items: [] } },
+    { status: 'CORTEX_STEP_STATUS_RUNNING', type: 'CORTEX_STEP_TYPE_RUN_COMMAND', metadata: { toolCall: { name: 'run_command', argumentsJson: JSON.stringify({ toolSummary: 'Run pure Qwen4 Actor on 21 games' }) } } },
+    { status: 'CORTEX_STEP_STATUS_DONE', type: 'CORTEX_STEP_TYPE_RUN_COMMAND', runCommand: { commandLine: 'echo done' } },
+    { status: 'CORTEX_STEP_STATUS_RUNNING', type: 'CORTEX_STEP_TYPE_RUN_COMMAND', runCommand: { commandLine: 'python download_model.py' } }
+  ]
+  const extracted = extractBackgroundTasksFromSteps(steps, 10)
+  assert.equal(extracted.length, 2)
+  assert.equal(extracted[0].id, 'ag-11')
+  assert.equal(extracted[0].title, 'Run pure Qwen4 Actor on 21 games')
+  assert.equal(extracted[1].id, 'ag-13')
+  assert.equal(extracted[1].title, 'python download_model.py')
+
+  const rpc = async (method) => {
+    if (method === 'GetAllCascadeTrajectories') {
+      return {
+        trajectorySummaries: {
+          'cas-bg': { status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 4, lastModifiedTime: new Date().toISOString() }
+        }
+      }
+    }
+    if (method === 'GetCascadeTrajectorySteps') return { steps }
+    return {}
+  }
+  const byCascade = await readDesktopBackgroundTasks(['cas-bg'], { rpc })
+  assert.equal(byCascade['cas-bg']?.length, 2)
+  assert.equal(byCascade['cas-bg'][0].title, 'Run pure Qwen4 Actor on 21 games')
 })

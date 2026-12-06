@@ -201,8 +201,8 @@ export function readGitFactsAsync(projectDir, { maxAgeMs = 3000 } = {}) {
 /**
  * Collect both workspace git facts and recent agent activity facts for prompt injection (synchronous).
  */
-export function collectWorkspaceFacts(projectDir, messages = []) {
-  const git = readGitFacts(projectDir)
+export function collectWorkspaceFacts(projectDir, messages = [], precomputedGit = null) {
+  const git = precomputedGit || readGitFacts(projectDir)
   const agentActivity = extractAgentActivityFacts(messages, projectDir)
   return { git, agentActivity }
 }

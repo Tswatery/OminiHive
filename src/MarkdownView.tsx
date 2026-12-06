@@ -9,6 +9,7 @@ import { LocalImageThumb, type LightboxImageItem } from './ImageLightbox'
 import { preprocessMathDelimiters } from './markdownMath'
 import { remarkHtmlBr } from './remarkHtmlBr'
 import { writeClipboardText } from './clipboard'
+import { looksLikeProseBlock } from './codeText'
 
 const TOKEN_RE = /(\/\/.*$|#.*$|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|return|if|else|for|while|switch|case|break|continue|import|export|from|default|async|await|try|catch|finally|throw|new|class|extends|implements|interface|type|enum|def|elif|pass|with|as|in|not|and|or|is|None|True|False|true|false|null|undefined|pub|fn|struct|impl|use|mod|match|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|JOIN|ON|ORDER|BY|LIMIT|PRAGMA)\b|\b\d+(?:\.\d+)?\b)/gm
 
@@ -33,20 +34,21 @@ function highlightCode(code: string): React.ReactNode[] {
 
 export const CodeBlock = React.memo(function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false)
+  const prose = looksLikeProseBlock(lang, code)
   function copy() {
     void writeClipboardText(code)
     setCopied(true)
     setTimeout(() => setCopied(false), 1600)
   }
   return (
-    <div className="code-block">
+    <div className={'code-block' + (prose ? ' prose' : '')}>
       <div className="code-head">
         <span>{lang || 'text'}</span>
         <button type="button" className="code-copy" onClick={copy} aria-label="复制代码">
           {copied ? <><Check size={12} /> 已复制</> : <><Copy size={12} /> 复制</>}
         </button>
       </div>
-      <pre><code>{highlightCode(code)}</code></pre>
+      <pre><code>{prose ? code : highlightCode(code)}</code></pre>
     </div>
   )
 })

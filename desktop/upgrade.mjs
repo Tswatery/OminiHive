@@ -16,7 +16,7 @@ export const managedQwen = path.join(privateDir, 'qwen' + binSuffix)
 export const managedOpenClaw = path.join(privateDir, 'openclaw' + binSuffix)
 export const managedPi = path.join(privateDir, 'pi' + binSuffix)
 export const managedDeepSeek = path.join(privateDir, 'dsh' + binSuffix)
-export const managedMiniMax = path.join(privateDir, 'minimax' + binSuffix)
+export const managedMiniMax = path.join(privateDir, 'mcode' + binSuffix)
 export const managedOhMyPi = path.join(privateDir, 'omp' + binSuffix)
 
 const NPM_SPECS = {
@@ -27,7 +27,7 @@ const NPM_SPECS = {
   OpenClaw: { pkg: 'openclaw', bin: 'openclaw', dest: managedOpenClaw },
   Pi: { pkg: '@mariozechner/pi-coding-agent', bin: 'pi', dest: managedPi },
   DeepSeek: { pkg: '@deepseek-ai/dsh', bin: 'dsh', dest: managedDeepSeek },
-  MiniMax: { pkg: '@minimax-ai/minimax-code', bin: 'minimax', dest: managedMiniMax },
+  MiniMax: { pkg: '@minimax-ai/code', bin: 'mcode', dest: managedMiniMax },
   OhMyPi: { pkg: '@oh-my-pi/pi-coding-agent', bin: 'omp', dest: managedOhMyPi }
 }
 
@@ -106,7 +106,7 @@ export async function installClient(agent, executable, target, dirs) {
   }
   if (agent === 'MiniMax') {
     try {
-      return await execFileResolved('/bin/bash', ['-c', 'curl -fsSL https://code.minimax.io/install.sh | bash'], options)
+      return await execFileResolved('/bin/bash', ['-c', 'set -o pipefail; curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash'], options)
     } catch {
       return installNpmPackage(agent, target, options)
     }

@@ -4,8 +4,8 @@ const run = execFileResolved
 const periods = ['session', 'weekly', 'monthly']
 
 function failure(details) {
-  if (/not configured|auth login|not logged in|unauthenticated|expired.*token|token.*expired|invalid_grant/i.test(details)) {
-    return { state: 'login', message: '请登录购买 Coding Plan 的火山账号。' }
+  if (/not configured|auth login|volc-sso|requires Volcengine Ark SSO|CredentialInvalid|not logged in|unauthenticated|expired.*token|token.*expired|invalid_grant/i.test(details)) {
+    return { state: 'login', message: '火山登录已失效或未完成，请重新登录购买 Coding Plan 的火山账号。' }
   }
   if (/accessdenied|access denied|forbidden/i.test(details)) {
     return { state: 'error', message: '当前账号缺少套餐用量查询权限，请使用订阅账号登录。' }
@@ -42,7 +42,9 @@ export function createQuotaClient(binary) {
   }
   async function login() {
     try {
-      await run(binary, ['auth', 'login'], { timeout: 240000 })
+      // Coding Plan usage reads need the Ark SSO STS; the plain `auth login` flow only
+      // provisions an API key and leaves `usage plan` returning CredentialInvalid.
+      await run(binary, ['auth', 'login', 'volc-sso'], { timeout: 240000 })
     } catch {
       return { state: 'login', message: '火山授权未完成，请重新登录。' }
     }

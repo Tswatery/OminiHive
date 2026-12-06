@@ -123,11 +123,13 @@ function ProviderCard({ q, mode, loading, onLogin }: {
         ) : (
           badgeText && <span className="qp-plan">{badgeText}</span>
         )}
+        {q.stale && <span className="qp-stale-badge" title={q.message || '上次刷新失败'}>待更新</span>}
         <span className="qp-flex" />
         {loading && <RefreshCw size={11} className="spin qp-loading" aria-hidden="true" />}
       </div>
 
       {q.state === 'ready' && allRows.length > 0 ? (
+        <>
         <div className="qp-rows">
           {allRows.map(({ group, b }) => {
             const pct = formatPct(b, mode, false)
@@ -147,6 +149,18 @@ function ProviderCard({ q, mode, loading, onLogin }: {
             )
           })}
         </div>
+        {q.stale && (
+          <div className="qp-stale-note" role="status">
+            <span>{q.message || '上次刷新失败，正在显示旧读数。'}</span>
+            {onLogin && (
+              <button type="button" className="qp-login-btn" disabled={loading} onClick={onLogin}>
+                <LogIn size={11} aria-hidden="true" />
+                <span>{loading ? '等待授权…' : '重新登录'}</span>
+              </button>
+            )}
+          </div>
+        )}
+        </>
       ) : (
         <div className="qp-empty-line">
           <span>{loading && q.state === 'login' ? '请在浏览器完成授权…' : (q.message || '暂时无法获取额度')}</span>
@@ -245,12 +259,13 @@ export function AgentQuota({
                   : `${pName} · ${q?.message || '读取中…'}`
                 const pctCompact = tight ? formatPct(tight.bucket, mode, true) : ''
                 const pillTone = tight ? tone(tight.bucket) : 'muted'
+                const stale = Boolean(q?.stale)
 
                 return (
                   <span
                     key={p}
-                    className={'quota-bar-item ' + pillTone}
-                    title={allSummary}
+                    className={'quota-bar-item ' + pillTone + (stale ? ' stale' : '')}
+                    title={stale ? `数据待更新${q?.message ? '：' + q.message : ''}\n${allSummary}` : allSummary}
                   >
                     <AgentIcon name={p} size={12} />
                     {tight ? (
@@ -264,6 +279,7 @@ export function AgentQuota({
                           />
                         )}
                         <b>{pctCompact}%</b>
+                        {stale && <span className="quota-stale-dot" aria-label="数据待更新" title={q?.message || '数据待更新'} />}
                       </>
                     ) : (
                       <b>{q ? (q.state === 'login' ? '登录' : '—') : '…'}</b>

@@ -63,6 +63,28 @@ function buildAgToolStep(step, idx, status) {
 const isTerminalStep = step => ['DONE','ERROR','CANCELED','INTERRUPTED','INVALID','CLEARED'].some(s => step.status?.endsWith('_' + s))
 const isWaitingStep = step => Boolean(step?.status?.endsWith('_WAITING'))
 
+export function extractBackgroundTasksFromSteps(steps = [], startOffset = 0) {
+  const out = []
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i]
+    if (!step || isTerminalStep(step)) continue
+    if (step.plannerResponse || step.errorMessage || step.userInput) continue
+    const parsedArgs = parseToolArgs(step)
+    const rawTitle =
+      parsedArgs?.toolSummary ||
+      step.runCommand?.commandLine ||
+      parsedArgs?.CommandLine ||
+      parsedArgs?.command ||
+      step.metadata?.toolCall?.name ||
+      step.type?.replace('CORTEX_STEP_TYPE_', '').toLowerCase() ||
+      '后台任务'
+    const clean = cleanPathLike(String(rawTitle || '')).replace(/\s+/g, ' ').trim()
+    const title = clean.length > 72 ? clean.slice(0, 72) + '…' : (clean || '后台任务')
+    out.push({ id: 'ag-' + (startOffset + i), title })
+  }
+  return out
+}
+
 function permissionTitleForAction(action) {
   const a = String(action || '').toLowerCase()
   if (a.includes('read')) return '允许读取此路径？'
@@ -262,13 +284,13 @@ async function pollCallbackWatchers() {
         if (ws && ws.stepIndex != null && ws.step) waitingByIndex.set(Number(ws.stepIndex), ws.step)
       }
       let hitNewUser = false
-      let hasLiveStep = false
+      let liveCount = 0
       for (let i = 0; i < steps.length; i++) {
         const step = steps[i], idx = startOffset + i
         if (step.userInput) { hitNewUser = true; break }
         if (w.settled.has(idx)) continue
         if (!isTerminalStep(step)) {
-          hasLiveStep = true
+          liveCount++
           const overlay = waitingByIndex.get(idx)
           const waitingStep = overlay ? { ...step, requestedInteraction: step.requestedInteraction || overlay.requestedInteraction } : step
           if (w.accessMode === 'full' && !w.autoApproved.has(idx) && (isWaitingStep(waitingStep) || waitingStep.requestedInteraction)) {
@@ -307,7 +329,19 @@ async function pollCallbackWatchers() {
       }
       while (w.settled.has(w.offset)) { w.settled.delete(w.offset); w.reportedRunning.delete(w.offset); w.offset++ }
       if (summaryActive || w.isActive || steps.length) void emitDesktopContext(w.onFollowup, rpc, cascadeId)
-      const nextActive = !hitNewUser && (summaryActive || (hasLiveStep && (now - w.lastProgressAt < 5 * 60 * 1000)))
+      const bgTasks = hitNewUser ? [] : extractBackgroundTasksFromSteps(steps, startOffset)
+      if (bgTasks.length > 0) {
+        w.expiresAt = Math.max(w.expiresAt, now + 30 * 60 * 1000)
+      }
+      const bgSig = JSON.stringify(bgTasks)
+      if (bgSig !== w.lastBgSig) {
+        w.lastBgSig = bgSig
+        w.onFollowup('bgTasks', bgTasks)
+      }
+      // Foreground turn active is driven by cascade status (IDLE vs RUNNING/notFullyIdle),
+      // while long-running background commands are surfaced separately as Background Tasks
+      // without locking the composer or timing out after 5 minutes.
+      const nextActive = !hitNewUser && summaryActive
       if (nextActive !== w.isActive) {
         w.isActive = nextActive
         w.onFollowup('status', nextActive ? '执行中' : '完成')
@@ -321,9 +355,11 @@ async function pollCallbackWatchers() {
   }
 }
 
-export function watchDesktopCallbacks({app, cascadeId, offset, settled, onFollowup, rpc, initialRunning = false, stepCount = 0, accessMode = ''}) {
+export function watchDesktopCallbacks({app, cascadeId, offset, settled, onFollowup, rpc, initialRunning = false, initialBgTasks = [], stepCount = 0, accessMode = ''}) {
   if (!cascadeId || typeof onFollowup !== 'function') return
   const now = Date.now()
+  const bgList = Array.isArray(initialBgTasks) ? initialBgTasks : []
+  const bgSig = JSON.stringify(bgList)
   callbackWatchers.set(cascadeId, {
     app,
     rpc,
@@ -334,10 +370,12 @@ export function watchDesktopCallbacks({app, cascadeId, offset, settled, onFollow
     accessMode,
     autoApproved: new Set(),
     isActive: Boolean(initialRunning),
+    lastBgSig: bgSig,
     lastStepCount: Number(stepCount || 0),
     lastProgressAt: now,
     expiresAt: now + 30 * 60 * 1000
   })
+  if (bgList.length > 0) onFollowup('bgTasks', bgList)
   if (initialRunning) onFollowup('status', '执行中')
   if (!watcherTimer) {
     watcherTimer = setInterval(() => { void pollCallbackWatchers() }, 2500)
@@ -840,6 +878,11 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
     }
     if (lastError || !output) throw Error(lastError || 'Antigravity 已结束本轮，未返回正文。')
     if (!nextUser) {
+      const initBgTasks = []
+      if (stepStates.size > 0) {
+        const tail = await rpc('GetCascadeTrajectorySteps', { cascadeId: id, stepOffset: offset, trajectoryVerbosity: 2 }).catch(() => ({ steps: [] }))
+        initBgTasks.push(...extractBackgroundTasksFromSteps(tail?.steps || [], offset))
+      }
       watchDesktopCallbacks({
         app,
         cascadeId: id,
@@ -847,7 +890,8 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
         settled,
         onFollowup: (type, value) => emit(type, value),
         rpc: rpc,
-        initialRunning: stepStates.size > 0,
+        initialRunning: false,
+        initialBgTasks: initBgTasks,
         stepCount: lastSeenCount,
         accessMode: access
       })
@@ -890,7 +934,7 @@ export async function readDesktopHistory(cascadeId) {
       if (text) turns.push({role:'user', text, time:Date.now()})
       continue
     }
-    if (!isTerminal(step)) continue
+    if (!isTerminalStep(step)) continue
     const text = step.plannerResponse?.modifiedResponse || step.plannerResponse?.response || step.notifyUser?.notificationContent
     if (text && text.trim()) assistantBuf.push(text.trim())
   }
@@ -971,4 +1015,42 @@ export async function listDesktopSessions(projectDir = '') {
     })
   }
   return out.sort((a, b) => (Number(b.sameProject) - Number(a.sameProject)) || (b.updatedAt - a.updatedAt))
+}
+
+/**
+ * Queries Antigravity Desktop for running background tasks (non-terminal tool/command steps)
+ * across the given cascadeIds, including tasks started in earlier turns or directly in the desktop app.
+ */
+export async function readDesktopBackgroundTasks(cascadeIds = [], opts = {}) {
+  const uniqueIds = [...new Set((cascadeIds || []).filter(Boolean).map(String))]
+  if (!uniqueIds.length) return {}
+  let rpc = opts.rpc || null
+  if (!rpc) {
+    const app = desktopApp()
+    if (!app) return {}
+    rpc = await findDesktop(app).catch(() => null)
+    if (!rpc) return {}
+  }
+  const signal = opts.signal || AbortSignal.timeout(5000)
+  const meta = await rpc('GetAllCascadeTrajectories', { excludeSubtrajectories: false }, signal).catch(() => null)
+  const summaries = meta?.trajectorySummaries || {}
+  const now = Date.now()
+  const prioritySet = new Set((opts.priorityIds || []).filter(Boolean).map(String))
+  const out = {}
+  for (const id of uniqueIds) {
+    const info = summaries[id]
+    if (!info) continue
+    const stepCount = Number(info.stepCount || 0)
+    if (stepCount <= 0) continue
+    const updatedAt = info.lastModifiedTime ? (Date.parse(info.lastModifiedTime) || 0) : 0
+    const isActive = isDesktopCascadeActive(summaries, id)
+    // Skip very old inactive conversations unless explicitly prioritized (e.g. active room or previously had tasks)
+    if (!isActive && !prioritySet.has(id) && updatedAt > 0 && now - updatedAt > 12 * 60 * 60 * 1000) continue
+    const tailSize = 120
+    const startOffset = Math.max(0, stepCount - tailSize)
+    const res = await rpc('GetCascadeTrajectorySteps', { cascadeId: id, stepOffset: startOffset, trajectoryVerbosity: 2 }, signal).catch(() => null)
+    const tasks = extractBackgroundTasksFromSteps(res?.steps || [], startOffset)
+    if (tasks.length > 0) out[id] = tasks
+  }
+  return out
 }

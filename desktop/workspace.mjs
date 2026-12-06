@@ -509,14 +509,18 @@ function scanSkillsDir(dir, source) {
   return items
 }
 
-function scanAntigravityPlugins() {
-  const pluginsRoot = path.join(homedir(), '.gemini', 'config', 'plugins')
+function scanAntigravityPlugins(home = homedir()) {
+  const pluginsRoot = path.join(home, '.gemini', 'config', 'plugins')
   const items = []
   if (!existsSync(pluginsRoot)) return items
   try {
     for (const p of readdirSync(pluginsRoot, { withFileTypes: true })) {
-      if (!p.isDirectory()) continue
-      items.push(...scanSkillsDir(path.join(pluginsRoot, p.name, 'skills'), '插件/' + p.name))
+      if (p.name.startsWith('.')) continue
+      const pluginDir = path.join(pluginsRoot, p.name)
+      let isDir = false
+      try { isDir = statSync(pluginDir).isDirectory() } catch { continue }
+      if (!isDir) continue
+      items.push(...scanSkillsDir(path.join(pluginDir, 'skills'), '插件/' + p.name))
     }
   } catch {}
   return items
@@ -548,56 +552,74 @@ function dedupSkills(lists) {
   })
 }
 
-export function listAgentSkills(projectDir = '') {
-  const home = homedir()
+export function listAgentSkills(projectDir = '', opts = {}) {
+  const home = opts?.homeDir || homedir()
   const proj = projectDir && existsSync(projectDir) ? projectDir : ''
+  const sharedProjSkills = proj ? scanSkillsDir(path.join(proj, '.agents', 'skills'), '项目') : []
+  const sharedHomeSkills = scanSkillsDir(path.join(home, '.agents', 'skills'), 'Agents')
 
   return {
     Codex: dedupSkills([
       proj ? scanSkillsDir(path.join(proj, '.codex', 'skills'), '项目') : [],
-      proj ? scanSkillsDir(path.join(proj, '.agents', 'skills'), '项目') : [],
+      sharedProjSkills,
       scanSkillsDir(path.join(home, '.codex', 'skills'), 'Codex'),
-      scanSkillsDir(path.join(home, '.agents', 'skills'), 'Agents')
+      sharedHomeSkills
     ]),
     Claude: dedupSkills([
       proj ? scanSkillsDir(path.join(proj, '.claude', 'skills'), '项目') : [],
       proj ? scanSkillsDir(path.join(proj, '.claude', 'commands'), '项目命令') : [],
+      sharedProjSkills,
       scanSkillsDir(path.join(home, '.claude', 'skills'), 'Claude'),
-      scanSkillsDir(path.join(home, '.claude', 'commands'), 'Claude命令')
+      scanSkillsDir(path.join(home, '.claude', 'commands'), 'Claude命令'),
+      sharedHomeSkills
     ]),
     Antigravity: dedupSkills([
       ANTIGRAVITY_BUILTIN_SLASH_COMMANDS,
       proj ? scanSkillsDir(path.join(proj, '.agent', 'skills'), '项目') : [],
-      // Antigravity's desktop/IDE reads the shared Gemini config skills (the paper skills live here).
+      sharedProjSkills,
+      // Antigravity's desktop/IDE reads the shared Gemini config skills (the paper skills live here)
+      // as well as the cross-agent ~/.agents/skills directory.
       scanSkillsDir(path.join(home, '.gemini', 'config', 'skills'), 'Antigravity 配置'),
       scanSkillsDir(path.join(home, '.gemini', 'skills'), 'Gemini 配置'),
       scanSkillsDir(path.join(home, '.gemini', 'antigravity', 'skills'), 'Antigravity'),
       scanSkillsDir(path.join(home, '.gemini', 'antigravity', 'builtin', 'skills'), '内置'),
       scanSkillsDir(path.join(home, '.gemini', 'antigravity-cli', 'skills'), 'Antigravity CLI'),
       scanSkillsDir(path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'), '内置'),
-      scanAntigravityPlugins()
+      sharedHomeSkills,
+      scanAntigravityPlugins(home)
     ]),
     Gemini: dedupSkills([
       proj ? scanSkillsDir(path.join(proj, '.gemini', 'skills'), '项目') : [],
-      scanSkillsDir(path.join(home, '.gemini', 'skills'), 'Gemini')
+      sharedProjSkills,
+      scanSkillsDir(path.join(home, '.gemini', 'skills'), 'Gemini'),
+      scanSkillsDir(path.join(home, '.gemini', 'config', 'skills'), 'Gemini 配置'),
+      sharedHomeSkills
     ]),
     OpenCode: dedupSkills([
       proj ? scanSkillsDir(path.join(proj, '.opencode', 'skills'), '项目') : [],
-      scanSkillsDir(path.join(home, '.config', 'opencode', 'skills'), 'OpenCode')
+      sharedProjSkills,
+      scanSkillsDir(path.join(home, '.config', 'opencode', 'skills'), 'OpenCode'),
+      sharedHomeSkills
     ]),
     Kimi: dedupSkills([
       proj ? scanSkillsDir(path.join(proj, '.kimi', 'skills'), '项目') : [],
-      scanSkillsDir(path.join(home, '.kimi', 'skills'), 'Kimi')
+      sharedProjSkills,
+      scanSkillsDir(path.join(home, '.kimi', 'skills'), 'Kimi'),
+      sharedHomeSkills
     ]),
     Qwen: dedupSkills([
       proj ? scanSkillsDir(path.join(proj, '.qwen', 'skills'), '项目') : [],
-      scanSkillsDir(path.join(home, '.qwen', 'skills'), 'Qwen')
+      sharedProjSkills,
+      scanSkillsDir(path.join(home, '.qwen', 'skills'), 'Qwen'),
+      sharedHomeSkills
     ]),
     OpenClaw: dedupSkills([
-      scanSkillsDir(path.join(home, '.openclaw', 'skills'), 'OpenClaw')
+      scanSkillsDir(path.join(home, '.openclaw', 'skills'), 'OpenClaw'),
+      sharedHomeSkills
     ]),
     Grok: dedupSkills([
-      scanSkillsDir(path.join(home, '.grok', 'skills'), 'Grok')
+      scanSkillsDir(path.join(home, '.grok', 'skills'), 'Grok'),
+      sharedHomeSkills
     ])
   }
 }

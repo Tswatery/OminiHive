@@ -58,6 +58,7 @@ export function buildSearchDirs(platform = process.platform, env = process.env) 
         path.join(localAppData, 'Programs', 'claude'),
         path.join(localAppData, 'Microsoft', 'WinGet', 'Links'),
         path.join(h, '.kimi-code', 'bin'),
+        path.join(h, '.minimax-code', 'bin'),
         path.join(h, '.opencode', 'bin'),
         path.join(h, '.hermes', 'bin'),
         path.join(h, '.omp', 'bin'),
@@ -73,6 +74,7 @@ export function buildSearchDirs(platform = process.platform, env = process.env) 
     ...new Set([
       path.join(h, '.local/bin'),
       path.join(h, '.kimi-code/bin'),
+      path.join(h, '.minimax-code/bin'),
       path.join(h, '.opencode/bin'),
       path.join(h, '.hermes/bin'),
       path.join(h, '.omp/bin'),

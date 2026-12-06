@@ -318,7 +318,11 @@ export function parsePiConfiguredModels({ settingsText = '', modelsText = '' } =
 export function parseMiniMaxConfiguredModels({ jsonText = '', envText = '', processEnv = {} } = {}) {
   const cfg = parseJsonLenient(jsonText) || {}
   const dot = parseDotEnv(envText)
-  const explicit = String(cfg.model || cfg.default_model || dot.MINIMAX_MODEL || processEnv.MINIMAX_MODEL || '').trim()
+  const explicit = String(
+    cfg.model || cfg.default_model || cfg.defaultModel ||
+    dot.MCODE_MODEL || dot.MINIMAX_MODEL ||
+    processEnv.MCODE_MODEL || processEnv.MINIMAX_MODEL || ''
+  ).trim()
   const items = []
   if (explicit) items.push({ id: explicit, label: explicit, isDefault: true })
   if (Array.isArray(cfg.models)) {
@@ -328,7 +332,10 @@ export function parseMiniMaxConfiguredModels({ jsonText = '', envText = '', proc
       if (id) items.push({ id, label })
     }
   }
-  return finalizeModelList(items, explicit)
+  if (!items.length) {
+    items.push({ id: 'MiniMax-M4', label: 'MiniMax-M4', isDefault: true })
+  }
+  return finalizeModelList(items, explicit || 'MiniMax-M4')
 }
 
 export function harnessConfigFiles(agent) {
@@ -355,7 +362,13 @@ export function harnessConfigFiles(agent) {
     case 'Pi':
       return [path.join(h, '.pi/agent/settings.json'), path.join(h, '.pi/agent/models.json')]
     case 'MiniMax':
-      return [path.join(h, '.minimax/config.json'), path.join(h, '.minimax/.env')]
+      return [
+        path.join(h, '.minimax-code/config.json'),
+        path.join(h, '.minimax-code/settings.json'),
+        path.join(h, '.minimax-code/.env'),
+        path.join(h, '.minimax/config.json'),
+        path.join(h, '.minimax/.env')
+      ]
     case 'DeepSeek':
       return [path.join(h, '.dsh/profiles/headless/cordis.patch.yml'), path.join(h, '.dsh/profiles/web/cordis.patch.yml'), path.join(h, '.dsh/profiles/desktop/cordis.patch.yml')]
     case 'OhMyPi':

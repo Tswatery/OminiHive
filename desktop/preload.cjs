@@ -5,7 +5,7 @@ for (const key of [
   'send', 'resume', 'stop', 'remove',
   'cachedModels', 'models', 'clients', 'ccSwitch', 'updates', 'upgrade', 'appVersion', 'checkAppUpdate', 'openExternal', 'openPath', 'revealPath', 'resolvePath', 'copyImage', 'copyText',
   'volcQuota', 'volcLogin', 'agentQuota', 'agentQuotaCached', 'contextUsage', 'files', 'gitStatus', 'fileDiff', 'previewFile', 'agentSkills',
-  'boardGet', 'boardSetEnabled', 'boardAddItem', 'boardUpdateItem', 'boardRemoveItem', 'boardDistill', 'roomFacts',
+  'boardGet', 'boardSetScope', 'boardImportProject', 'boardSetEnabled', 'boardAddItem', 'boardUpdateItem', 'boardRemoveItem', 'boardDistill', 'roomFacts',
   'respondInteraction', 'focusAntigravity', 'setTheme', 'getProxyConfig', 'setProxyConfig'
 ]) {
   api[key] = (...args) => ipcRenderer.invoke(key, ...args)
