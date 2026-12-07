@@ -332,7 +332,7 @@ function parseUserBody(raw: string): { display: string; assembledContext: string
 
 const IMAGE_PATH_RE = /\.(png|jpe?g|gif|webp|bmp|svg)$/i
 
-/** Attachment image: uses the inline preview when present, otherwise loads it by path (cached). */
+/** Attachment image: uses the inline preview when present, otherwise lazily loads it by path when near viewport. */
 function BubbleImage({ path, dataUrl, alt, onClick, onContextMenu }: {
   path: string
   dataUrl?: string
@@ -342,9 +342,25 @@ function BubbleImage({ path, dataUrl, alt, onClick, onContextMenu }: {
 }) {
   const [src, setSrc] = useState(dataUrl || '')
   const [failed, setFailed] = useState(false)
+  const [inView, setInView] = useState(() => Boolean(dataUrl))
+  const holderRef = useRef<HTMLSpanElement>(null)
+  useEffect(() => {
+    if (inView || dataUrl) return
+    const el = holderRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') { setInView(true); return }
+    const io = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) {
+        setInView(true)
+        io.disconnect()
+      }
+    }, { rootMargin: '400px 0px' })
+    io.observe(el)
+    return () => io.disconnect()
+  }, [inView, dataUrl, path])
   useEffect(() => {
     setFailed(false)
     if (dataUrl) { setSrc(dataUrl); return }
+    if (!inView) return
     let alive = true
     void loadLocalImage(undefined, path).then(res => {
       if (!alive) return
@@ -352,14 +368,16 @@ function BubbleImage({ path, dataUrl, alt, onClick, onContextMenu }: {
       else setFailed(true)
     })
     return () => { alive = false }
-  }, [path, dataUrl])
+  }, [inView, path, dataUrl])
   // A deleted attachment must not pulse as "loading" forever.
   if (failed) return <span className="bubble-img-missing" title={path}><FileText size={13} />{alt || '图片'}已不存在</span>
-  if (!src) return <span className="bubble-img-skeleton" title={alt} />
+  if (!src) return <span ref={holderRef} className="bubble-img-skeleton" title={alt} />
   return (
     <img
       src={src}
       alt={alt}
+      loading="lazy"
+      decoding="async"
       title={alt + '（点击查看大图，右键可复制）'}
       role="button"
       tabIndex={0}
@@ -938,9 +956,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     return allAgents.includes(legacy) ? [legacy] : ['Codex']
   })
   const [roomTargetsMap, setRoomTargetsMap] = useState<Record<string, Agent[]>>(() => loadJson('ominihive:room-targets', {}))
+  const [projectTargetsMap, setProjectTargetsMap] = useState<Record<string, Agent[]>>(() => loadJson('ominihive:project-targets', {}))
   const {
-    accessModes, setAccessModes, providers, setProviders, selected, setSelected,
-    efforts, setEfforts, codexFast, setCodexFast, freshSessions, setFreshSessions, catalog, loadedModels, loadingModels, hints, loadModels,
+    accessModes, setAccessModes, providers, setProviders,
+    getSelectedModel, getSelectedEffort, setScopedModel, setScopedEffort,
+    codexFast, setCodexFast, freshSessions, setFreshSessions, catalog, loadedModels, loadingModels, hints, loadModels,
     buildPrefs: buildPrefsFor
   } = useAgentPrefs()
   const [inspected, setInspected] = useState<Agent>(() => defaultTargets[0] || 'Codex')
@@ -992,6 +1012,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [newRoomChoice, setNewRoomChoice] = useState<{ projectId: string; projectName: string; count: number } | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [typography, setTypography] = useState<TypographyPrefs>(() => loadTypography())
+  const [busySendMode, setBusySendMode] = useState<'queue' | 'interrupt'>(() => {
+    try { return localStorage.getItem('ominihive:busy-send-mode') === 'interrupt' ? 'interrupt' : 'queue' } catch { return 'queue' }
+  })
+  useEffect(() => {
+    try { localStorage.setItem('ominihive:busy-send-mode', busySendMode) } catch {}
+  }, [busySendMode])
 
   useEffect(() => {
     applyTypography(typography)
@@ -1000,6 +1026,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [findOpen, setFindOpen] = useState(false)
   const [findQuery, setFindQuery] = useState('')
   const [findIdx, setFindIdx] = useState(0)
+  const [visibleMsgLimit, setVisibleMsgLimit] = useState(40)
   const [quickJumpOpen, setQuickJumpOpen] = useState(false)
   // auto-sends each room's head once its target agents are idle (dispatchPayload is hoisted)
   const sendQueue = useSendQueue<Agent>(tree?.running, item => dispatchPayload({ ...item, restoreOnFail: false }))
@@ -1045,6 +1072,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (validSaved.length || saved?.length === 0) return validSaved
     const inferred = inferLastTargets(roomMessages, agents)
     if (inferred.length) return inferred
+    const currentRoomProjectId = room ? (tree?.rooms.find(r => r.id === room)?.project || '') : ''
+    const projSaved = currentRoomProjectId ? projectTargetsMap[currentRoomProjectId] : undefined
+    const validProj = Array.isArray(projSaved) ? projSaved.filter(a => agents.includes(a)) : []
+    if (validProj.length) return validProj
     const fallback = defaultTargets.filter(a => agents.includes(a))
     return fallback.length ? fallback : [agents[0] || 'Codex']
   })()
@@ -1061,6 +1092,14 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         localStorage.setItem('ominihive:room-targets', JSON.stringify(updated))
         return updated
       })
+      const targetProjId = tree?.rooms.find(r => r.id === targetRoom)?.project || project?.id || ''
+      if (targetProjId && clean.length) {
+        setProjectTargetsMap(prev => {
+          const updated = { ...prev, [targetProjId]: clean }
+          localStorage.setItem('ominihive:project-targets', JSON.stringify(updated))
+          return updated
+        })
+      }
     }
     if (clean.length) setInspected(prev => clean.includes(prev) ? prev : clean[0])
   }
@@ -1476,10 +1515,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   }
 
   const effectiveModels: ModelOption[] = effectiveModelsFor(agent)
-  const activeModel = resolveConfiguredModel(effectiveModels, selected[agent])
+  const scopedPicked = getSelectedModel(agent, room, project?.id || '')
+  const activeModel = resolveConfiguredModel(effectiveModels, scopedPicked)
   const picked = activeModel?.id || ''
-  const effortKey = agent + '/' + picked
-  const effort = activeModel?.efforts?.includes(efforts[effortKey]) ? efforts[effortKey] : ''
+  const rawEffort = getSelectedEffort(agent, picked, room, project?.id || '')
+  const effort = activeModel?.efforts?.includes(rawEffort) ? rawEffort : ''
 
   const ownSkills = agentSkills[agent] || []
   // CC Switch presets are per-app in the database. Showing every app's prompts/skills in the
@@ -1494,9 +1534,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       searchTitle: s.name,
       searchDesc: s.description || '',
       desc: s.source + (s.description ? ' · ' + s.description : ''),
-      text: s.kind === 'slash'
-        ? `/${s.name} `
-        : (agent === 'Antigravity' ? `请加载并使用技能 ${s.name}：\n` : `$${s.name} `)
+      text: s.kind === 'slash' ? `/${s.name} ` : `$${s.name} `
     })),
     ...ccPrompts.map(p => ({
       id: 'p:' + p.id,
@@ -1512,7 +1550,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       searchTitle: s.name,
       searchDesc: s.description || '',
       desc: 'CC Switch · ' + (s.agents.join('/') || '已启用') + (s.description ? ' · ' + s.description : ''),
-      text: `请使用技能 ${s.name}：\n`
+      text: `$${s.name} `
     }))
   ]
     .map(o => ({ ...o, score: scoreSlashOption(o.searchTitle, o.searchDesc, slashQuery) }))
@@ -1594,6 +1632,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     setFindOpen(false)
     setFindQuery('')
     setFindIdx(0)
+    setVisibleMsgLimit(40)
     setError('')
     scrollToBottomPending.current = true
   }, [room])
@@ -2027,7 +2066,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   }
 
   function buildPrefs(forRoom: string = room, extraAgents: Agent[] = []): AgentPrefs {
-    return buildPrefsFor(agents, forRoom, extraAgents, providerModelsByAgent)
+    const forProject = tree?.rooms.find(r => r.id === forRoom)?.project || project?.id || ''
+    return buildPrefsFor(agents, forRoom, extraAgents, providerModelsByAgent, forProject)
   }
 
   function findUnconfiguredAgent(targetList: Agent[]): Agent | null {
@@ -2247,9 +2287,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     // Validate before clearing the composer: an unconfigured model must not discard the draft.
     const unconfigured = findUnconfiguredAgent(sentList)
     if (unconfigured) { setError(unconfiguredMessage(unconfigured)); return }
-    // If any target agent is currently busy and this is a normal user send, enqueue automatically.
+    // If any target agent is currently busy and this is a normal user send, follow the user's busySendMode.
     if (!overrideText && sentList.some(a => busyAgents.has(a))) {
-      enqueueCurrent()
+      if (busySendMode === 'interrupt') void interruptAndSend()
+      else enqueueCurrent()
       return
     }
     const sendImages = overrideText ? [] : images.map(i => ({ name: i.name, dataUrl: i.dataUrl }))
@@ -2762,6 +2803,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               onShowUpdate={() => setUpdateModalOpen(true)}
               typography={typography}
               onChangeTypography={setTypography}
+              busySendMode={busySendMode}
+              onChangeBusySendMode={setBusySendMode}
             />
             <Tip side="top" content={dark ? '切换到浅色模式' : '切换到深色模式'}>
               <button
@@ -2922,7 +2965,34 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                   const base = b.agent.split(':')[0]
                   if (b.agent === base || !roomSessions.has(base)) roomSessions.set(base, b.native)
                 }
-                return roomMessages.map(m => {
+                const totalMsgs = roomMessages.length
+                const activeFindIdx = activeFindMsgId ? roomMessages.findIndex(x => x.id === activeFindMsgId) : -1
+                const requiredLimit = activeFindIdx >= 0 ? Math.max(visibleMsgLimit, totalMsgs - activeFindIdx + 4) : visibleMsgLimit
+                const hiddenCount = Math.max(0, totalMsgs - requiredLimit)
+                const visibleMessages = hiddenCount > 0 ? roomMessages.slice(hiddenCount) : roomMessages
+                return (
+                  <>
+                    {hiddenCount > 0 && (
+                      <div className="load-older-bar">
+                        <button
+                          type="button"
+                          className="load-older-btn"
+                          onClick={() => {
+                            const sc = scroll.current
+                            const prevHeight = sc?.scrollHeight || 0
+                            const prevTop = sc?.scrollTop || 0
+                            setVisibleMsgLimit(v => Math.max(v, requiredLimit) + 40)
+                            requestAnimationFrame(() => {
+                              if (sc) sc.scrollTop = prevTop + (sc.scrollHeight - prevHeight)
+                            })
+                          }}
+                        >
+                          <ChevronUp size={13} />
+                          <span>加载更早的 {Math.min(40, hiddenCount)} 条消息（还有 {hiddenCount} 条）</span>
+                        </button>
+                      </div>
+                    )}
+                    {visibleMessages.map(m => {
                   const matchCls = activeFindMsgId === m.id
                     ? 'msg-search-slot search-current'
                     : findMatchSet.has(m.id)
@@ -2960,7 +3030,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                       )}
                     </div>
                   )
-                })
+                })}
+                  </>
+                )
               })()}
             </div>
             </ProjectDirContext.Provider>
@@ -3252,8 +3324,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                   }
                   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
                     e.preventDefault()
-                    if (targetBusy) void interruptAndSend()
-                    else void send()
+                    if (targetBusy) {
+                      if (busySendMode === 'interrupt') enqueueCurrent()
+                      else void interruptAndSend()
+                    } else {
+                      void send()
+                    }
                     return
                   }
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -3286,9 +3362,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                     agent={agent}
                     models={effectiveModels}
                     model={picked}
-                    onModel={id => setSelected(s => ({ ...s, [agent]: id }))}
+                    onModel={id => setScopedModel(agent, id, room, project?.id || '')}
                     effort={effort}
-                    onEffort={v => setEfforts(s => ({ ...s, [effortKey]: v }))}
+                    onEffort={v => setScopedEffort(agent, picked, v, room, project?.id || '')}
                     fast={agent === 'Codex' ? codexFast : false}
                     onToggleFast={agent === 'Codex' ? () => setCodexFast(v => !v) : undefined}
                     onOpen={() => void loadModels(agent)}
@@ -3335,6 +3411,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                   showStop: composerButtonMode === 'stop',
                   showResume: composerButtonMode === 'resume',
                   targetBusy,
+                  busyMode: busySendMode,
                   canSend: hasDraft && activeTargets.length > 0,
                   onStop: () => stopActiveTargets(),
                   onResume: () => void handleResume(),

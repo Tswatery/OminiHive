@@ -45,7 +45,11 @@ export function useAgentPrefs() {
   const [accessModes, setAccessModes] = useState<Partial<Record<Agent, AccessMode>>>(loadAccessModes)
   const [providers, setProviders] = useState<Partial<Record<Agent, string>>>(() => loadJson('ominihive:providers', {}))
   const [selected, setSelected] = useState<Partial<Record<Agent, string>>>(() => loadJson('ominihive:models', {}))
+  const [roomModels, setRoomModels] = useState<Record<string, Partial<Record<Agent, string>>>>(() => loadJson('ominihive:room-models', {}))
+  const [projectModels, setProjectModels] = useState<Record<string, Partial<Record<Agent, string>>>>(() => loadJson('ominihive:project-models', {}))
   const [efforts, setEfforts] = useState<Record<string, string>>(() => loadJson('ominihive:efforts', {}))
+  const [roomEfforts, setRoomEfforts] = useState<Record<string, Record<string, string>>>(() => loadJson('ominihive:room-efforts', {}))
+  const [projectEfforts, setProjectEfforts] = useState<Record<string, Record<string, string>>>(() => loadJson('ominihive:project-efforts', {}))
   const [codexFast, setCodexFast] = useState<boolean>(() => Boolean(loadJson<boolean>('ominihive:codex-fast', false)))
   /** key: `${roomId}:${agent}` → next send starts a new native session */
   const [freshSessions, setFreshSessions] = useState<Record<string, boolean>>({})
@@ -60,8 +64,51 @@ export function useAgentPrefs() {
   useEffect(() => { localStorage.setItem('ominihive:writes', JSON.stringify(accessModes)) }, [accessModes])
   useEffect(() => { localStorage.setItem('ominihive:providers', JSON.stringify(providers)) }, [providers])
   useEffect(() => { localStorage.setItem('ominihive:models', JSON.stringify(selected)) }, [selected])
+  useEffect(() => { localStorage.setItem('ominihive:room-models', JSON.stringify(roomModels)) }, [roomModels])
+  useEffect(() => { localStorage.setItem('ominihive:project-models', JSON.stringify(projectModels)) }, [projectModels])
   useEffect(() => { localStorage.setItem('ominihive:efforts', JSON.stringify(efforts)) }, [efforts])
+  useEffect(() => { localStorage.setItem('ominihive:room-efforts', JSON.stringify(roomEfforts)) }, [roomEfforts])
+  useEffect(() => { localStorage.setItem('ominihive:project-efforts', JSON.stringify(projectEfforts)) }, [projectEfforts])
   useEffect(() => { localStorage.setItem('ominihive:codex-fast', JSON.stringify(codexFast)) }, [codexFast])
+
+  function getSelectedModel(a: Agent, roomId = '', projectId = ''): string | undefined {
+    return (roomId ? roomModels[roomId]?.[a] : undefined)
+      ?? (projectId ? projectModels[projectId]?.[a] : undefined)
+      ?? selected[a]
+  }
+
+  function getSelectedEffort(a: Agent, modelId: string, roomId = '', projectId = ''): string {
+    const k = a + '/' + modelId
+    return (roomId ? roomEfforts[roomId]?.[k] : undefined)
+      ?? (projectId ? projectEfforts[projectId]?.[k] : undefined)
+      ?? efforts[k]
+      ?? ''
+  }
+
+  function setScopedModel(a: Agent, modelId: string, roomId = '', projectId = '') {
+    if (roomId) {
+      setRoomModels(prev => ({ ...prev, [roomId]: { ...(prev[roomId] || {}), [a]: modelId } }))
+    }
+    if (projectId) {
+      setProjectModels(prev => ({ ...prev, [projectId]: { ...(prev[projectId] || {}), [a]: modelId } }))
+    }
+    if (!roomId && !projectId) {
+      setSelected(prev => ({ ...prev, [a]: modelId }))
+    }
+  }
+
+  function setScopedEffort(a: Agent, modelId: string, value: string, roomId = '', projectId = '') {
+    const k = a + '/' + modelId
+    if (roomId) {
+      setRoomEfforts(prev => ({ ...prev, [roomId]: { ...(prev[roomId] || {}), [k]: value } }))
+    }
+    if (projectId) {
+      setProjectEfforts(prev => ({ ...prev, [projectId]: { ...(prev[projectId] || {}), [k]: value } }))
+    }
+    if (!roomId && !projectId) {
+      setEfforts(prev => ({ ...prev, [k]: value }))
+    }
+  }
 
   /** Show the cached list immediately, then refresh from the client; stale responses are dropped. */
   async function loadModels(a: Agent) {
@@ -102,15 +149,17 @@ export function useAgentPrefs() {
     members: Agent[],
     forRoom: string,
     extraAgents: Agent[] = [],
-    providerModelsByAgent?: Partial<Record<Agent, ModelOption[]>>
+    providerModelsByAgent?: Partial<Record<Agent, ModelOption[]>>,
+    forProject = ''
   ): AgentPrefs {
     const prefs: AgentPrefs = {}
     for (const a of new Set<Agent>([...members, ...extraAgents])) {
       const pool = providerModelsByAgent?.[a]?.length ? providerModelsByAgent[a] : catalog[a]
-      const activeM = resolveConfiguredModel(pool, selected[a])
-      const resolvedId = activeM?.id || selected[a] || ''
-      const k = a + '/' + resolvedId
-      const ef = activeM?.efforts?.includes(efforts[k]) ? efforts[k] : ''
+      const scopedModel = getSelectedModel(a, forRoom, forProject)
+      const activeM = resolveConfiguredModel(pool, scopedModel)
+      const resolvedId = activeM?.id || scopedModel || ''
+      const rawEf = getSelectedEffort(a, resolvedId, forRoom, forProject)
+      const ef = activeM?.efforts?.includes(rawEf) ? rawEf : ''
       const acc: AccessMode = accessModes[a] || 'read-only'
       prefs[a] = {
         model: resolvedId,
@@ -130,6 +179,8 @@ export function useAgentPrefs() {
     providers, setProviders,
     selected, setSelected,
     efforts, setEfforts,
+    getSelectedModel, getSelectedEffort,
+    setScopedModel, setScopedEffort,
     codexFast, setCodexFast,
     freshSessions, setFreshSessions,
     catalog, loadedModels, loadingModels, hints, loadModels,

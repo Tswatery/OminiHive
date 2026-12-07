@@ -62,6 +62,7 @@ function toPngDataUrl(dataUrl: string): Promise<string> {
   if (dataUrl.startsWith('data:image/png;base64,')) return Promise.resolve(dataUrl)
   return new Promise((resolve, reject) => {
     const img = new Image()
+    if (!dataUrl.startsWith('data:')) img.crossOrigin = 'anonymous'
     img.onload = () => {
       const w = img.naturalWidth || 1024
       const h = img.naturalHeight || 768
@@ -103,8 +104,25 @@ export function LocalImageThumb({
 }) {
   const [loaded, setLoaded] = useState<CachedImage | null>(() => IMAGE_CACHE.get(`${roomId || ''}::${path}`) ?? null)
   const [failed, setFailed] = useState(false)
+  const [inView, setInView] = useState(() => IMAGE_CACHE.has(`${roomId || ''}::${path}`))
+  const hostRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
+    if (inView) return
+    const el = hostRef.current
+    if (!el || typeof IntersectionObserver === 'undefined') { setInView(true); return }
+    const io = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting)) {
+        setInView(true)
+        io.disconnect()
+      }
+    }, { rootMargin: '400px 0px' })
+    io.observe(el)
+    return () => io.disconnect()
+  }, [inView, roomId, path])
+
+  useEffect(() => {
+    if (!inView) return
     let alive = true
     const key = `${roomId || ''}::${path}`
     if (IMAGE_CACHE.has(key)) {
@@ -120,7 +138,7 @@ export function LocalImageThumb({
       setFailed(!res)
     })
     return () => { alive = false }
-  }, [roomId, path])
+  }, [inView, roomId, path])
 
   const absPath = loaded?.path || path
   const label = alt || loaded?.name || path.split(/[/\\]/).pop() || '图像'
@@ -142,6 +160,7 @@ export function LocalImageThumb({
 
   return (
     <button
+      ref={hostRef}
       type="button"
       className={className + (!loaded ? ' loading' : '')}
       title={absPath}
@@ -149,7 +168,7 @@ export function LocalImageThumb({
       onContextMenu={e => onContextMenu?.(e, absPath)}
     >
       {loaded ? (
-        <img src={loaded.dataUrl} alt={label} draggable={false} />
+        <img src={loaded.dataUrl} alt={label} loading="lazy" decoding="async" draggable={false} />
       ) : (
         <span className="step-img-skeleton" />
       )}

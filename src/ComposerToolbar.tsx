@@ -1,6 +1,6 @@
 import React from 'react'
 import { DropdownMenu } from '@radix-ui/themes'
-import { ArrowUp, Check, EyeOff, Layers, ListPlus, Plus, RotateCcw, Shield, ShieldAlert, Sparkles, Square, Terminal, Zap } from 'lucide-react'
+import { ArrowUp, Check, ListPlus, Plus, Shield, ShieldAlert, Square, Terminal, Zap } from 'lucide-react'
 import type { Agent } from './agentMeta'
 import { Tip } from './Tip'
 import { ContextChip } from './ContextMeter'
@@ -90,6 +90,7 @@ export type ComposerToolbarProps = {
     /** nothing typed, idle, and target's latest turn was stopped → play triangle resumes silently */
     showResume: boolean
     targetBusy: boolean
+    busyMode?: 'queue' | 'interrupt'
     canSend: boolean
     onStop: () => void
     onResume: () => void
@@ -104,63 +105,26 @@ export function ComposerToolbar({
   targetPicker,
   modelPicker,
   access,
-  contextMode,
   context,
   session,
   onPickFiles,
-  skills,
   send
 }: ComposerToolbarProps) {
-  const isIsolated = contextMode?.value === 'isolated'
   return (
     <div className="toolbar">
       <div className="toolbar-left">
         {targetPicker}
         {modelPicker}
         <AccessModePicker agent={inspectedAgent} value={access.value} onChange={access.onChange} />
-        {contextMode && (
-          <Tip
-            content={
-              isIsolated
-                ? '盲测独立模式：本轮不注入其他 Agent 回复、共识黑板与工作区事实（点击切回共享）'
-                : `上下文共享模式：自动同步共识黑板${contextMode.boardCount ? `（${contextMode.boardCount} 条）` : ''}、工作区实况与未读对话（点击切为盲测独立）`
-            }
-          >
-            <button
-              type="button"
-              className={'tool-chip ctx-mode-btn ' + (isIsolated ? 'isolated' : 'shared')}
-              onClick={contextMode.onToggle}
-              aria-label={isIsolated ? '当前为独立盲测模式，点击切回共享' : '当前为共享上下文模式，点击切为独立盲测'}
-            >
-              {isIsolated ? <EyeOff size={13} /> : <Layers size={13} />}
-              <span>{isIsolated ? '独立' : '共享'}</span>
-            </button>
-          </Tip>
-        )}
       </div>
 
       <div className="toolbar-right">
-        {!session.fresh && <ContextChip usage={context} agent={inspectedAgent} compact={send.targetBusy && send.canSend} />}
-        <Tip
-          allowDisabled
-          content={
-            !session.hasExisting
-              ? `${inspectedAgent} 尚无原生会话，发送后将新开会话`
-              : session.fresh
-                ? `${inspectedAgent} 本轮将新开干净会话（点击切回续接）`
-                : `重置 ${inspectedAgent} 会话上下文（点击新开干净会话）`
-          }
-        >
-          <button
-            type="button"
-            className={'tool-chip icon-only session-btn ' + (!session.hasExisting ? 'cold' : session.fresh ? 'fresh' : 'resume')}
-            disabled={!session.hasExisting}
-            aria-label="重置或切换会话"
-            onClick={session.onToggle}
-          >
-            {(!session.hasExisting || session.fresh) ? <Sparkles size={13} /> : <RotateCcw size={13} />}
-          </button>
-        </Tip>
+        <ContextChip
+          usage={context}
+          agent={inspectedAgent}
+          compact={send.targetBusy && send.canSend}
+          session={session}
+        />
 
         <Tip content="添加图片或文件（也支持粘贴或拖入）">
           <button
@@ -173,41 +137,55 @@ export function ComposerToolbar({
           </button>
         </Tip>
 
-        {skills.count > 0 && (
-          <Tip content={`查看 ${inspectedAgent} 的 ${skills.count} 个专属 Skills（也可输入 /）`}>
-            <button
-              type="button"
-              className="tool-chip skills-btn"
-              onClick={skills.onToggle}
-            >
-              <Sparkles size={12} />
-              <span><em className="skills-word">Skills </em>{skills.count}</span>
-            </button>
-          </Tip>
-        )}
-
         {send.targetBusy && send.canSend ? (
           <div className="busy-send-group">
-            <Tip content="立即打断当前运行中的 Agent 并发送 (⌘Enter)">
-              <button
-                type="button"
-                className="interrupt-send-btn"
-                onClick={send.onInterrupt}
-              >
-                <Zap size={12} />
-                <span>打断发送</span>
-              </button>
-            </Tip>
-            <Tip content="加入待发队列，当前任务结束后自动发送 (Enter)">
-              <button
-                type="button"
-                className="send queue ready"
-                aria-label="排队发送"
-                onClick={send.onQueue}
-              >
-                <ListPlus size={15} />
-              </button>
-            </Tip>
+            {send.busyMode === 'interrupt' ? (
+              <>
+                <Tip content="加入待发队列，当前任务结束后自动发送 (⌘Enter)">
+                  <button
+                    type="button"
+                    className="queue-send-pill"
+                    onClick={send.onQueue}
+                  >
+                    <ListPlus size={12} />
+                    <span>排队发送</span>
+                  </button>
+                </Tip>
+                <Tip content="立即打断当前运行中的 Agent 并发送 (Enter)">
+                  <button
+                    type="button"
+                    className="send interrupt ready"
+                    aria-label="打断发送"
+                    onClick={send.onInterrupt}
+                  >
+                    <Zap size={14} />
+                  </button>
+                </Tip>
+              </>
+            ) : (
+              <>
+                <Tip content="立即打断当前运行中的 Agent 并发送 (⌘Enter)">
+                  <button
+                    type="button"
+                    className="interrupt-send-btn"
+                    onClick={send.onInterrupt}
+                  >
+                    <Zap size={12} />
+                    <span>打断发送</span>
+                  </button>
+                </Tip>
+                <Tip content="加入待发队列，当前任务结束后自动发送 (Enter)">
+                  <button
+                    type="button"
+                    className="send queue ready"
+                    aria-label="排队发送"
+                    onClick={send.onQueue}
+                  >
+                    <ListPlus size={15} />
+                  </button>
+                </Tip>
+              </>
+            )}
           </div>
         ) : send.showResume ? (
           <button

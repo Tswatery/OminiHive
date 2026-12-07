@@ -125,6 +125,7 @@ async function discover(agent) {
 
 const upgrading = new Set()
 const outcomes = new Map()
+const installProgress = new Map()
 const scans = new Map()
 export const isUpgrading = agent => upgrading.has(agent)
 
@@ -143,6 +144,7 @@ function clientRow(agent) {
     ...check,
     status,
     installing: isUpgrading(agent),
+    installProgress: installProgress.get(agent),
     outcome: outcomes.get(agent)
   }
 }
@@ -202,12 +204,24 @@ export async function upgrade(agent, notify) {
   if (isUpgrading(agent)) throw Error(agent + ' 正在安装或更新')
   upgrading.add(agent)
   outcomes.delete(agent)
+  const startedAt = Date.now()
+  installProgress.set(agent, { stage: '正在准备安装…', line: '', percent: null, startedAt })
   try {
     notify(clientRow(agent))
     const candidates = await scan(agent)
     const row = clientRow(agent)
     const target = row.latest || ''
-    await installClient(agent, candidates[0]?.path, target, dirs)
+    await installClient(agent, candidates[0]?.path, target, dirs, prog => {
+      installProgress.set(agent, {
+        stage: prog?.stage || '正在安装…',
+        line: prog?.line || '',
+        percent: typeof prog?.percent === 'number' ? prog.percent : null,
+        startedAt
+      })
+      notify(clientRow(agent))
+    })
+    installProgress.set(agent, { stage: '正在检测已安装版本…', line: '', percent: 96, startedAt })
+    notify(clientRow(agent))
     const current = (await scan(agent))[0]?.version
     if (!current) throw Error('安装完成但未能检测到可执行版本，请检查环境')
     outcomes.set(agent, { message: (candidates.length ? '已更新至 ' : '已安装 ') + current })
@@ -217,6 +231,7 @@ export async function upgrade(agent, notify) {
     throw Error(detail)
   } finally {
     upgrading.delete(agent)
+    installProgress.delete(agent)
     notify(clientRow(agent))
   }
 }

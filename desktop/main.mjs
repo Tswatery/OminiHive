@@ -62,15 +62,25 @@ function stopBackground(key) {
 const syncInflight = new Map()
 const lastSyncAt = new Map()
 const previewTokens = new Map()
+const previewPathToUrl = new Map()
 
-function issuePreviewUrl(filePath) {
+function issuePreviewUrl(filePath, ext = '.pdf') {
+  const cleanExt = /^\.[a-z0-9]{1,8}$/i.test(ext || '') ? ext.toLowerCase() : '.bin'
+  const existing = previewPathToUrl.get(filePath)
+  if (existing) return existing
   const token = randomUUID()
+  const url = `ominihive-preview://file/${token}${cleanExt}`
   previewTokens.set(token, filePath)
-  if (previewTokens.size > 64) {
+  previewPathToUrl.set(filePath, url)
+  if (previewTokens.size > 512) {
     const first = previewTokens.keys().next().value
-    if (first) previewTokens.delete(first)
+    if (first) {
+      const oldPath = previewTokens.get(first)
+      previewTokens.delete(first)
+      if (oldPath) previewPathToUrl.delete(oldPath)
+    }
   }
-  return `ominihive-preview://file/${token}.pdf`
+  return url
 }
 
 function allRunning() {
@@ -581,7 +591,7 @@ else app.whenReady().then(async () => {
   protocol.handle('ominihive-preview', req => {
     try {
       const u = new URL(req.url)
-      const token = decodeURIComponent(u.pathname.replace(/^\/+/, '')).replace(/\.pdf$/i, '')
+      const token = decodeURIComponent(u.pathname.replace(/^\/+/, '')).replace(/\.[^./]+$/i, '')
       const filePath = previewTokens.get(token)
       if (!filePath || !existsSync(filePath)) return new Response('Not Found', { status: 404 })
       return net.fetch(pathToFileURL(filePath).href)
@@ -797,10 +807,14 @@ else app.whenReady().then(async () => {
   handle('roomFacts', roomId => store.getRoomFactsAsync(String(roomId || '')))
   handle('previewFile', async (roomId, filePath) => {
     const dir = roomId ? store.roomDir(roomId) : ''
-    const res = await previewFile(dir, filePath)
+    const res = await previewFile(dir, filePath, { preferStreamUrl: true })
     if (res && res.kind === 'pdf' && res.pdfFilePath) {
       const { pdfFilePath, ...rest } = res
-      return { ...rest, dataUrl: issuePreviewUrl(pdfFilePath) }
+      return { ...rest, dataUrl: issuePreviewUrl(pdfFilePath, '.pdf') }
+    }
+    if (res && res.kind === 'image' && res.imageFilePath) {
+      const { imageFilePath, ...rest } = res
+      return { ...rest, dataUrl: issuePreviewUrl(imageFilePath, path.extname(imageFilePath) || '.png') }
     }
     return res
   })
@@ -907,7 +921,7 @@ else app.whenReady().then(async () => {
   if (!bgTasksTimer) {
     bgTasksTimer = setInterval(() => {
       if (win && !win.isDestroyed() && win.isVisible()) void refreshAntigravityBgTasks()
-    }, 6000)
+    }, 15000)
     bgTasksTimer.unref?.()
   }
   // Only warm up installed agents that have no cached model list yet (avoids spawning all 11 CLIs on every launch).

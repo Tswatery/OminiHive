@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { cleanTitle, looksLikeSmartTitle, buildTitlePrompt, appendClaudeTitle } from '../desktop/auto-title.mjs'
 import { Store } from '../desktop/store.mjs'
-import { syncRoomExternal } from '../desktop/sync.mjs'
+import { syncRoomExternal, nativeTail } from '../desktop/sync.mjs'
 
 test('cleanTitle strips labels, quotes and trailing punctuation', () => {
   assert.equal(cleanTitle('标题：“客户端项目同步修复”。\n多余的第二行'), '客户端项目同步修复')
@@ -148,6 +148,95 @@ test('syncRoomExternal expands previously synced partial Codex commentary once t
     // Subsequent sync is idempotent and does not duplicate or overwrite.
     assert.equal(await syncRoomExternal(store, rid, new Set(), deps), 0)
     assert.equal(store.messages(rid).length, 2)
+  } finally {
+    store.db.close()
+    try { rmSync(root, { recursive: true, force: true }) } catch {}
+  }
+})
+
+test('syncRoomExternal expands a native OminiHive Antigravity message when a late background callback arrives after restart', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'hive-ag-late-sync-'))
+  const projDir = path.join(root, 'proj')
+  mkdirSync(projDir, { recursive: true })
+  const store = new Store(path.join(root, 'workspace.sqlite'))
+  try {
+    const pid = store.project(projDir)
+    const rid = store.room(pid)
+    const runs = store.startBatch(rid, '@Antigravity 跑一下 14 款配对对照', 'Antigravity', ['Antigravity'])
+    const msgId = runs[0].id
+    const initialBody = '本地 28 passed，已启动 14 款配对对照，预计 14 分钟。跑完立刻拉回本地看原生 JS 原始分！'
+    const lateCallback = '1. 接上 HUD 分数好坏反馈后，首次在同批配对下翻正：7W / 1T / 6L（均分 +0.034）。\n\n下一步怎么走？'
+    const mergedFull = initialBody + '\n\n' + lateCallback
+    store.record(msgId, rid, 'Antigravity', 'session', 'ag-cas-99')
+    store.record(msgId, rid, 'Antigravity', 'text', initialBody)
+    store.finish(msgId, '完成')
+
+    const deps = {
+      readDesktopTitle: async () => '',
+      readDesktopHistory: async () => [
+        { role: 'user', text: '跑一下 14 款配对对照', time: 1000 },
+        { role: 'assistant', text: mergedFull, time: 9000 }
+      ]
+    }
+    assert.equal(await syncRoomExternal(store, rid, new Set(), deps), 1)
+    const msgs = store.messages(rid)
+    assert.equal(msgs.length, 2)
+    assert.equal(msgs[1].id, msgId)
+    assert.equal(msgs[1].body, mergedFull)
+    // Idempotent on second sync
+    assert.equal(await syncRoomExternal(store, rid, new Set(), deps), 0)
+  } finally {
+    store.db.close()
+    try { rmSync(root, { recursive: true, force: true }) } catch {}
+  }
+})
+
+test('nativeTail appends only the new text and tolerates different paragraph breaks', () => {
+  assert.equal(nativeTail('A 段', 'A 段\n\n回调'), '\n\n回调')
+  assert.equal(nativeTail('A 段\n\nB 段', 'A 段\nB 段\n\n回调'), '\n\n回调')
+  assert.equal(nativeTail('A 段', 'A 段'), null)
+  assert.equal(nativeTail('abc', 'xabc'), null)
+})
+
+test('late callback keeps native tool-step offsets and re-delivers the message to other agents', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'hive-ag-late-offsets-'))
+  const projDir = path.join(root, 'proj')
+  mkdirSync(projDir, { recursive: true })
+  const store = new Store(path.join(root, 'workspace.sqlite'))
+  try {
+    const pid = store.project(projDir)
+    const rid = store.room(pid)
+    const runs = store.startBatch(rid, '@Antigravity 跑对照', 'Antigravity', ['Antigravity'])
+    const msgId = runs[0].id
+    store.record(msgId, rid, 'Antigravity', 'session', 'ag-cas-offsets')
+    store.record(msgId, rid, 'Antigravity', 'text', '已改好 v11.6，开始跑本地测试。')
+    store.record(msgId, rid, 'Antigravity', 'log', '::step::' + JSON.stringify({ id: 's1', kind: 'command', title: 'run_command' }))
+    store.record(msgId, rid, 'Antigravity', 'text', '本地 28 passed，已启动 14 款配对对照，跑完立刻拉回本地看结果。')
+    store.finish(msgId, '完成')
+    const before = store.messages(rid).find(m => m.id === msgId).body
+    const stepOffset = JSON.parse(store.get('SELECT log FROM messages WHERE id=?', msgId).log.split('\n').find(l => l.startsWith('::step::')).slice(8)).offset
+
+    // Codex already read the short version of this reply.
+    store.record(null, rid, 'Codex', 'session', 'codex-thread-1')
+    store.markDelivered(rid, 'Codex', [msgId])
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM session_seen WHERE msg_id=?', msgId).n, 1)
+
+    // The client joins paragraphs with a single newline, unlike OminiHive's double newline.
+    const merged = '已改好 v11.6，开始跑本地测试。\n本地 28 passed，已启动 14 款配对对照，跑完立刻拉回本地看结果。\n\n对照结果：7W / 1T / 6L，均分 +0.034。'
+    const deps = {
+      readDesktopTitle: async () => '',
+      readDesktopHistory: async () => [
+        { role: 'user', text: '跑对照', time: 1000 },
+        { role: 'assistant', text: merged, time: 9000 }
+      ]
+    }
+    assert.equal(await syncRoomExternal(store, rid, new Set(), deps), 1)
+    const after = store.messages(rid).find(m => m.id === msgId).body
+    assert.ok(after.startsWith(before), 'original text (and so every step offset) is untouched')
+    assert.ok(after.endsWith('对照结果：7W / 1T / 6L，均分 +0.034。'))
+    assert.equal(after.slice(0, stepOffset), before.slice(0, stepOffset))
+    assert.equal(store.get('SELECT COUNT(*) AS n FROM session_seen WHERE msg_id=?', msgId).n, 0)
+    assert.equal(await syncRoomExternal(store, rid, new Set(), deps), 0)
   } finally {
     store.db.close()
     try { rmSync(root, { recursive: true, force: true }) } catch {}

@@ -273,7 +273,7 @@ function readHead(file, maxBytes) {
   }
 }
 
-export async function previewFile(rootDir, filePath) {
+export async function previewFile(rootDir, filePath, opts = {}) {
   const resolved = resolveLocalFilePath(rootDir, filePath)
   if (!resolved || !existsSync(resolved)) throw Error('文件不存在：' + (resolved || filePath))
   const st = statSync(resolved)
@@ -286,6 +286,9 @@ export async function previewFile(rootDir, filePath) {
 
   if (IMAGE_EXTS.has(ext)) {
     if (st.size > 15 * 1024 * 1024) return { kind: 'binary', name, path: resolved, size: st.size, note: '图片超过 15MB，请用系统应用打开' }
+    if (opts?.preferStreamUrl) {
+      return { kind: 'image', name, path: resolved, size: st.size, imageFilePath: resolved }
+    }
     const mime = ext === '.svg' ? 'image/svg+xml' : ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg'
     const base64 = (await readFile(resolved)).toString('base64')
     return { kind: 'image', name, path: resolved, size: st.size, dataUrl: `data:${mime};base64,${base64}` }

@@ -1,9 +1,10 @@
+import { spawn } from 'node:child_process'
 import { access, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import {
-  IS_WIN, candidateExecutablePaths, execFileResolved,
+  IS_WIN, candidateExecutablePaths, resolveSpawnSpec,
   joinPathEnv, userAppDataDir
 } from './platform.mjs'
 
@@ -44,14 +45,89 @@ async function findNpm(envPath) {
   throw Error('安装或更新需要本机的 npm，请先安装 Node.js。')
 }
 
-async function installNpmPackage(agent, target, options) {
+const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g
+
+function parseProgressLine(rawLine) {
+  const clean = String(rawLine || '').replace(ANSI_RE, '').replace(/\s+/g, ' ').trim()
+  if (!clean) return null
+  const pctMatch = clean.match(/\b(\d{1,3}(?:\.\d+)?)%/)
+  let percent = null
+  if (pctMatch) {
+    const n = Math.round(Number(pctMatch[1]))
+    if (Number.isFinite(n) && n >= 0 && n <= 100) percent = n
+  }
+  return { line: clean.slice(0, 140), percent }
+}
+
+function runInstallProcess(file, args, options, onProgress, stage) {
+  return new Promise((resolve, reject) => {
+    const spec = resolveSpawnSpec(file, args, options.env || process.env)
+    const child = spawn(spec.cmd, spec.args, {
+      cwd: options.cwd,
+      env: spec.env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    let lastEmit = 0
+    const maxTail = 64 * 1024
+    const timeoutMs = options.timeout || 300000
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { child.kill('SIGTERM') } catch {}
+      reject(Object.assign(Error('安装超时，请检查网络连接后重试'), { stdout, stderr }))
+    }, timeoutMs)
+
+    const pushChunk = (buf, isErr) => {
+      const text = buf.toString('utf8')
+      if (isErr) stderr = (stderr + text).slice(-maxTail)
+      else stdout = (stdout + text).slice(-maxTail)
+      if (!onProgress) return
+      const now = Date.now()
+      const parts = text.split(/[\r\n]+/)
+      let latest = null
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const parsed = parseProgressLine(parts[i])
+        if (parsed) { latest = parsed; break }
+      }
+      if (latest && now - lastEmit >= 120) {
+        lastEmit = now
+        onProgress({ stage, line: latest.line, percent: latest.percent })
+      }
+    }
+
+    child.stdout?.on('data', d => pushChunk(d, false))
+    child.stderr?.on('data', d => pushChunk(d, true))
+    child.on('error', err => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(Object.assign(err, { stdout, stderr }))
+    })
+    child.on('close', code => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (code === 0) resolve({ stdout, stderr })
+      else reject(Object.assign(Error(`退出码 ${code}`), { code, stdout, stderr }))
+    })
+  })
+}
+
+async function installNpmPackage(agent, target, options, onProgress) {
   const spec = NPM_SPECS[agent]
   const npm = await findNpm(options.env.PATH)
   await mkdir(privateDir, { recursive: true, mode: 0o700 })
   const stage = await mkdtemp(path.join(privateDir, agent.toLowerCase() + '-install-'))
   try {
     const pkgRef = target ? `${spec.pkg}@${target}` : `${spec.pkg}@latest`
-    await execFileResolved(npm, ['install', '--prefix', stage, '--no-save', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', pkgRef], { ...options, cwd: stage })
+    const stageLabel = `正在通过 npm 安装 ${spec.pkg}…`
+    onProgress?.({ stage: stageLabel, line: '', percent: null })
+    await runInstallProcess(npm, ['install', '--prefix', stage, '--no-save', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', pkgRef], { ...options, cwd: stage }, onProgress, stageLabel)
+    onProgress?.({ stage: '正在配置可执行文件链接…', line: '', percent: 90 })
     if (IS_WIN) {
       // On Windows, file symlinks require Developer Mode / elevation; write a clean .cmd shim pointing to the installed bin.
       const binCmd = path.join(stage, 'node_modules', '.bin', spec.bin + '.cmd')
@@ -71,7 +147,7 @@ async function installNpmPackage(agent, target, options) {
   }
 }
 
-export async function installClient(agent, executable, target, dirs) {
+export async function installClient(agent, executable, target, dirs, onProgress = null) {
   if (target && !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(target)) throw Error('无效的发布版本')
   const options = {
     timeout: 300000,
@@ -80,48 +156,76 @@ export async function installClient(agent, executable, target, dirs) {
     env: { ...process.env, PATH: joinPathEnv(dirs), CI: '1', NO_COLOR: '1' }
   }
   if (IS_WIN) {
-    if (NPM_SPECS[agent]) return installNpmPackage(agent, target, options)
+    if (NPM_SPECS[agent]) return installNpmPackage(agent, target, options, onProgress)
     if (agent === 'Claude') {
-      if (executable) return execFileResolved(executable, ['install', target || 'latest'], options)
-      return execFileResolved('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex'], options)
+      if (executable) {
+        const s = '正在更新 Claude CLI…'
+        onProgress?.({ stage: s, line: '', percent: null })
+        return runInstallProcess(executable, ['install', target || 'latest'], options, onProgress, s)
+      }
+      const s = '正在运行 Claude 官方安装脚本…'
+      onProgress?.({ stage: s, line: '', percent: null })
+      return runInstallProcess('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://claude.ai/install.ps1 | iex'], options, onProgress, s)
     }
     if (agent === 'Kimi') {
-      return execFileResolved('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://code.kimi.com/install.ps1 | iex'], options)
+      const s = '正在运行 Kimi 官方安装脚本…'
+      onProgress?.({ stage: s, line: '', percent: null })
+      return runInstallProcess('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://code.kimi.com/install.ps1 | iex'], options, onProgress, s)
     }
     if (agent === 'Antigravity') {
       if (!executable) throw Error('请先安装 Antigravity 应用或 agy CLI')
-      return execFileResolved(executable, ['update'], options)
+      const s = '正在更新 Antigravity CLI…'
+      onProgress?.({ stage: s, line: '', percent: null })
+      return runInstallProcess(executable, ['update'], options, onProgress, s)
     }
     throw Error(`Windows 下请先在终端手动安装 ${agent} CLI`)
   }
   if (agent === 'Hermes') {
-    return execFileResolved('/bin/bash', ['-c', 'curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash'], options)
+    const s = '正在运行 Hermes 官方安装脚本…'
+    onProgress?.({ stage: s, line: '', percent: null })
+    return runInstallProcess('/bin/bash', ['-c', 'set -o pipefail; curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash'], options, onProgress, s)
   }
   if (agent === 'OhMyPi') {
     try {
-      return await execFileResolved('/bin/bash', ['-c', 'curl -fsSL https://omp.sh/install | sh'], options)
+      const s = '正在运行 OhMyPi 官方安装脚本…'
+      onProgress?.({ stage: s, line: '', percent: null })
+      return await runInstallProcess('/bin/bash', ['-c', 'set -o pipefail; curl -fsSL https://omp.sh/install | sh'], options, onProgress, s)
     } catch {
-      return installNpmPackage(agent, target, options)
+      onProgress?.({ stage: '官方脚本未成功，切换为 npm 安装…', line: '', percent: null })
+      return installNpmPackage(agent, target, options, onProgress)
     }
   }
   if (agent === 'MiniMax') {
     try {
-      return await execFileResolved('/bin/bash', ['-c', 'set -o pipefail; curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash'], options)
+      const s = '正在运行 MiniMax Code 官方安装脚本…'
+      onProgress?.({ stage: s, line: '', percent: null })
+      return await runInstallProcess('/bin/bash', ['-c', 'set -o pipefail; curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash'], options, onProgress, s)
     } catch {
-      return installNpmPackage(agent, target, options)
+      onProgress?.({ stage: '官方脚本未成功，切换为 npm 安装…', line: '', percent: null })
+      return installNpmPackage(agent, target, options, onProgress)
     }
   }
-  if (NPM_SPECS[agent]) return installNpmPackage(agent, target, options)
+  if (NPM_SPECS[agent]) return installNpmPackage(agent, target, options, onProgress)
   if (agent === 'Claude') {
-    if (executable) return execFileResolved(executable, ['install', target || 'latest'], options)
-    return execFileResolved('/bin/bash', ['-c', 'curl -fsSL https://claude.ai/install.sh | bash'], options)
+    if (executable) {
+      const s = '正在更新 Claude CLI…'
+      onProgress?.({ stage: s, line: '', percent: null })
+      return runInstallProcess(executable, ['install', target || 'latest'], options, onProgress, s)
+    }
+    const s = '正在运行 Claude 官方安装脚本…'
+    onProgress?.({ stage: s, line: '', percent: null })
+    return runInstallProcess('/bin/bash', ['-c', 'set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash'], options, onProgress, s)
   }
   if (agent === 'Kimi') {
-    return execFileResolved('/bin/bash', ['-c', 'curl -LsSf https://code.kimi.com/install.sh | bash'], options)
+    const s = '正在运行 Kimi 官方安装脚本…'
+    onProgress?.({ stage: s, line: '', percent: null })
+    return runInstallProcess('/bin/bash', ['-c', 'set -o pipefail; curl -LsSf https://code.kimi.com/install.sh | bash'], options, onProgress, s)
   }
   if (agent === 'Antigravity') {
     if (!executable) throw Error('请先安装 Antigravity 应用或 agy CLI')
-    return execFileResolved(executable, ['update'], options)
+    const s = '正在更新 Antigravity CLI…'
+    onProgress?.({ stage: s, line: '', percent: null })
+    return runInstallProcess(executable, ['update'], options, onProgress, s)
   }
   throw Error('不支持的 CLI')
 }

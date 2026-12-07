@@ -1,4 +1,6 @@
-import React from 'react'
+import React, { useState } from 'react'
+import { Popover } from '@radix-ui/themes'
+import { RotateCcw, Sparkles } from 'lucide-react'
 import { Tip } from './Tip'
 import { contextLevel, formatAgo, formatBytes, formatTokens, type ContextUsage } from './usageFormat'
 
@@ -87,20 +89,82 @@ function ContextDetail({ usage, agent }: { usage: ContextUsage; agent: string })
   )
 }
 
-/** Composer chip: ring + percent (or token count) + session size, with a detail tooltip. */
-export function ContextChip({ usage, agent, compact = false }: { usage?: ContextUsage; agent: string; compact?: boolean }) {
-  if (!usage || (usage.usedTokens == null && usage.sessionBytes == null)) return null
-  const label = usage.percentage != null
-    ? Math.round(usage.percentage) + '%'
-    : usage.usedTokens != null ? formatTokens(usage.usedTokens) : ''
+/** Composer chip: ring + percent (or token count) + session size, with an interactive popover including session reset. */
+export function ContextChip({
+  usage,
+  agent,
+  compact = false,
+  session
+}: {
+  usage?: ContextUsage
+  agent: string
+  compact?: boolean
+  session?: {
+    hasExisting: boolean
+    fresh: boolean
+    onToggle: () => void
+  }
+}) {
+  const [open, setOpen] = useState(false)
+  const hasUsage = Boolean(usage && (usage.usedTokens != null || usage.sessionBytes != null))
+  if (!hasUsage && !session?.hasExisting && !session?.fresh) return null
+
+  const label = session?.fresh
+    ? '新会话'
+    : usage?.percentage != null
+      ? Math.round(usage.percentage) + '%'
+      : usage?.usedTokens != null ? formatTokens(usage.usedTokens) : ''
+
   return (
-    <Tip content={<ContextDetail usage={usage} agent={agent} />} side="top">
-      <span className={'tool-chip ctx-chip ' + contextLevel(usage.percentage) + (usage.live ? ' live' : '')} tabIndex={0} aria-label={`${agent} 上下文使用情况`}>
-        <ContextRing pct={usage.percentage} />
-        {label && <span className="ctx-chip-pct">{label}</span>}
-        {!compact && usage.sessionBytes != null && <span className="ctx-chip-size">{formatBytes(usage.sessionBytes)}</span>}
-      </span>
-    </Tip>
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <Popover.Trigger>
+        <button
+          type="button"
+          className={
+            'tool-chip ctx-chip ' +
+            (session?.fresh ? 'fresh' : contextLevel(usage?.percentage)) +
+            (!session?.fresh && usage?.live ? ' live' : '')
+          }
+          aria-label={`${agent} 上下文与会话管理`}
+          title={session?.fresh ? `${agent} 本轮将新开干净会话（点击管理）` : `${agent} 上下文使用情况（点击查看详情或重置会话）`}
+        >
+          {session?.fresh ? <Sparkles size={13} /> : <ContextRing pct={usage?.percentage ?? null} />}
+          {label && <span className="ctx-chip-pct">{label}</span>}
+          {!session?.fresh && !compact && usage?.sessionBytes != null && (
+            <span className="ctx-chip-size">{formatBytes(usage.sessionBytes)}</span>
+          )}
+        </button>
+      </Popover.Trigger>
+      <Popover.Content side="top" align="end" sideOffset={8} className="ctx-popover">
+        {hasUsage && usage ? (
+          <ContextDetail usage={usage} agent={agent} />
+        ) : (
+          <div className="ctx-tip">
+            <div className="ctx-tip-head">
+              <strong>{agent} 上下文</strong>
+            </div>
+            <div className="ctx-tip-foot">
+              {session?.fresh ? '本轮发送将新开干净会话。' : '已绑定原生会话，暂无上下文用量读数。'}
+            </div>
+          </div>
+        )}
+        {session?.hasExisting && (
+          <div className="ctx-tip-actions">
+            <button
+              type="button"
+              className={'ctx-reset-btn' + (session.fresh ? ' active' : '')}
+              onClick={() => {
+                session.onToggle()
+                setOpen(false)
+              }}
+            >
+              {session.fresh ? <RotateCcw size={12} /> : <Sparkles size={12} />}
+              <span>{session.fresh ? '恢复续接原会话' : '重置会话（新开干净上下文）'}</span>
+            </button>
+          </div>
+        )}
+      </Popover.Content>
+    </Popover.Root>
   )
 }
 

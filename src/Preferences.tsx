@@ -19,6 +19,7 @@ export type ClientInfo = {
   status?: string
   checked?: string
   installing?: boolean
+  installProgress?: { stage: string; line?: string; percent?: number | null; startedAt?: number }
   outcome?: { error?: boolean; message: string }
 }
 
@@ -401,7 +402,8 @@ import {
 export function Settings({
   missingCount, ccSwitch, enabledAgents, onToggleAgent, providers, onProviderChange,
   appVersion, appUpdate, checkingUpdate, onCheckUpdate, onShowUpdate,
-  typography, onChangeTypography
+  typography, onChangeTypography,
+  busySendMode = 'queue', onChangeBusySendMode
 }: {
   missingCount?: number
   ccSwitch?: CCSwitchSummary
@@ -416,11 +418,21 @@ export function Settings({
   onShowUpdate?: () => void
   typography?: TypographyPrefs
   onChangeTypography?: (next: TypographyPrefs) => void
+  busySendMode?: 'queue' | 'interrupt'
+  onChangeBusySendMode?: (mode: 'queue' | 'interrupt') => void
 }) {
-  const [tab, setTab] = useState<'apps' | 'routes'>('apps')
+  const [tab, setTab] = useState<'apps' | 'routes' | 'general'>('apps')
   const [rows, setRows] = useState<ClientInfo[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [installNow, setInstallNow] = useState(() => Date.now())
+  const anyInstalling = rows.some(r => r.installing)
+  useEffect(() => {
+    if (!anyInstalling) return
+    setInstallNow(Date.now())
+    const id = setInterval(() => setInstallNow(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [anyInstalling])
   const [proxyMode, setProxyMode] = useState<'system' | 'custom' | 'off'>('system')
   const [proxyUrl, setProxyUrl] = useState('')
   const [effectiveProxy, setEffectiveProxy] = useState('')
@@ -495,10 +507,14 @@ export function Settings({
         <Flex align="center" justify="between">
           <div className="settings-tabs" role="tablist">
             <button type="button" role="tab" aria-selected={tab === 'apps'} className={tab === 'apps' ? 'active' : ''} onClick={() => setTab('apps')}>
-              应用与安装
+              CLI 与安装
             </button>
             <button type="button" role="tab" aria-selected={tab === 'routes'} className={tab === 'routes' ? 'active' : ''} onClick={() => setTab('routes')}>
               渠道与模型
+            </button>
+            <button type="button" role="tab" aria-selected={tab === 'general'} className={tab === 'general' ? 'active' : ''} onClick={() => setTab('general')}>
+              通用与外观
+              {appUpdate?.hasUpdate && <span className="settings-tab-dot" />}
             </button>
           </div>
           <Dialog.Close>
@@ -507,7 +523,110 @@ export function Settings({
         </Flex>
 
         {tab === 'apps' ? (
-          <>
+          <div className="settings-pane">
+            <ScrollArea className="settings-scroll app-list-scroll">
+              <div className="app-list">
+                {[
+                  { label: '已安装', items: rows.filter(r => r.candidates.length > 0) },
+                  { label: '未安装', items: rows.filter(r => r.candidates.length === 0) }
+                ].filter(g => g.items.length > 0).map(group => (
+                  <div key={group.label} className="app-group">
+                    <div className="app-group-label">{group.label} · {group.items.length}</div>
+                    {group.items.map(row => {
+                      const isInstalled = row.candidates.length > 0
+                      const hasUpdate = row.status === '有新版'
+                      const showInstallBtn = (!isInstalled && row.canInstall) || hasUpdate || row.installing
+                      const isEnabled = enabledAgents[row.agent] ?? isInstalled
+                      const verText = row.candidates[0]?.version === '0.0.0' ? '已安装' : row.candidates[0]?.version
+                      return (
+                        <section key={row.agent} className="app-row">
+                          <div className="app-row-main">
+                            <div className="app-icon-box">
+                              <AgentGlyph name={row.agent} size={22} />
+                            </div>
+                            <div className="app-meta">
+                              <strong>{agentLabel(row.agent)}</strong>
+                              <span>{row.hint || row.candidates[0]?.path || ''}</span>
+                            </div>
+                            <div className="app-ver">
+                              {isInstalled ? (
+                                <>
+                                  <code>{verText}</code>
+                                  {hasUpdate && <small className="has-update">有新版 {row.latest}</small>}
+                                </>
+                              ) : (
+                                <span className="not-installed">未安装</span>
+                              )}
+                            </div>
+                            <div className="app-actions">
+                              {showInstallBtn && (
+                                <Button
+                                  size="1"
+                                  variant="soft"
+                                  disabled={row.installing}
+                                  loading={row.installing}
+                                  onClick={() => void install(row)}
+                                >
+                                  <Download size={12} />
+                                  {isInstalled ? '升级' : '安装'}
+                                </Button>
+                              )}
+                              <Switch
+                                size="1"
+                                checked={isEnabled}
+                                disabled={!isInstalled}
+                                title={isInstalled ? '控制该 Agent 是否允许被拉入讨论群聊' : '请先安装后再启用'}
+                                onCheckedChange={checked => onToggleAgent(row.agent, checked)}
+                              />
+                            </div>
+                          </div>
+                          {row.candidates[0] && <p className="version-path">{row.candidates[0].path}</p>}
+                          {row.installing && (
+                            <div className="cli-install-progress" role="status" aria-live="polite">
+                              <div className="cli-install-progress-head">
+                                <span className="cli-install-stage">{row.installProgress?.stage || '正在安装…'}</span>
+                                <span className="cli-install-meta">
+                                  {typeof row.installProgress?.percent === 'number' ? `${row.installProgress.percent}% · ` : ''}
+                                  {Math.max(0, Math.floor((installNow - (row.installProgress?.startedAt || installNow)) / 1000))}s
+                                </span>
+                              </div>
+                              <div className="cli-install-bar" aria-hidden="true">
+                                <div
+                                  className={'cli-install-bar-fill' + (typeof row.installProgress?.percent === 'number' ? ' det' : ' indet')}
+                                  style={typeof row.installProgress?.percent === 'number' ? { width: `${Math.max(6, Math.min(100, row.installProgress.percent))}%` } : undefined}
+                                />
+                              </div>
+                              {row.installProgress?.line && (
+                                <p className="cli-install-log" title={row.installProgress.line}>{row.installProgress.line}</p>
+                              )}
+                            </div>
+                          )}
+                          {row.outcome && (
+                            <Text as="p" size="1" mt="1" color={row.outcome.error ? 'red' : 'green'} role={row.outcome.error ? 'alert' : 'status'}>
+                              {row.outcome.message}
+                            </Text>
+                          )}
+                        </section>
+                      )
+                    })}
+                  </div>
+                ))}
+              </div>
+            </ScrollArea>
+            {error && <p className="error-inline" role="alert">{error}</p>}
+            <Flex justify="between" align="center" gap="2" mt="3">
+              <Text size="1" color="gray">
+                {rows.find(r => r.checked)?.checked
+                  ? '上次检查 ' + new Date(rows.find(r => r.checked)!.checked!).toLocaleTimeString()
+                  : '启用后可在讨论顶部点击「群成员」拉入协作'}
+              </Text>
+              <Button size="2" variant="soft" loading={busy} onClick={() => void refresh(true)}>
+                <RefreshCw size={13} /> 检查更新
+              </Button>
+            </Flex>
+          </div>
+        ) : tab === 'general' ? (
+          <div className="settings-pane settings-general-pane">
             {onCheckUpdate && (
               <div className="app-update-card">
                 <div className="app-update-info">
@@ -555,8 +674,8 @@ export function Settings({
                     if (m !== 'custom') void applyProxy(m)
                   }}
                 >
-                  <Select.Trigger aria-label="CLI 代理模式" />
-                  <Select.Content position="popper" sideOffset={4}>
+                  <Select.Trigger className="settings-select-trigger" aria-label="CLI 代理模式" />
+                  <Select.Content position="popper" sideOffset={4} className="settings-select-content">
                     <Select.Item value="system">跟随系统代理{systemProxy ? ` (${systemProxy})` : ''}</Select.Item>
                     <Select.Item value="custom">自定义代理地址</Select.Item>
                     <Select.Item value="off">直连（不注入代理）</Select.Item>
@@ -585,6 +704,32 @@ export function Settings({
                 )}
               </p>
             </div>
+            {onChangeBusySendMode && (
+              <div className="proxy-config-card">
+                <div className="proxy-config-head">
+                  <div className="proxy-config-title">
+                    <Zap size={14} />
+                    <strong>忙碌时发送行为</strong>
+                  </div>
+                  <Select.Root
+                    size="1"
+                    value={busySendMode}
+                    onValueChange={v => onChangeBusySendMode(v === 'interrupt' ? 'interrupt' : 'queue')}
+                  >
+                    <Select.Trigger className="settings-select-trigger" aria-label="忙碌时发送行为" />
+                    <Select.Content position="popper" sideOffset={4} className="settings-select-content">
+                      <Select.Item value="queue">默认排队发送（⌘Enter 打断）</Select.Item>
+                      <Select.Item value="interrupt">默认打断发送（⌘Enter 排队）</Select.Item>
+                    </Select.Content>
+                  </Select.Root>
+                </div>
+                <p className="proxy-config-note">
+                  {busySendMode === 'interrupt'
+                    ? 'Agent 正在执行时按 Enter 将立即打断当前任务并发送新消息，按 ⌘Enter 改为排队发送。'
+                    : 'Agent 正在执行时按 Enter 将加入待发队列自动接力，按 ⌘Enter 改为立即打断发送。'}
+                </p>
+              </div>
+            )}
             {typography && onChangeTypography && (
               <div className="typography-card">
                 <div className="typography-head">
@@ -611,8 +756,8 @@ export function Settings({
                       value={typography.cjkFont}
                       onValueChange={v => onChangeTypography({ ...typography, cjkFont: v })}
                     >
-                      <Select.Trigger aria-label="中文字体" />
-                      <Select.Content position="popper" sideOffset={4}>
+                      <Select.Trigger className="settings-select-trigger" aria-label="中文字体" />
+                      <Select.Content position="popper" sideOffset={4} className="settings-select-content">
                         {CJK_FONT_OPTIONS.map(opt => (
                           <Select.Item key={opt.id} value={opt.id}>{opt.label}</Select.Item>
                         ))}
@@ -626,8 +771,8 @@ export function Settings({
                       value={typography.latinFont}
                       onValueChange={v => onChangeTypography({ ...typography, latinFont: v })}
                     >
-                      <Select.Trigger aria-label="英文字体" />
-                      <Select.Content position="popper" sideOffset={4}>
+                      <Select.Trigger className="settings-select-trigger" aria-label="英文字体" />
+                      <Select.Content position="popper" sideOffset={4} className="settings-select-content">
                         {LATIN_FONT_OPTIONS.map(opt => (
                           <Select.Item key={opt.id} value={opt.id}>{opt.label}</Select.Item>
                         ))}
@@ -654,85 +799,7 @@ export function Settings({
                 </div>
               </div>
             )}
-            <div className="app-list">
-              {[
-                { label: '已安装', items: rows.filter(r => r.candidates.length > 0) },
-                { label: '未安装', items: rows.filter(r => r.candidates.length === 0) }
-              ].filter(g => g.items.length > 0).map(group => (
-                <div key={group.label} className="app-group">
-                  <div className="app-group-label">{group.label} · {group.items.length}</div>
-                  {group.items.map(row => {
-                    const isInstalled = row.candidates.length > 0
-                    const hasUpdate = row.status === '有新版'
-                    const showInstallBtn = (!isInstalled && row.canInstall) || hasUpdate || row.installing
-                    const isEnabled = enabledAgents[row.agent] ?? isInstalled
-                    const verText = row.candidates[0]?.version === '0.0.0' ? '已安装' : row.candidates[0]?.version
-                    return (
-                      <section key={row.agent} className="app-row">
-                        <div className="app-row-main">
-                          <div className="app-icon-box">
-                            <AgentGlyph name={row.agent} size={22} />
-                          </div>
-                          <div className="app-meta">
-                            <strong>{agentLabel(row.agent)}</strong>
-                            <span>{row.hint || row.candidates[0]?.path || ''}</span>
-                          </div>
-                          <div className="app-ver">
-                            {isInstalled ? (
-                              <>
-                                <code>{verText}</code>
-                                {hasUpdate && <small className="has-update">有新版 {row.latest}</small>}
-                              </>
-                            ) : (
-                              <span className="not-installed">未安装</span>
-                            )}
-                          </div>
-                          <div className="app-actions">
-                            {showInstallBtn && (
-                              <Button
-                                size="1"
-                                variant="soft"
-                                disabled={row.installing}
-                                loading={row.installing}
-                                onClick={() => void install(row)}
-                              >
-                                <Download size={12} />
-                                {isInstalled ? '升级' : '安装'}
-                              </Button>
-                            )}
-                            <Switch
-                              size="1"
-                              checked={isEnabled}
-                              disabled={!isInstalled}
-                              title={isInstalled ? '控制该 Agent 是否允许被拉入讨论群聊' : '请先安装后再启用'}
-                              onCheckedChange={checked => onToggleAgent(row.agent, checked)}
-                            />
-                          </div>
-                        </div>
-                        {row.candidates[0] && <p className="version-path">{row.candidates[0].path}</p>}
-                        {row.outcome && (
-                          <Text as="p" size="1" mt="1" color={row.outcome.error ? 'red' : 'green'} role={row.outcome.error ? 'alert' : 'status'}>
-                            {row.outcome.message}
-                          </Text>
-                        )}
-                      </section>
-                    )
-                  })}
-                </div>
-              ))}
-            </div>
-            {error && <p className="error-inline" role="alert">{error}</p>}
-            <Flex justify="between" align="center" gap="2" mt="3">
-              <Text size="1" color="gray">
-                {rows.find(r => r.checked)?.checked
-                  ? '上次检查 ' + new Date(rows.find(r => r.checked)!.checked!).toLocaleTimeString()
-                  : '启用后可在讨论顶部点击「群成员」拉入协作'}
-              </Text>
-              <Button size="2" variant="soft" loading={busy} onClick={() => void refresh(true)}>
-                <RefreshCw size={13} /> 检查更新
-              </Button>
-            </Flex>
-          </>
+          </div>
         ) : (
           <div className="routes-tab">
             {!ccSwitch?.installed ? (

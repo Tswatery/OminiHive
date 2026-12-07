@@ -1355,6 +1355,9 @@ export class Store {
     } else {
       this.run('UPDATE messages SET body=? WHERE id=?', body, id)
     }
+    // The body grew (late callback / finished commentary): agents that already read the old text
+    // must receive it again, otherwise the new part never reaches them.
+    this.run('DELETE FROM session_seen WHERE msg_id=?', id)
     if (room) this.syncArchive(room)
     return true
   }

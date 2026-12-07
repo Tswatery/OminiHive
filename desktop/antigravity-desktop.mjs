@@ -415,8 +415,16 @@ export async function cancelDesktopBackground(cascadeId) {
   return false
 }
 
+// Cache the discovered desktop RPC endpoint for 60s to avoid spawning /bin/ps + /usr/sbin/lsof
+// on every background poll. Invalidated immediately if any request fails.
+let cachedDesktopRpc = null
+
 // The CLI publishes descriptors here too. Only use a listener owned by the installed desktop executable.
 async function findDesktop(app) {
+  const now = Date.now()
+  if (cachedDesktopRpc && cachedDesktopRpc.app === app && now - cachedDesktopRpc.at < 60_000) {
+    return cachedDesktopRpc.rpc
+  }
   const expected = path.join(app, 'Contents/Resources/bin/language_server')
   const entries = await readdir(registry).catch(() => [])
   for (const name of entries.filter(name => /^hub_\d+\.json$/.test(name))) {
@@ -430,17 +438,25 @@ async function findDesktop(app) {
       if (ps.stdout.trim() !== expected) continue
       const listener = await run('/usr/sbin/lsof', ['-nP', '-a', '-p', String(pid), '-iTCP:' + httpPort, '-sTCP:LISTEN', '-Fn'])
       if (!listener.stdout.split('\n').some(s => s.startsWith('n') && s.endsWith(':' + httpPort))) continue
-      return async (method, body, signal) => {
-        const response = await fetch('http://127.0.0.1:' + httpPort + '/exa.language_server_pb.LanguageServerService/' + method, {
-          method: 'POST', redirect: 'error', headers: {'content-type':'application/json', 'x-codeium-csrf-token':csrfToken},
-          body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000)
-        })
-        const result = await response.json()
-        if (!response.ok) throw Object.assign(Error(result.message || 'Antigravity 客户端请求失败'), {code:result.code})
-        return result
+      const rpc = async (method, body, signal) => {
+        try {
+          const response = await fetch('http://127.0.0.1:' + httpPort + '/exa.language_server_pb.LanguageServerService/' + method, {
+            method: 'POST', redirect: 'error', headers: {'content-type':'application/json', 'x-codeium-csrf-token':csrfToken},
+            body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000)
+          })
+          const result = await response.json()
+          if (!response.ok) throw Object.assign(Error(result.message || 'Antigravity 客户端请求失败'), {code:result.code})
+          return result
+        } catch (err) {
+          if (cachedDesktopRpc?.rpc === rpc) cachedDesktopRpc = null
+          throw err
+        }
       }
+      cachedDesktopRpc = { app, rpc, at: Date.now() }
+      return rpc
     } catch { /* A stale descriptor can outlive the process. */ }
   }
+  cachedDesktopRpc = null
 }
 
 async function connect(app, signal) {

@@ -413,6 +413,27 @@ export async function loadExternalSessionTurns(agent, nativeId, cwd = '') {
     .filter(t => t.text.length > 0 && !(t.role === 'user' && isSilentResumeText(t.text)))
 }
 
+/**
+ * Text that `full` adds after `own`, matching on non-whitespace characters so a client that joins
+ * paragraphs with different line breaks still lines up. Returns null when `own` is not a prefix.
+ */
+export function nativeTail(own, full) {
+  const a = String(own || '').trim()
+  const b = String(full || '').trim()
+  if (!a) return null
+  if (b.startsWith(a)) return b.length > a.length ? b.slice(a.length) : null
+  const dense = a.replace(/\s+/g, '')
+  if (!b.replace(/\s+/g, '').startsWith(dense)) return null
+  let need = dense.length
+  let i = 0
+  while (i < b.length && need > 0) {
+    if (!/\s/.test(b[i])) need--
+    i++
+  }
+  const tail = b.slice(i)
+  return tail.trim() ? tail : null
+}
+
 export async function syncRoomExternal(store, roomId, busyAgents = new Set(), deps = {}) {
   if (!roomId) return 0
   const sessions = store.listSessions(roomId)
@@ -442,7 +463,9 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
           id: m.id,
           author: m.author,
           session: String(m.session || ''),
+          status: String(m.status || ''),
           synced: /^同步自\s/.test(String(m.log || '').trim()),
+          raw: String(m.body || ''),
           norm
         })
       }
@@ -462,20 +485,29 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
     }
     return false
   }
-  // When an external client (e.g. Codex Desktop) emits an opening commentary first and finishes
-  // with the full answer minutes later, the previously synced partial bubble is a strict prefix/substring
-  // of the completed merged turn. Expand that synced bubble in place instead of skipping the final answer.
-  const findExpandableSyncedAssistant = (agent, nativeId, text) => {
+  // When an external client emits a partial reply first and finishes minutes later (e.g. Codex Desktop
+  // commentary or an Antigravity background-task callback arriving after OminiHive restarted), the
+  // existing bubble is a strict prefix/substring of the completed merged turn. Expand that bubble in
+  // place instead of silently dropping the late callback text.
+  const findExpandableAssistant = (agent, nativeId, text) => {
     const norm = normalizeText(text)
     if (!norm) return null
     for (let i = knownAssistantEntries.length - 1; i >= 0; i--) {
       const entry = knownAssistantEntries[i]
-      if (!entry.synced || entry.author !== agent) continue
+      if (entry.author !== agent || entry.status === '执行中') continue
       if (entry.session && nativeId && entry.session !== nativeId) continue
       const body = entry.norm
-      if (norm.length <= body.length) continue
+      if (norm.length <= body.length + (entry.synced ? 0 : 12)) continue
+      if (!entry.synced) {
+        // Native OminiHive bubbles carry tool steps positioned by character offset into the body.
+        // Only extend them when the stored text is a verbatim prefix, and only append the new tail,
+        // so every existing step keeps pointing at the same spot.
+        const tail = nativeTail(entry.raw, text)
+        if (tail === null) continue
+        return { entry, norm, body: entry.raw.replace(/\s+$/, '') + tail }
+      }
       if (norm.startsWith(body) || (body.length >= 40 && norm.includes(body))) {
-        return { entry, norm }
+        return { entry, norm, body: String(text || '').trim() }
       }
     }
     return null
@@ -527,11 +559,11 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
       const t = turns[i]
       if (isKnownTurn(t.role, t.text)) {
         if (t.role === 'assistant' && typeof store.updateSyncedMessage === 'function') {
-          const hit = findExpandableSyncedAssistant(agent, nativeId, t.text)
+          const hit = findExpandableAssistant(agent, nativeId, t.text)
           if (hit) {
-            const fullText = String(t.text || '').trim()
-            store.updateSyncedMessage(roomId, hit.entry.id, fullText, t.time || undefined)
+            store.updateSyncedMessage(roomId, hit.entry.id, hit.body, hit.entry.synced ? (t.time || undefined) : undefined)
             hit.entry.norm = hit.norm
+            hit.entry.raw = hit.body
             const fp = fingerprint('assistant', hit.norm)
             if (fp) knownFingerprints.add(fp)
             knownNormTexts.add('assistant:' + hit.norm.slice(0, 80))
@@ -561,6 +593,7 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
           author,
           session: String(nativeId || ''),
           synced: true,
+          raw: t.text.trim(),
           norm: cleanText
         })
       }
