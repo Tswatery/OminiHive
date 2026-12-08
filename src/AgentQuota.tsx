@@ -229,11 +229,20 @@ export function AgentQuota({
     return () => { alive = false; window.clearInterval(poll); window.clearInterval(clock) }
   }, [load])
 
+  // Settings can finish a Volcano login while the popover/status bar is already mounted.
+  useEffect(() => {
+    const refresh = () => load(true)
+    window.addEventListener('ominihive:quota-refresh', refresh)
+    return () => window.removeEventListener('ominihive:quota-refresh', refresh)
+  }, [load])
+
   useEffect(() => { localStorage.setItem('quotaMode', mode) }, [mode])
 
   const visibleProviders = providers.filter(p => {
     const q = quotas[p]
-    if (OPTIONAL_PROVIDERS.has(p) && q?.state === 'unavailable') return false
+    // Never advertise Volcano before its account is checked; everyone else gets a skeleton.
+    if (!q) return p !== 'Volcengine'
+    if (OPTIONAL_PROVIDERS.has(p) && q.state === 'unavailable') return false
     return true
   })
 
@@ -241,7 +250,9 @@ export function AgentQuota({
   const anyLoading = providers.some(p => loading[p])
   const newest = Math.max(0, ...providers.map(p => quotas[p]?.updatedAt || 0))
   const credits = quotas.Codex?.state === 'ready' ? quotas.Codex.resetCredits || 0 : 0
-  const pillProviders = visibleProviders.length ? visibleProviders : providers.slice(0, 1)
+  // Optional providers stay dark until their state is known: a never-connected Volcano account
+  // must not flash a login pill on every launch.
+  const pillProviders = visibleProviders.filter(p => quotas[p] || !OPTIONAL_PROVIDERS.has(p))
 
   return (
     <div className={'quota-bar' + (variant === 'statusbar' ? ' statusbar' : '')}>

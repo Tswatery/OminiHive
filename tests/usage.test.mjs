@@ -266,6 +266,82 @@ test('volcengine coding plan maps into unified ProviderQuota windows and states'
   assert.match(sso.message, /登录/)
 })
 
+test('volcano auth status separates never-connected, other-plan and expired-plan accounts', async () => {
+  const { parseVolcAuthStatus } = await import('../desktop/volc-quota.mjs')
+
+  // Fresh machine: arkcli created a config directory but has no account or profiles.
+  const fresh = parseVolcAuthStatus({
+    auth_method: 'none',
+    logged_in: false,
+    hint: 'run `arkcli auth login` or `arkcli auth login volc-sso`'
+  })
+  assert.equal(fresh.loggedIn, false)
+  assert.equal(fresh.hasAccount, false)
+  assert.equal(fresh.hasCodingPlan, false)
+
+  // Explicit logout keeps the plan profile, so a real plan holder still gets a re-login card.
+  const loggedOut = parseVolcAuthStatus({
+    auth_method: 'none',
+    logged_in: false,
+    active_profile: { type: 'coding-plan' },
+    profiles_summary: [{ name: 'coding-plan_cn-beijing_personal', type: 'coding-plan' }]
+  })
+  assert.equal(loggedOut.hasProfiles, true)
+  assert.equal(loggedOut.hasCodingPlan, true)
+
+  // A Volcano account with only a platform/API-key profile has no Coding Plan quota to show.
+  const apiOnly = parseVolcAuthStatus({
+    logged_in: true,
+    active_profile: { type: 'platform' },
+    profiles_summary: [{ name: 'platform_cn-beijing_accountwide', type: 'platform' }]
+  })
+  assert.equal(apiOnly.hasAccount, true)
+  assert.equal(apiOnly.hasCodingPlan, false)
+
+  assert.equal(parseVolcAuthStatus(null), null)
+})
+
+test('volcengine quota hides a login prompt when the machine has no Coding Plan account', async () => {
+  let auth = { loggedIn: false, hasAccount: false, hasProfiles: false, hasCodingPlan: false }
+  let reads = 0
+  const volcClient = {
+    status: async () => auth,
+    read: async () => {
+      reads++
+      return { state: 'login', message: '火山登录已失效或未完成，请重新登录购买 Coding Plan 的火山账号。' }
+    }
+  }
+  const quota = createAgentQuota({ binary: () => '', env: async () => ({}), volcClient })
+
+  const hidden = await quota.readOne('Volcengine', true)
+  assert.equal(hidden.state, 'unavailable')
+  assert.match(hidden.message, /未连接/)
+
+  // A logged-out Coding Plan holder keeps the login state so the in-app re-login button works.
+  auth = { loggedIn: false, hasAccount: true, hasProfiles: true, hasCodingPlan: true }
+  const expired = await quota.readOne('Volcengine', true)
+  assert.equal(expired.state, 'login')
+  assert.equal(reads, 2)
+
+  // A ready reading never asks auth status, so normal refreshes keep their current cost.
+  let statusCalls = 0
+  const readyQuota = createAgentQuota({
+    binary: () => '',
+    env: async () => ({}),
+    volcClient: {
+      status: async () => { statusCalls++; return auth },
+      read: async () => ({
+        state: 'ready',
+        checkedAt: Date.now(),
+        windows: [{ id: 'session', used: 5, reset: Date.now() + 3600000 }]
+      })
+    }
+  })
+  const ready = await readyQuota.readOne('Volcengine', true)
+  assert.equal(ready.state, 'ready')
+  assert.equal(statusCalls, 0)
+})
+
 test('antigravityContextFromGenerators resets usage after a completed checkpoint step', () => {
   const gens = [{
     stepIndices: [574, 575],

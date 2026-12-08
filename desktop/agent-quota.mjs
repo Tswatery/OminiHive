@@ -300,7 +300,18 @@ export function createAgentQuota({ binary, env, volcClient, bagaClient, file, ma
     Volcengine: async () => {
       if (!volcClient) return failure('Volcengine', '未检测到 arkcli', 'unavailable')
       const res = await volcClient.read()
-      return mapVolcQuota(res)
+      const mapped = mapVolcQuota(res)
+      // A machine that never logged into Volcano, or an account that only has an Ark API key
+      // and no Coding Plan, must not advertise a login card. A failed probe stays unknown so
+      // an actual plan holder can still re-authenticate.
+      if ((mapped.state === 'login' || mapped.state === 'error') && volcClient.status) {
+        const auth = await volcClient.status().catch(() => null)
+        const certain = auth && (!auth.hasAccount || auth.hasProfiles)
+        if (certain && !auth.hasCodingPlan) {
+          return failure('Volcengine', auth.hasAccount ? '当前火山账号没有 Coding Plan 套餐' : '未连接火山方舟 Coding Plan', 'unavailable')
+        }
+      }
+      return mapped
     }
   }
   function readOne(provider, force) {

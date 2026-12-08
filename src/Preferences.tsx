@@ -8,6 +8,7 @@ import { agentLabel } from './agentMeta'
 import { ScrollArea } from './OverlayScrollbar'
 import { Tip } from './Tip'
 import { cleanError } from './errors'
+import type { ProviderQuota } from './usageFormat'
 
 export type ModelOption = Option & { efforts: string[]; defaultEffort?: string; isDefault?: boolean }
 export type ClientInfo = {
@@ -439,6 +440,9 @@ export function Settings({
   const [systemProxy, setSystemProxy] = useState('')
   const [proxySaving, setProxySaving] = useState(false)
   const [proxyMsg, setProxyMsg] = useState<{ text: string; error?: boolean } | null>(null)
+  const [volcQuota, setVolcQuota] = useState<ProviderQuota | null>(null)
+  const [volcBusy, setVolcBusy] = useState(false)
+  const [volcMsg, setVolcMsg] = useState<{ text: string; error?: boolean } | null>(null)
 
   useEffect(() => window.hive.onUpgrade(next => {
     setRows(curr => curr.map(row => row.agent === next.agent ? next : row))
@@ -483,13 +487,49 @@ export function Settings({
     finally { setBusy(false) }
   }
 
+  async function loadVolc(force = false) {
+    try { setVolcQuota(await window.hive.agentQuota(force, 'Volcengine')) } catch {}
+  }
+
+  async function loginVolc() {
+    setVolcBusy(true)
+    setVolcMsg(null)
+    try {
+      await window.hive.volcLogin()
+      const next = await window.hive.agentQuota(true, 'Volcengine')
+      setVolcQuota(next)
+      window.dispatchEvent(new Event('ominihive:quota-refresh'))
+      if (next.state === 'ready') {
+        setVolcMsg({ text: '已连接，底部状态栏会显示 Coding Plan 额度。' })
+      } else {
+        setVolcMsg({ text: next.state === 'login' ? '浏览器授权未完成，请重试。' : (next.message || '登录未完成，请重试。'), error: true })
+      }
+    } catch (e) {
+      setVolcMsg({ text: cleanError(e), error: true })
+    } finally {
+      setVolcBusy(false)
+    }
+  }
+
+  const volcStatusLabel = volcBusy
+    ? '等待授权…'
+    : !volcQuota
+      ? '检测中…'
+      : volcQuota.state === 'ready'
+        ? '已连接'
+        : volcQuota.state === 'login'
+          ? '需重新登录'
+          : volcQuota.state === 'unavailable'
+            ? '未连接'
+            : '暂不可用'
+
   async function install(row: ClientInfo) {
     try { await window.hive.upgrade(row.agent) }
     catch (e) { setRowError(row.agent, cleanError(e)) }
   }
 
   return (
-    <Dialog.Root onOpenChange={open => { if (open && !busy) void refresh(false) }}>
+    <Dialog.Root onOpenChange={open => { if (open && !busy) { void refresh(false); void loadVolc() } }}>
       <Dialog.Trigger>
         <button type="button" className="settings-btn">
           <Settings2 size={15} />
@@ -701,6 +741,24 @@ export function Settings({
                 自动为 Codex、Antigravity 等子进程注入 <code>HTTP_PROXY</code> / <code>HTTPS_PROXY</code>，下一次任务立即生效，无需重启。
                 {proxyMsg && (
                   <span className={proxyMsg.error ? 'proxy-msg error' : 'proxy-msg ok'}> · {proxyMsg.text}</span>
+                )}
+              </p>
+            </div>
+            <div className="proxy-config-card">
+              <div className="proxy-config-head">
+                <div className="proxy-config-title">
+                  <AgentGlyph name="Volcengine" size={15} />
+                  <strong>火山方舟 Coding Plan</strong>
+                  <span className="proxy-effective-badge">{volcStatusLabel}</span>
+                </div>
+                <Button size="1" variant="soft" loading={volcBusy} onClick={() => void loginVolc()}>
+                  {volcQuota?.state === 'ready' ? '重新登录' : '登录火山账号'}
+                </Button>
+              </div>
+              <p className="proxy-config-note">
+                只有已登录且开通 Coding Plan 的火山账号才会在底部状态栏显示额度；未连接时不显示。
+                {volcMsg && (
+                  <span className={volcMsg.error ? 'proxy-msg error' : 'proxy-msg ok'}> · {volcMsg.text}</span>
                 )}
               </p>
             </div>
