@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Folder, FolderPlus, FolderOpen, MessageSquare, Plus, Square, Search, Pin,
-  PanelLeft, Compass, Copy, Check,
+  PanelLeft, Compass, Copy, Check, CornerDownRight,
   RotateCcw, Sparkles, ChevronRight, ChevronDown, ChevronUp, X, Hash, Users, FileText, UserPlus, ExternalLink, Sun, Moon, Pencil, Eye, FolderSearch, Image as ImageIcon, Terminal
 } from 'lucide-react'
 import { Theme, Button } from '@radix-ui/themes'
@@ -24,6 +24,7 @@ import { ImageLightbox, copyImageToClipboard, loadLocalImage, type LightboxImage
 import { ImportSessionModal, type ExternalSessionItem } from './ImportSessionModal'
 import { OverlayScrollbar, ScrollArea } from './OverlayScrollbar'
 import { ExecutionTimeline, InlineStepGroup, TurnChangedFilesBar, ProjectDirContext, buildTimelineSegments, formatDuration, parseStepsWithMeta, stripCodexDirectives } from './ExecutionTimeline'
+import { DiscussionTabs } from './DiscussionTabs'
 import { ChatHeader } from './ChatHeader'
 import { Tip } from './Tip'
 import { AgentQuota } from './AgentQuota'
@@ -38,6 +39,7 @@ import { SelectionQuotePopover } from './SelectionQuotePopover'
 import {
   appendQuotedToDraft,
   composeMessageWithQuotes,
+  groupUserBubbleBlocks,
   normalizeQuoteText,
   parseStandaloneQuoteBlock,
   parseUserBubbleBlocks,
@@ -65,7 +67,7 @@ import './style.css'
 import { writeClipboardText } from './clipboard'
 
 type Project = { id: string; name: string; dir: string; sort_order?: number }
-type Room = { id: string; project: string; title: string; subdir?: string; title_locked?: number; title_auto?: number; last_time?: number; last_agent?: string }
+type Room = { parent_room?: string | null; dm_agent?: Agent | null; id: string; project: string; title: string; subdir?: string; title_locked?: number; title_auto?: number; last_time?: number; last_agent?: string }
 type Msg = { id: string; author: string; body: string; log: string; status: string; time: number; duration?: number; attachments?: string; session?: string }
 type ImageDraft = { id: string; name: string; dataUrl: string; isImage: boolean }
 type RunningJob = { room: string; agent: Agent; startedAt?: number; lastActivityAt?: number; progress?: RunProgress }
@@ -84,6 +86,8 @@ declare global {
       syncRoom(id: string): Promise<number>
       add(): Promise<string | null>
       room(id: string, boardScope?: 'shared' | 'own'): Promise<string>
+      directRoom(parent: string, agent: Agent, withExchange: boolean): Promise<{ id: string; exchange: string }>
+      refreshDirectBackground(id: string): Promise<RoomBoard>
       renameProject(id: string, name: string): Promise<void>
       reorderProjects(ids: string[]): Promise<void>
       listSubdirs(projectId: string): Promise<string[]>
@@ -122,8 +126,8 @@ declare global {
       cachedModels(agent: Agent): Promise<{ list: ModelOption[]; reference: boolean }>
       models(agent: Agent): Promise<ModelOption[]>
       remove(kind: string, id: string): Promise<Pick<Tree, 'rooms' | 'projects'>>
-      send(id: string, text: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents?: Agent | Agent[] | 'all', images?: { name: string; dataUrl: string }[], options?: { contextMode?: 'shared' | 'isolated' }): Promise<void>
-      resume(id: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents: Agent | Agent[], options?: { contextMode?: 'shared' | 'isolated' }): Promise<void>
+      send(id: string, text: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents?: Agent | Agent[] | 'all', images?: { name: string; dataUrl: string }[], options?: { directAccess?: AccessMode; contextMode?: 'shared' | 'isolated' }): Promise<void>
+      resume(id: string, write: boolean, modelOrPrefs: string | AgentPrefs, effort: string, targetAgents: Agent | Agent[], options?: { directAccess?: AccessMode; contextMode?: 'shared' | 'isolated' }): Promise<void>
       stop(id: string, agent?: Agent): Promise<void>
       openExternal(url: string): Promise<void>
       openPath(filePath: string, roomId?: string): Promise<boolean>
@@ -136,7 +140,7 @@ declare global {
       setTheme(mode: 'light' | 'dark' | 'system'): Promise<boolean>
       getProxyConfig(): Promise<{ mode: 'system' | 'custom' | 'off'; url: string; effectiveProxy: string; systemProxy: string }>
       setProxyConfig(cfg: { mode: 'system' | 'custom' | 'off'; url?: string }): Promise<{ mode: 'system' | 'custom' | 'off'; url: string; effectiveProxy: string; systemProxy: string }>
-      listen(fn: () => void): () => void
+      listen(fn: (scope?: { tree?: boolean; allMessages?: boolean; messageRooms?: string[]; allContext?: boolean; contextRooms?: string[]; board?: boolean }) => void): () => void
       platform?: string
     }
   }
@@ -455,6 +459,7 @@ const UserBubble = React.memo(function UserBubble({
   const [ctxOpen, setCtxOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   const blocks = useMemo(() => parseUserBubbleBlocks(display), [display])
+  const renderItems = useMemo(() => groupUserBubbleBlocks(blocks), [blocks])
   let atts: { path: string; name: string; dataUrl?: string; mimeType?: string; isImage?: boolean }[] = []
   try { if (attachments) atts = JSON.parse(attachments) } catch {}
   const syncLabel = log && /^同步自\s+.+\s+客户端$/.test(log.trim()) ? log.trim().replace(/\s*客户端$/, '') : ''
@@ -515,24 +520,50 @@ const UserBubble = React.memo(function UserBubble({
             </div>
           )}
           <div className={'mine-body' + (isLong && !expanded ? ' clamped' : '')}>
-            {blocks.map((blk, bi) => {
-              if (blk.kind === 'quote') {
+            {renderItems.map((item, bi) => {
+              if (item.kind === 'quotePair') {
                 return (
-                  <div key={bi} className="mine-quote-card" title={blk.text}>
+                  <div key={bi} className={'mine-quote-pair' + (item.reply ? ' has-reply' : '')}>
+                    <div className="mine-quote-card" title={item.quote.text}>
+                      {item.totalQuotes > 1
+                        ? <span className="mine-quote-index">{item.index}</span>
+                        : <DoubleQuoteMark size={13} />}
+                      <div className="mine-quote-content">
+                        {item.quote.sourceLabel && <span className="mine-quote-source">{item.quote.sourceLabel}</span>}
+                        <span className="mine-quote-text">{item.quote.text}</span>
+                      </div>
+                    </div>
+                    {item.reply && (
+                      <div className="mine-quote-reply">
+                        <CornerDownRight size={12} className="mine-quote-reply-ico" aria-hidden="true" />
+                        <div className="mine-text-block">
+                          {renderUserInlineParts(item.reply.parts, `${bi}-r-`)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
+              }
+              if (item.kind === 'quote') {
+                return (
+                  <div key={bi} className="mine-quote-card" title={item.text}>
                     <DoubleQuoteMark size={13} />
                     <div className="mine-quote-content">
-                      {blk.sourceLabel && <span className="mine-quote-source">{blk.sourceLabel}</span>}
-                      <span className="mine-quote-text">{blk.text}</span>
+                      {item.sourceLabel && <span className="mine-quote-source">{item.sourceLabel}</span>}
+                      <span className="mine-quote-text">{item.text}</span>
                     </div>
                   </div>
                 )
               }
-              if (blk.kind === 'code') {
-                return <CodeBlock key={bi} lang={blk.lang} code={blk.text} />
+              if (item.kind === 'divider') {
+                return <div key={bi} className="mine-section-divider" aria-hidden="true" />
+              }
+              if (item.kind === 'code') {
+                return <CodeBlock key={bi} lang={item.lang} code={item.text} />
               }
               return (
                 <div key={bi} className="mine-text-block">
-                  {renderUserInlineParts(blk.parts, `${bi}-`)}
+                  {renderUserInlineParts(item.parts, `${bi}-`)}
                 </div>
               )
             })}
@@ -590,7 +621,7 @@ function RunningStatusPill({ startTime, lastActivityAt, hasWaiting, progress }: 
 }
 
 const AgentMessage = React.memo(function AgentMessage({
-  m, roomId, projectDir, isLatest, ctx, lastActivityAt, progress, bgTasks, fallbackSession, onStop, onRetry, onPinToBoard, onPreviewFile, onOpenLightbox, onFileContextMenu
+  m, roomId, projectDir, isLatest, ctx, lastActivityAt, progress, bgTasks, fallbackSession, onDirect, onReturn, onStop, onRetry, onPinToBoard, onPreviewFile, onOpenLightbox, onFileContextMenu
 }: {
   m: Msg
   /** the room's current native session for this agent, for replies saved before messages carried one */
@@ -606,6 +637,8 @@ const AgentMessage = React.memo(function AgentMessage({
   roomId: string
   projectDir?: string
   isLatest?: boolean
+  onDirect?: (agent: Agent) => void
+  onReturn?: (text: string) => void
   onStop: (agent: Agent) => void
   onRetry: (agent: Agent, msgId: string) => void
   onPinToBoard: (content: string, sourceAgent: string, msgId: string) => void
@@ -674,9 +707,9 @@ const AgentMessage = React.memo(function AgentMessage({
 
   return (
     <article className={'msg-agent agent-tinted ' + cls + (isRunning ? ' running' : '')} style={agent ? agentTint(agent) : undefined}>
-      <div className="msg-avatar">
+      {agent && onDirect ? <button className="msg-avatar dm-avatar" title={'与 ' + agent + ' 私聊'} onClick={() => onDirect(agent)}>
         <Icon name={m.author} size={20} />
-      </div>
+      </button> : <div className="msg-avatar"><Icon name={m.author} size={20} /></div>}
       <div className="msg-content">
         <div className="msg-head">
           <strong className="msg-author">{m.author}</strong>
@@ -894,6 +927,7 @@ const AgentMessage = React.memo(function AgentMessage({
           <div className={'msg-foot' + (isLatest ? ' pinned' : '')}>
             {m.body && (
               <>
+                {onReturn && <button onClick={() => onReturn(m.body)}><CornerDownRight size={13} />带回主讨论</button>}
                 <button type="button" onClick={copyBody} title="复制回复">
                   {copied ? <Check size={13} /> : <Copy size={13} />}
                   <span>{copied ? '已复制' : '复制'}</span>
@@ -943,7 +977,22 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [tree, setTree] = useState<Tree>()
   const [ctxUsage, setCtxUsage] = useState<Record<string, ContextUsage>>({})
   const [room, setRoom] = useState(localStorage.getItem('room') || '')
-  const sidebarRooms = useMemo(() => [...(tree?.rooms || [])]
+  const current = tree?.rooms.find(r => r.id === room)
+  const directAgent = current?.dm_agent
+  const parentId = current?.parent_room || room
+  const parentRoom = tree?.rooms.find(r => r.id === parentId)
+  const [closedTabs, setClosedTabs] = useState<string[]>(() => loadJson('ominihive:closed-tabs', []))
+  const [directModes, setDirectModes] = useState<Record<string, AccessMode>>(() => loadJson('ominihive:direct-access', {}))
+  const [dmPicker, setDmPicker] = useState(false)
+  const pendingQuote = useRef('')
+  const activeRoomRef = useRef(room)
+  activeRoomRef.current = room
+  useEffect(() => { setDmPicker(false); pendingQuote.current = '' }, [room])
+  useEffect(() => { localStorage.setItem('ominihive:closed-tabs', JSON.stringify(closedTabs)) }, [closedTabs])
+  useEffect(() => { localStorage.setItem('ominihive:direct-access', JSON.stringify(directModes)) }, [directModes])
+  const tabs = parentRoom ? [parentRoom, ...(tree?.rooms || []).filter(r => r.parent_room === parentId &&
+    (r.id === room || !closedTabs.includes(r.id))).reverse()] : []
+  const sidebarRooms = useMemo(() => (tree?.rooms || []).filter(r => !r.parent_room)
     .sort((a, b) => (b.last_time || 0) - (a.last_time || 0)), [tree?.rooms])
   const [messages, setMessages] = useState<Msg[]>([])
   const [messagesRoom, setMessagesRoom] = useState('')
@@ -966,6 +1015,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [inspected, setInspected] = useState<Agent>(() => defaultTargets[0] || 'Codex')
   const [draftImages, setDraftImages] = useState<Record<string, ImageDraft[]>>({})
   const [draftQuotes, setDraftQuotes] = useState<Record<string, ComposerQuoteItem[]>>(() => loadJson('ominihive:draft-quotes', {}))
+  const [activeQuoteId, setActiveQuoteId] = useState<string | null>(null)
+  const quoteInputRefs = useRef<Record<string, HTMLInputElement | null>>({})
   useEffect(() => { localStorage.setItem('ominihive:draft-quotes', JSON.stringify(draftQuotes)) }, [draftQuotes])
   const [dragging, setDragging] = useState(false)
   const [error, setError] = useState('')
@@ -979,10 +1030,16 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({})
   const [showFiles, setShowFiles] = useState<boolean>(() => localStorage.getItem('ominihive:files') === '1')
   const [showBoard, setShowBoard] = useState<boolean>(() => localStorage.getItem('ominihive:board') === '1')
-  const [boardsByProject, setBoardsByProject] = useState<Record<string, RoomBoard>>({})
+  const [boardsByRoom, setBoardsByRoom] = useState<Record<string, RoomBoard>>({})
   function setRoomBoard(board: RoomBoard) {
-    if (!board.project) return
-    setBoardsByProject(prev => (prev[board.project]?.updatedAt ?? -1) > board.updatedAt ? prev : { ...prev, [board.project]: board })
+    if (!board.room) return
+    setBoardsByRoom(prev => {
+      const cur = prev[board.room]
+      if (cur && cur.scope === board.scope && cur.enabled === board.enabled && cur.updatedAt > board.updatedAt) {
+        return prev
+      }
+      return { ...prev, [board.room]: board }
+    })
   }
   const [roomFacts, setRoomFacts] = useState<RoomFacts | null>(null)
   const showBoardRef = useRef(showBoard)
@@ -1051,6 +1108,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const roomMessages = messagesRoom === room ? messages : []
 
   const agents = (() => {
+    if (directAgent) return [directAgent]
     const saved = room ? roomMembersMap[room] : undefined
     if (saved?.length) {
       const valid = saved.filter(a => allAgents.includes(a) && (!tree || tree.agents[a]))
@@ -1067,6 +1125,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   })()
 
   const targets: Agent[] = (() => {
+    if (directAgent) return [directAgent]
     const saved = room ? roomTargetsMap[room] : undefined
     const validSaved = Array.isArray(saved) ? saved.filter(a => agents.includes(a)) : []
     if (validSaved.length || saved?.length === 0) return validSaved
@@ -1081,6 +1140,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   })()
 
   function updateTargets(next: Agent[], targetRoom = room) {
+    if (tree?.rooms.find(r => r.id === targetRoom)?.dm_agent) return
     const clean = Array.from(new Set(next.filter(a => allAgents.includes(a))))
     if (clean.length) {
       setDefaultTargets(clean)
@@ -1105,7 +1165,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   }
 
   function updateRoomMembers(next: Agent[]) {
-    if (!room || !next.length) return
+    if (!room || directAgent || !next.length) return
     setRoomMembersMap(prev => {
       const updated = { ...prev, [room]: next }
       localStorage.setItem('ominihive:room-members', JSON.stringify(updated))
@@ -1150,9 +1210,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const doneTimersRef = useRef<Record<string, number>>({})
 
 
-  const current = tree?.rooms.find(r => r.id === room)
   const project = tree?.projects.find(p => p.id === current?.project)
-  const roomBoard = boardsByProject[project?.id || '']
+  const effectiveSubdir = parentRoom?.subdir || ''
+  const roomBoard = boardsByRoom[room]
   const contextMode: 'shared' | 'isolated' = (room && contextModeMap[room] === 'isolated') ? 'isolated' : 'shared'
   const activeBoardItems = useMemo(
     () => (roomBoard?.items || []).filter(it => it.status !== 'resolved'),
@@ -1222,8 +1282,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   const readyAgents = tree ? agents.filter(a => tree.agents[a]) : agents
   const parsedMentions = parseMentionedAgents(input, readyAgents.length ? readyAgents : agents)
-  const activeTargets = parsedMentions.agents.length ? parsedMentions.agents : targets
-  const isAllMode = parsedMentions.isAll || (readyAgents.length > 1 && readyAgents.every(a => activeTargets.includes(a)))
+  const activeTargets = directAgent ? [directAgent] : parsedMentions.agents.length ? parsedMentions.agents : targets
+  const isAllMode = !directAgent && (parsedMentions.isAll || (readyAgents.length > 1 && readyAgents.every(a => activeTargets.includes(a))))
   const target = activeTargets[0] || agents[0] || 'Codex'
   const agent = activeTargets.includes(inspected) ? inspected : target
   const mentionKey = parsedMentions.agents.join(',')
@@ -1238,15 +1298,15 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     }
     prevMentionsRef.current = curr
   }, [mentionKey])
-  const agentAccess: AccessMode = accessModes[agent] || 'read-only'
+  const agentAccess: AccessMode = (directAgent ? directModes[room] : accessModes[agent]) || 'read-only'
   const agentWrite = agentAccess !== 'read-only'
   const agentSessionKey = room + ':' + agent
   const hasExistingSession = Boolean(
     room && (tree?.sessions || []).some(s => s.room === room && (s.agent === agent || s.agent.startsWith(agent + ':')))
   )
   const agentFresh = Boolean(freshSessions[agentSessionKey])
-  const anyWrite = activeTargets.some(a => (accessModes[a] || 'read-only') !== 'read-only')
-  const composerAccess: AccessMode = activeTargets.some(a => (accessModes[a] || 'read-only') === 'full')
+  const anyWrite = directAgent ? agentWrite : activeTargets.some(a => (accessModes[a] || 'read-only') !== 'read-only')
+  const composerAccess: AccessMode = directAgent ? agentAccess : activeTargets.some(a => (accessModes[a] || 'read-only') === 'full')
     ? 'full'
     : anyWrite ? 'workspace' : 'read-only'
   const runningInRoom = (tree?.running || []).filter(j => j.room === room)
@@ -1366,7 +1426,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       alive = false
       window.removeEventListener('focus', refreshSkills)
     }
-  }, [room, project?.id, current?.subdir])
+  }, [room, project?.id, effectiveSubdir])
 
   const slashOpen = Boolean(slash)
   useEffect(() => {
@@ -1565,62 +1625,95 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
   useEffect(() => {
     // Change events arrive up to ~16/s while agents stream. Keep one request in flight,
-    // coalesce the rest into a single trailing refresh, and fetch only changed messages
-    // so unchanged rows keep their object identity (memoized rows skip re-rendering).
-    let alive = true, inflight = false, pending = false
+    // coalesce pending scopes into a single trailing refresh, and fetch only what actually
+    // changed (e.g. skip tree() & contextUsage() while a room is just streaming text).
+    type RefreshFlags = { tree: boolean; messages: boolean; context: boolean }
+    let alive = true, inflight = false
+    let pending: RefreshFlags | null = null
     let byId = new Map<string, Msg>()
     let sigs: Record<string, string> = {}
     let lastTreeJson = ''
     let lastCtxJson = ''
     setCtxUsage({})
-    async function refresh() {
-      if (inflight) { pending = true; return }
+    async function refresh(flags: RefreshFlags = { tree: true, messages: true, context: true }) {
+      const wantTree = flags.tree
+      const wantMessages = Boolean(room && flags.messages)
+      const wantContext = Boolean(room && flags.context)
+      if (!wantTree && !wantMessages && !wantContext) return
+      if (inflight) {
+        pending = {
+          tree: Boolean(pending?.tree || wantTree),
+          messages: Boolean(pending?.messages || wantMessages),
+          context: Boolean(pending?.context || wantContext)
+        }
+        return
+      }
       inflight = true
       try {
         const [t, delta, ctx] = await Promise.all([
-          api.tree(),
-          room ? api.messagesDelta(room, sigs) : Promise.resolve({ ids: [], rows: [] }),
-          room ? api.contextUsage(room).catch(() => ({})) : Promise.resolve({})
+          wantTree ? api.tree() : Promise.resolve(null),
+          wantMessages ? api.messagesDelta(room, sigs) : Promise.resolve(null),
+          wantContext ? api.contextUsage(room).catch(() => ({})) : Promise.resolve(null)
         ])
         if (!alive) return
-        const ctxJson = JSON.stringify(ctx)
-        if (ctxJson !== lastCtxJson) { lastCtxJson = ctxJson; setCtxUsage(ctx) }
-        const treeJson = JSON.stringify(t)
-        if (treeJson !== lastTreeJson) { lastTreeJson = treeJson; setTree(t) }
-        const nextById = new Map<string, Msg>()
-        const nextSigs: Record<string, string> = {}
-        for (const row of delta.rows) {
-          const { sig, ...msg } = row
-          nextById.set(msg.id, msg)
-          nextSigs[msg.id] = sig
+        if (ctx !== null) {
+          const ctxJson = JSON.stringify(ctx)
+          if (ctxJson !== lastCtxJson) { lastCtxJson = ctxJson; setCtxUsage(ctx) }
         }
-        let changed = delta.rows.length > 0 || delta.ids.length !== byId.size
-        const list: Msg[] = []
-        for (const id of delta.ids) {
-          const msg = nextById.get(id) || byId.get(id)
-          if (!msg) continue
-          if (!nextById.has(id)) { nextById.set(id, msg); nextSigs[id] = sigs[id] }
-          list.push(msg)
+        if (t !== null) {
+          const treeJson = JSON.stringify(t)
+          if (treeJson !== lastTreeJson) { lastTreeJson = treeJson; setTree(t) }
         }
-        if (!changed) changed = list.some((m, i) => m.id !== delta.ids[i])
-        byId = nextById
-        sigs = nextSigs
-        if (changed || !messagesLoadedRef.current) { setMessages(list); messagesLoadedRef.current = true }
-        setMessagesRoom(room)
-        if (!t.rooms.some(r => r.id === room) && t.rooms.length) setRoom(t.rooms[0].id)
+        if (delta !== null) {
+          const nextById = new Map<string, Msg>()
+          const nextSigs: Record<string, string> = {}
+          for (const row of delta.rows) {
+            const { sig, ...msg } = row
+            nextById.set(msg.id, msg)
+            nextSigs[msg.id] = sig
+          }
+          let changed = delta.rows.length > 0 || delta.ids.length !== byId.size
+          const list: Msg[] = []
+          for (const id of delta.ids) {
+            const msg = nextById.get(id) || byId.get(id)
+            if (!msg) continue
+            if (!nextById.has(id)) { nextById.set(id, msg); nextSigs[id] = sigs[id] }
+            list.push(msg)
+          }
+          if (!changed) changed = list.some((m, i) => m.id !== delta.ids[i])
+          byId = nextById
+          sigs = nextSigs
+          if (changed || !messagesLoadedRef.current) { setMessages(list); messagesLoadedRef.current = true }
+          setMessagesRoom(room)
+        }
+        if (t && !t.rooms.some(r => r.id === room) && t.rooms.length) setRoom(t.rooms.find(r => !r.parent_room)?.id || '')
       } catch (e) {
         if (alive) setError(cleanError(e))
       } finally {
         inflight = false
-        if (alive && pending) { pending = false; void refresh() }
+        if (alive && pending) {
+          const next = pending
+          pending = null
+          void refresh(next)
+        }
       }
     }
     messagesLoadedRef.current = false
-    void refresh()
+    void refresh({ tree: true, messages: true, context: true })
     refreshBoardAndFacts(room, true)
-    const off = api.listen(() => {
-      void refresh()
-      refreshBoardAndFacts(room)
+    const off = api.listen(scope => {
+      if (!scope) {
+        void refresh({ tree: true, messages: true, context: true })
+        refreshBoardAndFacts(room)
+        return
+      }
+      const needTree = Boolean(scope.tree)
+      const needMessages = Boolean(room && (scope.allMessages || scope.messageRooms?.includes(room)))
+      const needContext = Boolean(room && (scope.allContext || scope.contextRooms?.includes(room)))
+      if (needTree || needMessages || needContext) {
+        void refresh({ tree: needTree, messages: needMessages, context: needContext })
+      }
+      if (scope.board) refreshBoardAndFacts(room)
     })
     return () => { alive = false; off() }
   }, [room])
@@ -1705,8 +1798,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       // macOS Finder: Option+Command+C (Windows/Linux: Ctrl+Alt+C) copies the absolute path.
       if (primaryMod && e.altKey && !e.shiftKey && e.code === 'KeyC') {
         const roomWorkDir = project?.dir
-          ? (current?.subdir
-              ? project.dir.replace(/[\\/]+$/, '') + (project.dir.includes('\\') && !project.dir.includes('/') ? '\\' : '/') + current.subdir
+          ? (effectiveSubdir
+              ? project.dir.replace(/[\\/]+$/, '') + (project.dir.includes('\\') && !project.dir.includes('/') ? '\\' : '/') + effectiveSubdir
               : project.dir)
           : ''
         const targetPath =
@@ -1721,6 +1814,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         return
       }
       if (!primaryMod || e.altKey) return
+      if (tabs.length > 1 && /^[1-9]$/.test(e.key)) {
+        const tab = tabs[Number(e.key) - 1]
+        if (tab) { e.preventDefault(); setRoom(tab.id) }
+        return
+      }
       if (e.key === 'k' || e.key === 'K') { e.preventDefault(); setQuickJumpOpen(v => !v) }
       else if (e.key === 'f' || e.key === 'F') {
         if (room) { e.preventDefault(); setFindOpen(true) }
@@ -1744,7 +1842,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       if (id) {
         const t = await api.tree()
         setTree(t)
-        const targetRoom = t.rooms.find(r => r.project === id)
+        const targetRoom = t.rooms.find(r => !r.parent_room && r.project === id)
         if (targetRoom) setRoom(targetRoom.id)
       }
     } catch (e) { setError(cleanError(e)) }
@@ -1760,14 +1858,14 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   async function newRoom(projectId?: string) {
     const pid = projectId || project?.id
     if (!pid) return
-    const loaded = boardsByProject[pid]
+    const loaded = Object.values(boardsByRoom).find(b => b.project === pid)
     let count = loaded
       ? (loaded.scope === 'own'
           ? Number(loaded.projectItemCount) || 0
-          : loaded.items.filter(i => i.status !== 'resolved').length)
+          : loaded.items.filter(i => i.scope === 'project' && i.status !== 'resolved').length)
       : 0
     if (!loaded) {
-      const anyRoom = tree?.rooms.find(r => r.project === pid)?.id
+      const anyRoom = tree?.rooms.find(r => !r.parent_room && r.project === pid)?.id
       if (anyRoom) {
         try {
           const b = await api.boardGet(anyRoom)
@@ -1855,7 +1953,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       const t = await api.remove(kind, id)
       setTree(old => old ? { ...old, ...t } : old)
       if (!t.rooms.some(r => r.id === room)) {
-        setRoom(t.rooms.find(r => r.project === project?.id)?.id || t.rooms[0]?.id || '')
+        setRoom(t.rooms.find(r => !r.parent_room && r.project === project?.id)?.id || t.rooms.find(r => !r.parent_room)?.id || '')
       }
     } catch (e) { setError(cleanError(e)) }
   }
@@ -1876,14 +1974,16 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     const before = val.slice(0, pos)
     const m = before.match(/(?:^|\s)@([a-z0-9_-]*)$/i)
     const exactKnown = m && (m[1].toLowerCase() === 'all' || allAgents.some(a => a.toLowerCase() === m[1].toLowerCase()))
-    if (m && !exactKnown) {
+    if (!directAgent && m && !exactKnown) {
       setMention({ start: pos - m[1].length - 1, end: pos, query: m[1] })
       setMentionIdx(0)
       setSlash(null)
       return
     }
     setMention(null)
-    const s = before.match(/(?:^|[^a-zA-Z0-9._:/\\-])\/([^\s]*)$/)
+    // Only trigger slash/skill menu at start of line or after whitespace, with ASCII command/skill slugs
+    // so file paths (`~/.agents/...`, `/Users/lin/...`) and Chinese prose never hijack the popup.
+    const s = before.match(/(?:^|\s)\/([a-zA-Z0-9_:-]{0,40})$/)
     if (s) {
       setSlash({ start: pos - s[1].length - 1, end: pos, query: s[1] })
       setSlashIdx(0)
@@ -2010,7 +2110,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     const content = extractPinSnippet(rawText)
     if (!content) return
     try {
-      const res = await api.boardAddItem(room, {
+      const res = await api.boardAddItem(parentId, {
         category,
         content,
         source_agent: sourceAgent,
@@ -2114,7 +2214,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     const raw = composeMessageWithQuotes(baseInput, quotes, LEADING_MENTIONS_RE)
     if (!raw.trim() || !room || !activeTargets.length) return null
     const pool = readyAgents.length ? readyAgents : agents
-    const sendTargets: Agent[] | 'all' = parsedMentions.isAll
+    const sendTargets: Agent[] | 'all' = directAgent ? [directAgent] : parsedMentions.isAll
       ? 'all'
       : (parsedMentions.agents.length ? parsedMentions.agents : activeTargets)
     const targetList: Agent[] = sendTargets === 'all' ? pool : sendTargets
@@ -2165,7 +2265,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (payload.room === room) scrollToBottomPending.current = true
     try {
       const mode: 'shared' | 'isolated' = contextModeMap[payload.room] === 'isolated' ? 'isolated' : 'shared'
-      await api.send(payload.room, payload.raw, agentWrite, buildPrefs(payload.room, payload.targetList), effort, payload.targets, payload.images, { contextMode: mode })
+      await api.send(payload.room, payload.raw, agentWrite, buildPrefs(payload.room, payload.targetList), effort, payload.targets, payload.images, { contextMode: mode, directAccess: directModes[payload.room] })
       setFreshSessions(prev => {
         let changed = false
         const next = { ...prev }
@@ -2279,7 +2379,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (!raw.trim() || !room) return
     const pool = readyAgents.length ? readyAgents : agents
     const parsedRaw = overrideText ? parseMentionedAgents(raw, pool) : parsedMentions
-    const sendTargets = overrideTarget ?? (parsedRaw.isAll ? pool : (parsedRaw.agents.length ? parsedRaw.agents : activeTargets))
+    const sendTargets = directAgent ? [directAgent] : overrideTarget ?? (parsedRaw.isAll ? pool : (parsedRaw.agents.length ? parsedRaw.agents : activeTargets))
     const sentList: Agent[] = sendTargets === 'all'
       ? pool
       : (Array.isArray(sendTargets) ? sendTargets : [sendTargets])
@@ -2322,20 +2422,64 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (task) void send('@' + a + ' ' + task, a)
   }
 
-  function addComposerQuote(rawText: string, sourceLabel?: string) {
+  function addComposerQuote(rawText: string, sourceLabel?: string, targetRoom = room, automatic = false) {
     if (!room) return
     const text = normalizeQuoteText(rawText)
     if (!text) return
+    const newId = 'qt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)
+    let focusQuoteId: string | null = null
     setQuotes(prev => {
-      if (prev.some(q => q.text === text && q.sourceLabel === sourceLabel)) return prev
-      return [
+      const existing = prev.find(q => q.text === text && q.sourceLabel === sourceLabel)
+      if (existing) {
+        if (prev.length >= 2 || existing.comment) focusQuoteId = existing.id
+        return prev
+      }
+      if (automatic && prev.length >= 6) return prev
+      const next = [
         ...prev.slice(-5),
-        { id: 'qt-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6), text, ...(sourceLabel ? { sourceLabel } : {}) }
+        { id: newId, text, ...(sourceLabel ? { sourceLabel } : {}) }
       ]
-    })
+      if (next.length >= 2) focusQuoteId = newId
+      return next
+    }, targetRoom)
     requestAnimationFrame(() => {
-      textarea.current?.focus()
+      if (focusQuoteId) {
+        setActiveQuoteId(focusQuoteId)
+        requestAnimationFrame(() => quoteInputRefs.current[focusQuoteId!]?.focus())
+      } else {
+        textarea.current?.focus()
+      }
     })
+  }
+
+  async function openDirect(a: Agent, fromAvatar = false) {
+    const origin = room
+    const quote = pendingQuote.current
+    pendingQuote.current = ''
+    setDmPicker(false)
+    try {
+      const existing = tree?.rooms.some(r => r.parent_room === parentId && r.dm_agent === a)
+      const withExchange = !quote && origin === parentId && (fromAvatar || !existing)
+      const { id, exchange } = await api.directRoom(parentId, a, withExchange)
+      const nextTree = await api.tree()
+      if (activeRoomRef.current !== origin) return
+      setTree(nextTree)
+      setClosedTabs(prev => prev.filter(t => t !== id))
+      if (quote || exchange) addComposerQuote(quote || exchange, '主讨论 · ' + (parentRoom?.title || ''), id, !quote)
+      setRoom(id)
+    } catch (error) { showToast(cleanError(error), 'error') }
+  }
+
+  function bringToParent(text: string) {
+    if (!directAgent || !text.trim()) return
+    const quote = '> [来自与 ' + directAgent + ' 的私聊]\n' + text.trim().split('\n').map(line => '> ' + line).join('\n')
+    setDrafts(prev => ({ ...prev, [parentId]: [prev[parentId], quote].filter(Boolean).join('\n\n') }))
+    setRoom(parentId)
+    requestAnimationFrame(() => textarea.current?.focus())
+  }
+
+  function updateQuoteComment(quoteId: string, comment: string) {
+    setQuotes(prev => prev.map(q => q.id === quoteId ? { ...q, comment } : q))
   }
 
   function insertIntoComposer(snippet: string) {
@@ -2373,7 +2517,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     setSlash(null)
     scrollToBottomPending.current = true
     try {
-      await api.resume(room, agentWrite, buildPrefs(room, list), effort, list, { contextMode })
+      await api.resume(room, agentWrite, buildPrefs(room, list), effort, list, { contextMode, directAccess: directModes[room] })
     } catch (e) {
       setError(cleanError(e))
     }
@@ -2475,9 +2619,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   // AgentMessage is memoized and ignores callback identity, so hand it stable wrappers
   // that always call the latest handlers (otherwise retry on an old message
   // would send with stale access modes / models captured at that message's last render).
-  const latestHandlers = useRef({ room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu })
-  latestHandlers.current = { room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu }
+  const latestHandlers = useRef({ openDirect, bringToParent, room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu })
+  latestHandlers.current = { openDirect, bringToParent, room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu }
   const messageHandlers = useMemo(() => ({
+    onDirect: (a: Agent) => void latestHandlers.current.openDirect(a, true),
+    onReturn: (text: string) => latestHandlers.current.bringToParent(text),
     onStop: (a: Agent) => { void api.stop(latestHandlers.current.room, a) },
     onRetry: (a: Agent, msgId: string) => latestHandlers.current.handleRetry(a, msgId),
     onPinToBoard: (content: string, sourceAgent: string, msgId: string) => { void latestHandlers.current.handlePinToBoard(content, sourceAgent, msgId) },
@@ -2538,12 +2684,13 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               const isOpen = Boolean(expandedProjects[p.id])
               const isCurrentProj = project?.id === p.id
               const projRooms = sidebarRooms.filter(r => r.project === p.id)
-              const projRoomIds = new Set(projRooms.map(r => r.id))
+              const allProjRooms = tree.rooms.filter(r => r.project === p.id)
+              const projRoomIds = new Set(allProjRooms.map(r => r.id))
               const projJobs = (tree.running || []).filter(j => projRoomIds.has(j.room))
               const projRunningAgents = [...new Set(projJobs.map(j => j.agent))]
               const projStalledAgents = [...new Set(projJobs.filter(j => isJobQuiet(j, stallNow)).map(j => j.agent))]
-              const projDoneAgents = [...new Set(projRooms.flatMap(r => [...(unreadDoneRooms[r.id] || []), ...(justDoneRooms[r.id] || [])]))]
-              const projJustDone = [...new Set(projRooms.flatMap(r => justDoneRooms[r.id] || []))]
+              const projDoneAgents = [...new Set(allProjRooms.flatMap(r => [...(unreadDoneRooms[r.id] || []), ...(justDoneRooms[r.id] || [])]))]
+              const projJustDone = [...new Set(allProjRooms.flatMap(r => justDoneRooms[r.id] || []))]
               const isDragging = draggingProject === p.id
               const dropPos = dropProject?.id === p.id && draggingProject && draggingProject !== p.id ? dropProject.pos : null
               return (
@@ -2675,12 +2822,13 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                   {isOpen && (
                     <SidebarRoomList orderKey={projRooms.map(r => r.id).join(',')}>
                       {projRooms.map(r => {
-                        const roomJobs = (tree.running || []).filter(j => j.room === r.id)
-                        const roomJustDone = justDoneRooms[r.id] || []
-                        const roomDoneAgents = [...new Set([...(unreadDoneRooms[r.id] || []), ...roomJustDone])]
+                        const roomIds = new Set([r.id, ...allProjRooms.filter(child => child.parent_room === r.id).map(child => child.id)])
+                        const roomJobs = (tree.running || []).filter(j => roomIds.has(j.room))
+                        const roomJustDone = [...roomIds].flatMap(id => justDoneRooms[id] || [])
+                        const roomDoneAgents = [...new Set([...roomIds].flatMap(id => unreadDoneRooms[id] || []).concat(roomJustDone))]
                         const isEditing = editingRoom === r.id
                         return (
-                          <div key={r.id} className={'navrow roomrow ' + (r.id === room ? 'active' : '') + (isEditing ? ' editing' : '')}>
+                          <div key={r.id} className={'navrow roomrow ' + (r.id === parentId ? 'active' : '') + (isEditing ? ' editing' : '')}>
                             {isEditing ? (
                               <div className="rename-box">
                                 <span className="rename-ico" aria-hidden="true">
@@ -2727,7 +2875,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                                 <button
                                   type="button"
                                   className={'roomlink' + (r.subdir ? ' has-subdir' : '')}
-                                  aria-current={r.id === room ? 'page' : undefined}
+                                  aria-current={r.id === parentId ? 'page' : undefined}
                                   title={r.subdir ? `${r.title} · 子目录：${r.subdir}` : undefined}
                                   onClick={() => setRoom(r.id)}
                                 >
@@ -2826,11 +2974,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           onExpandSidebar={() => setCollapsed(false)}
           onNewRoom={() => void newRoom()}
           project={project || null}
-          currentRoom={current || null}
+          currentRoom={parentRoom || null}
           onOpenProjectDir={dir => void api.openPath(dir)}
           onListSubdirs={pid => api.listSubdirs(pid)}
-          onSelectSubdir={selectRoomSubdir}
-          members={
+          onSelectSubdir={directAgent ? undefined : selectRoomSubdir}
+          members={directAgent ? null :
             <RoomMembersPicker
               open={membersOpen}
               onOpenChange={setMembersOpen}
@@ -2850,7 +2998,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           showBoard={showBoard}
           boardCount={activeBoardItems.length}
           boardActive={roomBoard?.enabled !== false && contextMode === 'shared'}
-          onToggleBoard={toggleBoardDrawer}
+          onToggleBoard={directAgent ? () => { setRoom(parentId); setShowBoard(true) } : toggleBoardDrawer}
           showFiles={showFiles}
           onToggleFiles={() => {
             setShowFiles(s => {
@@ -2862,7 +3010,18 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           onOpenImport={() => setImportOpen(true)}
         />
 
-        <div className="timeline-shell" ref={timelineShellRef}>
+        {parentRoom && <DiscussionTabs tabs={tabs} selected={room} agents={enabledPool}
+          hiddenUnread={(tree?.rooms || []).filter(r => r.parent_room === parentId && r.dm_agent && closedTabs.includes(r.id) && r.id !== room && unreadDoneRooms[r.id]?.length).map(r => r.dm_agent!)}
+          picker={dmPicker} onPicker={open => { if (!open) pendingQuote.current = ''; setDmPicker(open) }}
+          onSelect={setRoom} onOpen={a => void openDirect(a)}
+          onClose={id => { setClosedTabs(prev => [...prev.filter(t => t !== id), id]); if (room === id) setRoom(parentId) }}
+          status={id => tree?.running?.some(j => j.room === id) ? '执行中' : unreadDoneRooms[id]?.length ? '有新回复' : justDoneRooms[id]?.length ? '已完成' : ''}
+        />}
+        {directAgent && <div className="direct-background">
+          <span>已带入共识 · {contextMode === 'isolated' ? 0 : activeBoardItems.length} 条</span>
+          <button onClick={() => void api.refreshDirectBackground(room).then(board => { setRoomBoard(board); showToast('已更新私聊背景') }).catch(e => showToast(cleanError(e), 'error'))}>更新背景</button>
+        </div>}
+        <div className="timeline-shell" ref={timelineShellRef} role="tabpanel" aria-labelledby={'discussion-' + room}>
         <RoomFindBar
           open={findOpen}
           query={findQuery}
@@ -2882,14 +3041,14 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               <div className="symbol">
                 {project ? <Sparkles size={26} /> : <Compass size={28} />}
               </div>
-              <h1>{project ? '多 Agent 协作工作区' : '打开一个本地项目'}</h1>
+              <h1>{directAgent ? '与 ' + directAgent + ' 私聊' : project ? '多 Agent 协作工作区' : '打开一个本地项目'}</h1>
               <p>
-                {project
+                {directAgent ? '只有你带回的内容才会出现在主讨论。' : project
                   ? `${project.name} · 选择一位助手或同时 @ 多个 Agent 开始讨论`
                   : '选择代码所在的文件夹，让 Codex、Claude 与 Antigravity 在同一上下文中协同工作。'}
               </p>
 
-              {project ? (
+              {directAgent ? null : project ? (
                 <>
                   <div className="quickagents">
                     {agents.map(a => {
@@ -3019,6 +3178,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                           lastActivityAt={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.lastActivityAt : undefined}
                           progress={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.progress : undefined}
                           bgTasks={m.author === 'Antigravity' && lastByAgent.get('Antigravity') === m.id ? tree?.bgTasks?.[room] : undefined}
+                          onDirect={directAgent ? undefined : messageHandlers.onDirect}
+                          onReturn={directAgent ? messageHandlers.onReturn : undefined}
                           onStop={messageHandlers.onStop}
                           onRetry={messageHandlers.onRetry}
                           onPinToBoard={messageHandlers.onPinToBoard}
@@ -3038,7 +3199,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             </ProjectDirContext.Provider>
           )}
         </div>
-        <SelectionQuotePopover
+        <SelectionQuotePopover key={room}
+          transferLabel={directAgent ? '带回主讨论' : '单独讨论…'}
+          onTransfer={directAgent ? bringToParent : text => { pendingQuote.current = text; setDmPicker(true) }}
           containerRef={scroll}
           enabled={Boolean(project && roomMessages.length > 0)}
           onQuote={selected => {
@@ -3164,23 +3327,127 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               )}
 
               {quotes.length > 0 && (
-                <div className="composer-quotes" role="list" aria-label="已引用的内容">
-                  {quotes.map(q => (
-                    <div key={q.id} className="composer-quote-row" role="listitem" title={q.text}>
-                      <DoubleQuoteMark size={13} />
-                      {q.sourceLabel && <span className="composer-quote-source">{q.sourceLabel}</span>}
-                      <span className="composer-quote-text">{quotePreviewLine(q.text)}</span>
-                      <button
-                        type="button"
-                        className="composer-quote-remove"
-                        aria-label="移除引用"
-                        title="移除此引用"
-                        onClick={() => setQuotes(prev => prev.filter(x => x.id !== q.id))}
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  ))}
+                <div className={'composer-quotes' + (quotes.length > 1 ? ' is-multi' : '')} role="list" aria-label="已引用的内容">
+                  {quotes.map((q, qi) => {
+                    const showNote = quotes.length > 1 || Boolean(q.comment) || activeQuoteId === q.id
+                    if (!showNote) {
+                      return (
+                        <div
+                          key={q.id}
+                          className="composer-quote-row"
+                          role="listitem"
+                          title={q.text}
+                          onClick={() => {
+                            setActiveQuoteId(q.id)
+                            requestAnimationFrame(() => quoteInputRefs.current[q.id]?.focus())
+                          }}
+                        >
+                          <DoubleQuoteMark size={13} />
+                          {q.sourceLabel && <span className="composer-quote-source">{q.sourceLabel}</span>}
+                          <span className="composer-quote-text">{quotePreviewLine(q.text)}</span>
+                          <button
+                            type="button"
+                            className="composer-quote-annotate"
+                            title="为这条引用添加针对性批注"
+                            onClick={e => {
+                              e.stopPropagation()
+                              setActiveQuoteId(q.id)
+                              requestAnimationFrame(() => quoteInputRefs.current[q.id]?.focus())
+                            }}
+                          >
+                            <CornerDownRight size={11} />
+                            <span>批注</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="composer-quote-remove"
+                            aria-label="移除引用"
+                            title="移除此引用"
+                            onClick={e => {
+                              e.stopPropagation()
+                              setQuotes(prev => prev.filter(x => x.id !== q.id))
+                              if (activeQuoteId === q.id) setActiveQuoteId(null)
+                            }}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      )
+                    }
+                    return (
+                      <div key={q.id} className="composer-quote-card" role="listitem">
+                        <div
+                          className="composer-quote-head"
+                          title={q.text}
+                          onClick={() => quoteInputRefs.current[q.id]?.focus()}
+                        >
+                          {quotes.length > 1
+                            ? <span className="composer-quote-index">{qi + 1}</span>
+                            : <DoubleQuoteMark size={13} />}
+                          {q.sourceLabel && <span className="composer-quote-source">{q.sourceLabel}</span>}
+                          <span className="composer-quote-text">{quotePreviewLine(q.text)}</span>
+                          <button
+                            type="button"
+                            className="composer-quote-remove"
+                            aria-label="移除引用"
+                            title="移除此引用"
+                            onClick={e => {
+                              e.stopPropagation()
+                              setQuotes(prev => prev.filter(x => x.id !== q.id))
+                              if (activeQuoteId === q.id) setActiveQuoteId(null)
+                            }}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                        <div className="composer-quote-note-row">
+                          <CornerDownRight size={12} className="composer-quote-note-ico" aria-hidden="true" />
+                          <input
+                            ref={el => { quoteInputRefs.current[q.id] = el }}
+                            type="text"
+                            className="composer-quote-note-input"
+                            aria-label={`针对第 ${qi + 1} 条引用的批注`}
+                            placeholder={quotes.length > 1 ? `针对第 ${qi + 1} 条引用写意见或提问…` : '针对这段补充意见或提问…'}
+                            value={q.comment || ''}
+                            onFocus={() => setActiveQuoteId(q.id)}
+                            onBlur={() => {
+                              if (!q.comment?.trim() && quotes.length === 1) setActiveQuoteId(null)
+                            }}
+                            onChange={e => updateQuoteComment(q.id, e.target.value)}
+                            onKeyDown={e => {
+                              if (e.nativeEvent.isComposing) return
+                              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                                e.preventDefault()
+                                if (targetBusy) {
+                                  if (busySendMode === 'interrupt') enqueueCurrent()
+                                  else void interruptAndSend()
+                                } else {
+                                  void send()
+                                }
+                                return
+                              }
+                              if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault()
+                                const nextQuote = quotes[qi + 1]
+                                if (nextQuote) {
+                                  setActiveQuoteId(nextQuote.id)
+                                  quoteInputRefs.current[nextQuote.id]?.focus()
+                                } else {
+                                  textarea.current?.focus()
+                                }
+                                return
+                              }
+                              if (e.key === 'Escape') {
+                                e.preventDefault()
+                                if (!q.comment?.trim() && quotes.length === 1) setActiveQuoteId(null)
+                                textarea.current?.focus()
+                              }
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )
+                  })}
                 </div>
               )}
 
@@ -3192,9 +3459,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                 placeholder={
                   !activeTargets.length
                     ? '请先选择发送对象…'
-                    : quotes.length > 0
-                      ? `针对引用内容向 ${isAllMode ? '全部 Agent' : activeTargets.join('、')} 提问或补充说明…`
-                      : `给 ${isAllMode ? '全部 Agent' : activeTargets.join('、')} 下达任务…`
+                    : quotes.length > 1
+                      ? `补充整体说明，或直接发送以上 ${quotes.length} 条引用…`
+                      : quotes.length === 1
+                        ? `针对引用内容向 ${isAllMode ? '全部 Agent' : activeTargets.join('、')} 提问或补充说明…`
+                        : `给 ${isAllMode ? '全部 Agent' : activeTargets.join('、')} 下达任务…`
                 }
                 value={input}
                 onPaste={e => {
@@ -3344,7 +3613,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               <ComposerToolbar
                 inspectedAgent={agent}
                 context={ctxUsage[agent]}
-                targetPicker={
+                targetPicker={directAgent ? <span className="direct-recipient"><Icon name={directAgent} size={15} />{directAgent}</span> :
                   <TargetSelector
                     members={agents}
                     activeTargets={activeTargets}
@@ -3373,7 +3642,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                     installed={tree ? Boolean(tree.agents[agent]) : true}
                   />
                 }
-                access={{ value: agentAccess, onChange: mode => setAccessModes(prev => ({ ...prev, [agent]: mode })) }}
+                access={{ value: agentAccess, onChange: mode => directAgent ? setDirectModes(prev => ({ ...prev, [room]: mode })) : setAccessModes(prev => ({ ...prev, [agent]: mode })) }}
                 contextMode={{
                   value: contextMode,
                   onToggle: () => toggleContextMode(),
@@ -3466,7 +3735,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         />
       )}
 
-      {showBoard && project && room && (
+      {showBoard && !directAgent && project && room && (
         <RoomBoardPanel
           key={room}
           board={roomBoard ?? { room, project: project.id, scope: 'shared', enabled: true, updatedAt: 0, distilledBy: '', distilledAt: 0, projectItemCount: 0, projectItems: [], items: [] }}
@@ -3533,9 +3802,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
 
       {showFiles && project && (
         <FileDrawer
-          key={room + ':' + (current?.subdir || '')}
+          key={room + ':' + (effectiveSubdir || '')}
           roomId={room}
-          projectName={current?.subdir ? `${project.name}/${current.subdir}` : project.name}
+          projectName={effectiveSubdir ? `${project.name}/${effectiveSubdir}` : project.name}
           activePreviewPath={previewOpen ? previewData?.path : undefined}
           onClose={() => { hoveredPathRef.current = ''; selectedFilePathRef.current = ''; setShowFiles(false) }}
           onInsertPath={relPath => {
@@ -3622,7 +3891,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       <QuickJumpModal
         open={quickJumpOpen}
         projects={tree?.projects || []}
-        rooms={tree?.rooms || []}
+        rooms={sidebarRooms}
         running={tree?.running || []}
         currentRoomId={room}
         onSelectRoom={(nextRoomId, nextProjectId) => {

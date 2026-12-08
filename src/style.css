@@ -9218,8 +9218,15 @@ main {
 .composer-quotes {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding: 2px 4px 5px 4px;
+  gap: 4px;
+  padding: 2px 4px 6px 4px;
+  max-height: 196px;
+  overflow-y: auto;
+}
+
+.composer-quotes.is-multi {
+  gap: 6px;
+  padding: 2px 2px 7px 2px;
 }
 
 .composer-quote-row {
@@ -9227,10 +9234,11 @@ main {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  min-height: 24px;
-  padding: 2px 6px 2px 2px;
+  min-height: 26px;
+  padding: 2px 6px 2px 4px;
   border-radius: 7px;
   color: #1e4b8f;
+  cursor: pointer;
   transition: background-color 0.14s ease;
 }
 
@@ -9241,6 +9249,138 @@ main {
 
 .composer-quote-row:hover {
   background: color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.composer-quote-annotate {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 540;
+  color: currentColor;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s ease;
+}
+
+.composer-quote-row:hover .composer-quote-annotate,
+.composer-quote-row:focus-within .composer-quote-annotate {
+  opacity: 0.92;
+}
+
+.composer-quote-annotate:hover {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+
+.composer-quote-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 7px 5px 7px;
+  border-radius: 9px;
+  background: color-mix(in srgb, #1e4b8f 5%, var(--bg-elevated) 70%);
+  border: 1px solid color-mix(in srgb, #1e4b8f 13%, var(--border-subtle));
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.composer-quote-card:focus-within {
+  border-color: color-mix(in srgb, #1e4b8f 32%, var(--border-subtle));
+  background: color-mix(in srgb, #1e4b8f 6.5%, var(--bg-elevated) 78%);
+}
+
+.dark .composer-quote-card,
+[data-theme="dark"] .composer-quote-card {
+  background: rgba(96, 165, 250, 0.06);
+  border-color: rgba(96, 165, 250, 0.15);
+}
+
+.dark .composer-quote-card:focus-within,
+[data-theme="dark"] .composer-quote-card:focus-within {
+  border-color: rgba(122, 179, 245, 0.36);
+  background: rgba(96, 165, 250, 0.09);
+}
+
+.composer-quote-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: #1e4b8f;
+  cursor: pointer;
+}
+
+.dark .composer-quote-head,
+[data-theme="dark"] .composer-quote-head {
+  color: #8cc0f8;
+}
+
+.composer-quote-index,
+.mine-quote-index {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 620;
+  line-height: 1;
+  color: currentColor;
+  background: color-mix(in srgb, currentColor 13%, transparent);
+}
+
+.mine-quote-index {
+  margin-top: 2px;
+}
+
+.composer-quote-note-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 0 3px;
+}
+
+.composer-quote-note-ico {
+  flex: none;
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+
+.composer-quote-card:focus-within .composer-quote-note-ico {
+  color: #1e4b8f;
+  opacity: 0.9;
+}
+
+.dark .composer-quote-card:focus-within .composer-quote-note-ico,
+[data-theme="dark"] .composer-quote-card:focus-within .composer-quote-note-ico {
+  color: #8cc0f8;
+}
+
+.composer-quote-note-input {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 2px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.composer-quote-note-input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.78;
 }
 
 .composer-quote-source {
@@ -9260,15 +9400,15 @@ main {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
-  font-weight: 590;
+  font-size: 12.5px;
+  font-weight: 560;
   letter-spacing: -0.006em;
   line-height: 1.4;
 }
 
 .composer-quote-remove {
   flex: none;
-  margin-left: auto;
+  margin-left: 2px;
   width: 20px;
   height: 20px;
   padding: 0;
@@ -9280,8 +9420,15 @@ main {
   transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
 }
 
+.composer-quote-head .composer-quote-remove {
+  margin-left: auto;
+  opacity: 0.55;
+}
+
 .composer-quote-row:hover .composer-quote-remove,
-.composer-quote-row:focus-within .composer-quote-remove {
+.composer-quote-row:focus-within .composer-quote-remove,
+.composer-quote-card:hover .composer-quote-remove,
+.composer-quote-card:focus-within .composer-quote-remove {
   opacity: 1;
 }
 
@@ -9364,6 +9511,63 @@ main {
 .mine-body:not(.clamped) .mine-quote-text {
   display: block;
   -webkit-line-clamp: unset;
+}
+
+/* Paired quote + targeted reply card in sent user bubbles */
+.mine-quote-pair {
+  display: flex;
+  flex-direction: column;
+}
+
+.mine-quote-pair.has-reply {
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, #1e4b8f 14%, transparent);
+  background: color-mix(in srgb, var(--bg-elevated) 62%, transparent);
+  overflow: hidden;
+}
+
+.dark .mine-quote-pair.has-reply,
+[data-theme="dark"] .mine-quote-pair.has-reply {
+  border-color: rgba(96, 165, 250, 0.18);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.mine-quote-pair.has-reply .mine-quote-card {
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, #1e4b8f 11%, transparent);
+  border-radius: 0;
+}
+
+.dark .mine-quote-pair.has-reply .mine-quote-card,
+[data-theme="dark"] .mine-quote-pair.has-reply .mine-quote-card {
+  border-bottom-color: rgba(96, 165, 250, 0.14);
+}
+
+.mine-quote-reply {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 10px 8px 9px;
+  color: var(--text-primary);
+}
+
+.mine-quote-reply-ico {
+  flex: none;
+  margin-top: 4px;
+  color: #1e4b8f;
+  opacity: 0.65;
+}
+
+.dark .mine-quote-reply-ico,
+[data-theme="dark"] .mine-quote-reply-ico {
+  color: #8cc0f8;
+}
+
+.mine-section-divider {
+  height: 1px;
+  margin: 2px 0;
+  background: var(--border-subtle);
+  opacity: 0.7;
 }
 
 /* Inline code spans & fenced code blocks inside sent user bubbles */
@@ -10354,3 +10558,25 @@ main {
   background: var(--accent-soft);
   border-color: color-mix(in srgb, var(--accent) 25%, transparent);
 }
+
+.discussion-nav, .discussion-tabs, .discussion-tab, .direct-recipient, .direct-background {
+  display: flex;
+  align-items: center;
+}
+.discussion-nav { padding: 0 16px; border-bottom: 1px solid var(--gray-5); gap: 5px; min-width: 0; }
+.discussion-tabs { overflow-x: auto; min-width: 0; }
+.discussion-tab { flex: none; }
+.discussion-nav button, .direct-background button, .discussion-picker button {
+  display: inline-flex; align-items: center; gap: 6px; color: inherit; background: transparent;
+  border: 0; padding: 7px; cursor: pointer; font: inherit; font-size: 12px;
+}
+.discussion-tab [role=tab] { border-bottom: 2px solid transparent; }
+.discussion-tab [aria-selected=true] { border-bottom-color: var(--accent-9); }
+.discussion-tab small { color: var(--accent-11); }
+.discussion-nav button:hover, .discussion-picker button:hover, .direct-background button:hover { background: var(--gray-3); }
+.discussion-picker { display: grid; max-height: 50vh; overflow: auto; padding: 6px; }
+.direct-background { justify-content: flex-end; gap: 6px; padding: 0 16px; font-size: 11px; color: var(--gray-11); }
+.direct-recipient { gap: 6px; font-size: 12px; }
+.dm-avatar { padding: 0; cursor: pointer; }
+.discussion-unread-count { min-width: 1.4em; border-radius: 1em; background: var(--accent-9); color: var(--accent-contrast); font-size: 10px; text-align: center; }
+.discussion-picker small { margin-inline-start: auto; color: var(--accent-11); }

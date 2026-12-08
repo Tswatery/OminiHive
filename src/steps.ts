@@ -251,6 +251,19 @@ export function fenceSafeCut(text: string, pos: number): number {
   return m && m.index !== undefined ? pos + m.index + m[0].length : text.length
 }
 
+/**
+ * Never split mid-line (e.g. inside a sentence, `**bold**` span, or `[label](url)` link) when
+ * an asynchronous step (such as a concurrent Codex subagent step) arrives during streaming.
+ */
+function lineAndFenceSafeCut(text: string, pos: number): number {
+  let cut = fenceSafeCut(text, pos)
+  if (cut <= 0 || cut >= text.length) return cut
+  if (text[cut - 1] === '\n' || text[cut] === '\n') return cut
+  const nextNl = text.indexOf('\n', cut)
+  cut = nextNl === -1 ? text.length : nextNl
+  return fenceSafeCut(text, cut)
+}
+
 /** Drop surrounding blank lines but keep the first line's indentation (indented code, list continuations). */
 function cleanSegment(raw: string): string {
   return raw.replace(/^(?:[ \t]*\n)+/, '').trimEnd()
@@ -368,7 +381,7 @@ export function buildTimelineSegments(body: string, steps: StepBlock[]): Timelin
 
   for (const step of steps) {
     const rawOffset = typeof step.offset === 'number' ? step.offset : cursor
-    const clamped = fenceSafeCut(text, Math.max(cursor, Math.min(text.length, rawOffset)))
+    const clamped = lineAndFenceSafeCut(text, Math.max(cursor, Math.min(text.length, rawOffset)))
     if (clamped > cursor) {
       flushTextWithDirectives(text.slice(cursor, clamped), false, segments, nextTextKey, nextGroupKey, nextDirId)
       cursor = clamped

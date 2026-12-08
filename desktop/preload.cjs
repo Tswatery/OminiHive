@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
 const api = {}
 for (const key of [
-  'tree', 'messages', 'messagesDelta', 'syncRoom', 'add', 'room', 'renameProject', 'reorderProjects', 'listSubdirs', 'setRoomSubdir', 'renameRoom', 'externalSessions', 'searchCodexSessions', 'importSharedChat', 'importSession',
+  'tree', 'messages', 'messagesDelta', 'syncRoom', 'add', 'room', 'directRoom', 'refreshDirectBackground', 'renameProject', 'reorderProjects', 'listSubdirs', 'setRoomSubdir', 'renameRoom', 'externalSessions', 'searchCodexSessions', 'importSharedChat', 'importSession',
   'send', 'resume', 'stop', 'remove',
   'cachedModels', 'models', 'clients', 'ccSwitch', 'updates', 'upgrade', 'appVersion', 'checkAppUpdate', 'openExternal', 'openPath', 'revealPath', 'resolvePath', 'copyImage', 'copyText',
   'volcQuota', 'volcLogin', 'agentQuota', 'agentQuotaCached', 'contextUsage', 'files', 'gitStatus', 'fileDiff', 'previewFile', 'agentSkills',
@@ -16,7 +16,7 @@ api.onUpgrade = fn => {
   return () => ipcRenderer.removeListener('upgrade-state', listener)
 }
 api.listen = fn => {
-  const update = () => fn()
+  const update = (_event, scope) => fn(scope)
   ipcRenderer.on('changed', update)
   return () => ipcRenderer.removeListener('changed', update)
 }

@@ -10,6 +10,7 @@ export type ComposerQuoteItem = {
   id: string
   text: string
   sourceLabel?: string
+  comment?: string
 }
 
 export type UserDisplayBlock =
@@ -26,6 +27,14 @@ export type UserBubbleBlock =
   | { kind: 'quote'; text: string; sourceLabel?: string }
   | { kind: 'text'; text: string; parts: UserInlinePart[] }
   | { kind: 'code'; text: string; lang: string }
+  | { kind: 'divider' }
+
+export type UserBubbleRenderItem =
+  | { kind: 'quotePair'; index: number; totalQuotes: number; quote: { text: string; sourceLabel?: string }; reply?: { text: string; parts: UserInlinePart[] } }
+  | { kind: 'quote'; text: string; sourceLabel?: string }
+  | { kind: 'text'; text: string; parts: UserInlinePart[] }
+  | { kind: 'code'; text: string; lang: string }
+  | { kind: 'divider' }
 
 const MAX_QUOTE_CHARS = 1800
 const MAX_SNIPPET_LINES = 8
@@ -84,8 +93,14 @@ export function composeMessageWithQuotes(
   leadingMentionsRe?: RegExp
 ): string {
   if (!quotes.length) return draftText
+  const hasPerQuoteComments = quotes.some(q => Boolean(q.comment?.trim()))
   const quoteBlocks = quotes
-    .map(q => formatQuotedSnippet(q.text, q.sourceLabel).trimEnd())
+    .map(q => {
+      const quoted = formatQuotedSnippet(q.text, q.sourceLabel).trimEnd()
+      if (!quoted) return ''
+      const note = q.comment?.trim()
+      return note ? `${quoted}\n\n${note}` : quoted
+    })
     .filter(Boolean)
     .join('\n\n')
   if (!quoteBlocks) return draftText
@@ -93,15 +108,18 @@ export function composeMessageWithQuotes(
   const trimmedDraft = draftText.trim()
   if (!trimmedDraft) return quoteBlocks
 
+  const joinBody = (rest: string) =>
+    hasPerQuoteComments ? `${quoteBlocks}\n\n---\n\n${rest}` : `${quoteBlocks}\n\n${rest}`
+
   if (leadingMentionsRe) {
     const m = draftText.trimStart().match(leadingMentionsRe)
     if (m && m[0]) {
       const mentions = m[0].trim()
       const rest = draftText.trimStart().slice(m[0].length).trim()
-      return rest ? `${mentions}\n${quoteBlocks}\n\n${rest}` : `${mentions}\n${quoteBlocks}`
+      return rest ? `${mentions}\n${joinBody(rest)}` : `${mentions}\n${quoteBlocks}`
     }
   }
-  return `${quoteBlocks}\n\n${draftText.trimStart()}`
+  return joinBody(draftText.trimStart())
 }
 
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/
@@ -227,9 +245,24 @@ export function parseUserBubbleBlocks(display: string): UserBubbleBlock[] {
       fence = { ...open, lines: [] }
       continue
     }
+    // Leading `@Agent > quoted first line` (added when OminiHive prefixes mentions onto a quote):
+    // split the mention prefix above the quote card so the first quoted line stays inside the card.
+    if (!quoteBuf.length && !textBuf.length && out.length === 0) {
+      const mentionQuote = line.match(/^((?:@[A-Za-z0-9_-]+\s+)+)>\s?(.*)$/)
+      if (mentionQuote) {
+        textBuf.push(mentionQuote[1].trim())
+        flushText()
+        quoteBuf.push(mentionQuote[2])
+        continue
+      }
+    }
     if (/^\s*>(?: |$)/.test(line)) {
       flushText()
       quoteBuf.push(line.replace(/^\s*> ?/, ''))
+    } else if (/^\s*---+\s*$/.test(line) && (out.length > 0 || quoteBuf.length > 0 || textBuf.some(l => l.trim()))) {
+      flushQuote()
+      flushText()
+      out.push({ kind: 'divider' })
     } else {
       if (quoteBuf.length) flushQuote()
       textBuf.push(line)
@@ -238,6 +271,52 @@ export function parseUserBubbleBlocks(display: string): UserBubbleBlock[] {
   if (fence) out.push({ kind: 'code', text: fence.lines.join('\n'), lang: fence.lang })
   flushQuote()
   flushText()
+  return out
+}
+
+/**
+ * Group multi-quote or divider-separated user bubble blocks into paired quote+reply cards
+ * so each quoted passage stays visually bonded to its own targeted comment.
+ */
+export function groupUserBubbleBlocks(blocks: readonly UserBubbleBlock[]): UserBubbleRenderItem[] {
+  const totalQuotes = blocks.filter(b => b.kind === 'quote').length
+  const hasDivider = blocks.some(b => b.kind === 'divider')
+  const shouldPair = totalQuotes > 1 || (totalQuotes === 1 && hasDivider)
+  if (!shouldPair) return blocks.map(b => ({ ...b }))
+
+  const out: UserBubbleRenderItem[] = []
+  let quoteIdx = 0
+  for (let i = 0; i < blocks.length; i++) {
+    const cur = blocks[i]
+    if (cur.kind === 'quote') {
+      quoteIdx++
+      const next = blocks[i + 1]
+      // Only attach the immediately following text block as this quote's targeted reply when
+      // either another quote/divider follows it, or this is a paired multi-quote reply block.
+      const hasTargetedReply = next?.kind === 'text' && (blocks[i + 2]?.kind === 'quote' || blocks[i + 2]?.kind === 'divider' || !hasDivider && quoteIdx === totalQuotes)
+      if (hasTargetedReply && next.kind === 'text') {
+        // When there is NO divider and multiple quotes were all stacked together at the top (legacy format),
+        // don't falsely claim the shared bottom comment belongs only to the last quote.
+        const prevWasUnpairedQuote = out.length > 0 && out[out.length - 1].kind === 'quotePair' && !(out[out.length - 1] as Extract<UserBubbleRenderItem, { kind: 'quotePair' }>).reply
+        if (!hasDivider && quoteIdx === totalQuotes && prevWasUnpairedQuote && !out.some(x => x.kind === 'quotePair' && x.reply)) {
+          out.push({ kind: 'quotePair', index: quoteIdx, totalQuotes, quote: { text: cur.text, sourceLabel: cur.sourceLabel } })
+        } else {
+          out.push({
+            kind: 'quotePair',
+            index: quoteIdx,
+            totalQuotes,
+            quote: { text: cur.text, sourceLabel: cur.sourceLabel },
+            reply: { text: next.text, parts: next.parts }
+          })
+          i++
+        }
+      } else {
+        out.push({ kind: 'quotePair', index: quoteIdx, totalQuotes, quote: { text: cur.text, sourceLabel: cur.sourceLabel } })
+      }
+      continue
+    }
+    out.push({ ...cur })
+  }
   return out
 }
 

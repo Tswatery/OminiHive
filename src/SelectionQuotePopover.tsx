@@ -18,12 +18,15 @@ export function SelectionQuotePopover({
   enabled = true,
   label = '引用到输入框',
   onQuote,
+  onTransfer, transferLabel,
   onPinToBoard
 }: {
   containerRef: React.RefObject<HTMLElement | null>
   enabled?: boolean
   label?: string
   onQuote: (selectedText: string) => void
+  onTransfer?: (text: string) => void
+  transferLabel?: string
   onPinToBoard?: (selectedText: string) => void
 }) {
   const [pop, setPop] = useState<PopoverState | null>(null)
@@ -62,7 +65,7 @@ export function SelectionQuotePopover({
       if (anchorEl.closest('input, textarea, [contenteditable="true"], button')) return null
       const rect = range.getBoundingClientRect()
       if (rect.width === 0 && rect.height === 0) return null
-      const halfW = onPinRef.current ? 116 : 76
+      const halfW = 155
       const cx = Math.max(halfW, Math.min(window.innerWidth - halfW, rect.left + rect.width / 2))
       const top = rect.top > 48 ? rect.top - 8 : rect.bottom + 36
       return { text, x: cx, y: top }
@@ -140,6 +143,11 @@ export function SelectionQuotePopover({
         <Quote size={12} />
         <span>{onPinToBoard ? '引用' : label}</span>
       </button>
+      {onTransfer && <button type="button" className="selection-quote-btn" onClick={() => {
+        onTransfer(pop.text)
+        window.getSelection()?.removeAllRanges()
+        setPop(null)
+      }}>{transferLabel}</button>}
       {onPinToBoard && (
         <>
           <span className="selection-quote-sep" aria-hidden="true" />

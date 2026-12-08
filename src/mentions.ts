@@ -23,7 +23,7 @@ export function buildMentionTools<A extends string>(known: readonly A[]) {
       names.push(m[1])
       rest = rest.slice(m[0].length)
     }
-    if (!names.length) for (const m of text.matchAll(MENTION_MATCH_RE)) names.push(m[1])
+    if (!names.length) for (const m of text.replace(/^>.*$/gm, '').matchAll(MENTION_MATCH_RE)) names.push(m[1])
     for (const name of names) {
       if (name.toLowerCase() === 'all') {
         isAll = true

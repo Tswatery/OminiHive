@@ -1,3 +1,4 @@
+import { runAccess, checkSiblingWrite } from './run-access.mjs'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, nativeTheme, net, protocol, session, shell } from 'electron'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -54,9 +55,9 @@ function stopBackground(key) {
   store.finish(bg.msgId, '已停止')
   if (!bg.cascadeId) return null
   const p = cancelDesktopBackground(bg.cascadeId).catch(() => false).finally(() => {
-    if (bgCancels.get(key) === p) bgCancels.delete(key)
+    if (bgCancels.get(key)?.promise === p) bgCancels.delete(key)
   })
-  bgCancels.set(key, p)
+  bgCancels.set(key, { ...bg, promise: p })
   return p
 }
 const syncInflight = new Map()
@@ -119,7 +120,7 @@ async function refreshAntigravityBgTasks() {
       if (roomBgTasks.size > 0) {
         roomBgTasks.clear()
         lastBgTasksSig = ''
-        changed()
+        changed({ tree: true })
       }
       return
     }
@@ -146,7 +147,7 @@ async function refreshAntigravityBgTasks() {
       lastBgTasksSig = nextSig
       roomBgTasks.clear()
       for (const [k, v] of next) roomBgTasks.set(k, v)
-      changed()
+      changed({ tree: true })
     }
   } catch {} finally {
     bgTasksInflight = false
@@ -162,7 +163,7 @@ async function syncRoom(roomId, { force = false } = {}) {
   const p = syncRoomExternal(store, roomId, busy)
     .then(added => {
       lastSyncAt.set(roomId, Date.now())
-      if (added > 0) changed()
+      if (added > 0) changed({ tree: true, messageRoom: roomId, board: true })
       return added
     })
     .catch(() => 0)
@@ -255,7 +256,7 @@ async function autoNameRoom(roomId) {
     if (!title) return
     const now = store.roomTitleState(roomId)
     if (!now || now.title_locked || now.title_auto > 0) return
-    if (store.autoTitleRoom(roomId, title, 2)) changed()
+    if (store.autoTitleRoom(roomId, title, 2)) changed({ tree: true })
     await writeBackTitle(roomId, title)
   } catch {} finally {
     autoNaming.delete(roomId)
@@ -274,15 +275,51 @@ function watchLiveSizes() {
   liveSizeTimer = setInterval(() => {
     const sig = contextUsage.liveSignature()
     if (!sig) { clearInterval(liveSizeTimer); liveSizeTimer = null; lastLiveSig = ''; return }
-    if (sig !== lastLiveSig) { lastLiveSig = sig; changed() }
+    if (sig !== lastLiveSig) { lastLiveSig = sig; changed({ allContext: true }) }
   }, 2000)
   liveSizeTimer.unref?.()
 }
 
-function changed() {
+let pendingChange = null
+
+function changed(scope) {
+  if (!pendingChange) {
+    pendingChange = {
+      tree: false,
+      allMessages: false,
+      messageRooms: new Set(),
+      allContext: false,
+      contextRooms: new Set(),
+      board: false
+    }
+  }
+  if (!scope) {
+    pendingChange.tree = true
+    pendingChange.allMessages = true
+    pendingChange.allContext = true
+    pendingChange.board = true
+  } else {
+    if (scope.tree) pendingChange.tree = true
+    if (scope.allMessages) pendingChange.allMessages = true
+    if (scope.messageRoom) pendingChange.messageRooms.add(scope.messageRoom)
+    if (scope.allContext) pendingChange.allContext = true
+    if (scope.contextRoom) pendingChange.contextRooms.add(scope.contextRoom)
+    if (scope.board) pendingChange.board = true
+  }
   if (!timer) timer = setTimeout(() => {
     timer = null
-    if (win && !win.isDestroyed()) win.webContents.send('changed')
+    const batch = pendingChange
+    pendingChange = null
+    if (win && !win.isDestroyed() && batch) {
+      win.webContents.send('changed', {
+        tree: batch.tree,
+        allMessages: batch.allMessages,
+        messageRooms: batch.allMessages ? [] : [...batch.messageRooms],
+        allContext: batch.allContext,
+        contextRooms: batch.allContext ? [] : [...batch.contextRooms],
+        board: batch.board
+      })
+    }
   }, 60)
 }
 
@@ -320,14 +357,15 @@ function saveAttachments(images) {
       isImage,
       base64: isImage ? base64 : '',
       name: rawName || ((isImage ? 'image' : 'file') + ext),
-      preview: isImage ? img.dataUrl : ''
+      preview: ''
     })
   }
   return saved
 }
 
 async function run(room, text, allowWrite, modelOrPrefs = '', effort = '', targetAgents = '', images = [], options = {}) {
-  const { agents: parsedAgents, isAll } = routeTargets(text, targetAgents)
+  const direct = store.get('SELECT dm_agent FROM rooms WHERE id=?', room)?.dm_agent
+  const { agents: parsedAgents, isAll } = direct ? { agents: [direct], isAll: false } : routeTargets(text, targetAgents)
   const avail = availability()
   const roomScope = Array.isArray(targetAgents) && targetAgents.length ? targetAgents : null
   const agents = isAll
@@ -347,7 +385,15 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
   const avail = availability()
   if (!agents.length) throw Error('未找到可用的 Agent CLI')
   const prefs = typeof modelOrPrefs === 'object' && modelOrPrefs !== null ? modelOrPrefs : null
+  const discussion = store.get('SELECT parent_room,dm_agent FROM rooms WHERE id=?', room)
+  const direct = discussion?.dm_agent
+  if (direct && (agents.length !== 1 || agents[0] !== direct)) throw Error('私聊仅可发送给 ' + direct)
+  const family = discussion?.parent_room || room
+  const accessByAgent = new Map()
   for (const agent of agents) {
+    const access = runAccess(direct, options?.directAccess, prefs?.[agent], allowWrite)
+    checkSiblingWrite({ family, room, agent, access }, [...jobs.values(), ...bgRunning.values(), ...bgCancels.values()])
+    accessByAgent.set(agent, access)
     const key = room + ':' + agent
     if (jobs.has(key)) throw Error(agent + ' 正在当前讨论中执行，请稍候或先停止')
     if (isUpgrading(agent)) throw Error(agent + ' 正在更新，请稍后发送')
@@ -360,7 +406,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
   const reserved = new Map()
   const nowStart = Date.now()
   for (const agent of agents) {
-    const entry = { room, agent, controller: new AbortController(), startedAt: nowStart, lastActivityAt: nowStart }
+    const entry = { room, family, agent, access: accessByAgent.get(agent), controller: new AbortController(), startedAt: nowStart, lastActivityAt: nowStart }
     jobs.set(room + ':' + agent, entry)
     reserved.set(agent, entry)
   }
@@ -373,7 +419,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
     // and bound the git facts lookup so user & agent bubbles render immediately.
     void syncRoom(room)
     const [gitFacts] = await Promise.all([
-      contextMode === 'shared'
+      !direct && contextMode === 'shared'
         ? Promise.race([
             store.getRoomFactsAsync(room).then(f => f?.git || null).catch(() => null),
             new Promise(r => setTimeout(() => r(null), 100))
@@ -381,7 +427,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
         : Promise.resolve(null),
       // Interrupting a background Antigravity turn: cancel it in the desktop app first,
       // otherwise the new turn is rejected because the session is still running.
-      Promise.all(agents.map(agent => stopBackground(room + ':' + agent) || bgCancels.get(room + ':' + agent)))
+      Promise.all(agents.map(agent => stopBackground(room + ':' + agent) || bgCancels.get(room + ':' + agent)?.promise))
     ])
     savedImages = isResume ? [] : saveAttachments(images)
   const sessionKeys = {}
@@ -430,10 +476,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
     const ef = prefs ? (prefs[item.agent]?.effort || '') : effort
     const pv = prefs ? (prefs[item.agent]?.provider || '') : ''
     const fast = item.agent === 'Codex' && Boolean(prefs?.[item.agent]?.fast)
-    const rawAccess = prefs?.[item.agent]?.access
-    const access = (rawAccess === 'read-only' || rawAccess === 'workspace' || rawAccess === 'full')
-      ? rawAccess
-      : ((prefs && typeof prefs[item.agent]?.write === 'boolean' ? prefs[item.agent].write : allowWrite) === true ? 'workspace' : 'read-only')
+    const access = job.access
     const canWrite = access !== 'read-only'
     contextUsage.setLive(room, item.agent, true)
     watchLiveSizes()
@@ -456,6 +499,12 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
             const ts = Date.now()
             const progress = normalizeRunProgress(value, ts)
             if (progress) {
+              const prev = job.progress
+              const progressChanged = !prev
+                || prev.phase !== progress.phase
+                || prev.label !== progress.label
+                || prev.detail !== progress.detail
+                || Boolean(prev.alert) !== Boolean(progress.alert)
               job.lastActivityAt = ts
               job.progress = progress
               const bg = bgRunning.get(key)
@@ -463,7 +512,10 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
                 bg.lastActivityAt = ts
                 bg.progress = progress
               }
-              changed()
+              if (progressChanged || ts - (job.lastProgressPushAt || 0) >= 2000) {
+                job.lastProgressPushAt = ts
+                changed({ tree: true })
+              }
             }
             return
           }
@@ -477,7 +529,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
             const clean = String(value || '').trim()
             const st = store.roomTitleState(room)
             if (clean && st && !st.title_locked && !st.title_auto && store.autoTitleRoom(room, clean, 1)) {
-              changed()
+              changed({ tree: true })
               void writeBackTitle(room, clean, { skipAgents: [item.agent] }).catch(() => {})
             }
             return
@@ -485,7 +537,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
           if (type === 'session' && item.agent === 'Antigravity') cascadeId = String(value || '')
           if (type === 'context') {
             contextUsage.update(room, item.agent, value && typeof value === 'object' ? value : {})
-            changed()
+            changed({ contextRoom: room })
             return
           }
           if (type === 'bgTasks') {
@@ -493,7 +545,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
             if (list.length > 0) roomBgTasks.set(room, list)
             else roomBgTasks.delete(room)
             lastBgTasksSig = JSON.stringify([...roomBgTasks.entries()].sort((a, b) => a[0].localeCompare(b[0])))
-            changed()
+            changed({ tree: true })
             return
           }
           if (type === 'status') {
@@ -502,7 +554,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
             if (value === '执行中') {
               const nowBg = Date.now()
               const prevBg = bgRunning.get(key)
-              bgRunning.set(key, { room, agent: item.agent, msgId: item.id, cascadeId, startedAt: prevBg?.startedAt || job.startedAt || nowBg, lastActivityAt: nowBg, progress: job.progress })
+              bgRunning.set(key, { room, family, access, agent: item.agent, msgId: item.id, cascadeId, startedAt: prevBg?.startedAt || job.startedAt || nowBg, lastActivityAt: nowBg, progress: job.progress })
               store.setStatus(item.id, '执行中')
             } else {
               if (bgRunning.get(key)?.msgId === item.id) bgRunning.delete(key)
@@ -514,14 +566,14 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
             return
           }
           store.record(item.id, room, type === 'session' ? item.sessionKey : item.agent, type, value)
-          changed()
+          changed(type === 'session' ? { tree: true, messageRoom: room } : { messageRoom: room })
         }
       })
       if (bgRunning.get(key)?.msgId !== item.id && !stoppedMsgIds.has(item.id)) {
         store.finish(item.id, '完成')
       }
       store.markSeen(room, item.sessionKey, item.seenRowid)
-      store.markDelivered(room, item.sessionKey, item.deliveredIds)
+      if (!controller.signal.aborted && !stoppedMsgIds.has(item.id)) store.markDelivered(room, item.sessionKey, item.deliveredIds)
       setTimeout(() => { void syncRoom(room, { force: true }) }, 1800)
       setTimeout(() => { void syncRoom(room, { force: true }) }, 6000)
     } catch (e) {
@@ -656,6 +708,12 @@ else app.whenReady().then(async () => {
   })
   // Projects are synced when a folder is added and on every Codex/Antigravity turn; not per new room.
   handle('room', (id, boardScope) => store.room(id, boardScope))
+  handle('directRoom', (parent, agent, withExchange = false) => {
+    const id = store.directRoom(parent, agent)
+    changed({ tree: true })
+    return { id, exchange: withExchange ? store.latestExchange(parent) : '' }
+  })
+  handle('refreshDirectBackground', id => store.refreshDirectBackground(id))
   handle('renameProject', (id, name) => {
     store.renameProject(id, name)
     const proj = store.get('SELECT dir, name FROM projects WHERE id=?', id)
@@ -725,7 +783,7 @@ else app.whenReady().then(async () => {
     const id = String(room || '')
     if (!id) return {}
     const bindings = store.all('SELECT agent, native FROM sessions WHERE room=?', id)
-    void contextUsage.hydrate(id, bindings).then(touched => { if (touched) changed() })
+    void contextUsage.hydrate(id, bindings).then(touched => { if (touched) changed({ contextRoom: id }) })
     return contextUsage.snapshot(id)
   })
   handle('clients', inventory)
@@ -934,5 +992,6 @@ app.on('second-instance', () => win?.focus())
 app.on('before-quit', () => {
   for (const job of jobs.values()) job.controller.abort()
   killAllAgentProcesses()
+  try { store?.flushAll() } catch {}
 })
 app.on('window-all-closed', () => app.quit())

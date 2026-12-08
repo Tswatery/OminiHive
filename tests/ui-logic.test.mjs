@@ -141,6 +141,22 @@ test('interleaving never splits a fenced code block and keeps first-line indenta
   assert.ok(segs[4].content.startsWith('    indented code'), 'indentation preserved')
 })
 
+test('buildTimelineSegments snaps mid-line/mid-URL subagent offsets to line end without breaking Markdown', () => {
+  const body = '详见 **核心说明** 与 [Muse 设计说明](https://muse.ai/blog/how-we-designed-muse)。\n\n下一段总结。'
+  const midBold = body.indexOf('说明**')
+  const midUrl = body.indexOf('use.ai/blog')
+  const steps = [
+    { id: 'sub-1', kind: 'tool', title: '[子代理] WebSearch · Muse', status: 'done', offset: midBold },
+    { id: 'sub-2', kind: 'info', title: '[子代理] 已完成调研', status: 'done', offset: midUrl }
+  ]
+  const segs = buildTimelineSegments(body, steps)
+  assert.ok(segs)
+  assert.deepEqual(segs.map(s => s.type), ['text', 'steps', 'text'])
+  assert.equal(segs[0].content, '详见 **核心说明** 与 [Muse 设计说明](https://muse.ai/blog/how-we-designed-muse)。')
+  assert.deepEqual(segs[1].steps.map(s => s.id), ['sub-1', 'sub-2'])
+  assert.equal(segs[2].content, '下一段总结。')
+})
+
 test('step group summary recognises Chinese titles and the provider meta step', () => {
   const s = (title, kind = 'tool') => ({ id: title, kind, title, status: 'done' })
   assert.equal(summarizeStepGroup([s('读取 · a.ts'), s('编辑 · b.ts'), s('执行 · npm test')]), '已读取/搜索 1 次，修改 1 个文件，运行 1 条命令')
@@ -472,11 +488,54 @@ test('user bubble text parses inline code spans and fenced code blocks', async (
   const mention = parseUserBubbleBlocks('`@Codex` 看')
   assert.deepEqual(mention[0].parts, [{ kind: 'code', text: '@Codex' }, { kind: 'text', text: ' 看' }])
 
+  // Leading @mention prefixed onto a quote keeps the first quoted line inside the quote card.
+  assert.deepEqual(parseUserBubbleBlocks('@Antigravity > 第一行引用\n> 第二行引用\n\n正文内容'), [
+    { kind: 'text', text: '@Antigravity', parts: [{ kind: 'text', text: '@Antigravity' }] },
+    { kind: 'quote', text: '第一行引用\n第二行引用' },
+    { kind: 'text', text: '正文内容', parts: [{ kind: 'text', text: '正文内容' }] }
+  ])
+
   // Legacy quote parsing keeps its shape and simply omits fenced code blocks.
   assert.deepEqual(parseUserDisplayBlocks('看：\n```\ncode\n```\n> 引用'), [
     { kind: 'text', text: '看：' },
     { kind: 'quote', text: '引用' }
   ])
+})
+
+test('per-quote targeted comments compose cleanly and pair each quote with its own reply', async () => {
+  const { composeMessageWithQuotes, parseUserBubbleBlocks, groupUserBubbleBlocks } = await import('../src/quoteNotes.ts')
+  const mentionRe = /^((?:@(?:Antigravity|Claude|Codex|all)\s+)+)/i
+
+  const composed = composeMessageWithQuotes(
+    '@Antigravity 整体我觉得视觉落盘是要的',
+    [
+      { id: 'q1', text: '画面变化 < 0.15%', comment: '这个阈值审计不够' },
+      { id: 'q2', text: '连续重复 ≥4 次', comment: '同坐标判断也不太稳' }
+    ],
+    mentionRe
+  )
+  assert.equal(
+    composed,
+    '@Antigravity\n> 画面变化 < 0.15%\n\n这个阈值审计不够\n\n> 连续重复 ≥4 次\n\n同坐标判断也不太稳\n\n---\n\n整体我觉得视觉落盘是要的'
+  )
+
+  const grouped = groupUserBubbleBlocks(parseUserBubbleBlocks(composed))
+  assert.deepEqual(
+    grouped.map(g => g.kind),
+    ['text', 'quotePair', 'quotePair', 'divider', 'text']
+  )
+  assert.equal(grouped[1].kind === 'quotePair' ? grouped[1].index : 0, 1)
+  assert.equal(grouped[1].kind === 'quotePair' ? grouped[1].reply?.text : '', '这个阈值审计不够')
+  assert.equal(grouped[2].kind === 'quotePair' ? grouped[2].index : 0, 2)
+  assert.equal(grouped[2].kind === 'quotePair' ? grouped[2].reply?.text : '', '同坐标判断也不太稳')
+  assert.equal(grouped[4].kind === 'text' ? grouped[4].text : '', '整体我觉得视觉落盘是要的')
+
+  // Legacy stacked multi-quote without per-quote comments keeps shared bottom text separate
+  const legacy = '> 第一段\n\n> 第二段\n\n统一提问'
+  const legacyGrouped = groupUserBubbleBlocks(parseUserBubbleBlocks(legacy))
+  assert.deepEqual(legacyGrouped.map(g => g.kind), ['quotePair', 'quotePair', 'text'])
+  assert.equal(legacyGrouped[0].kind === 'quotePair' ? legacyGrouped[0].reply : 'x', undefined)
+  assert.equal(legacyGrouped[1].kind === 'quotePair' ? legacyGrouped[1].reply : 'x', undefined)
 })
 
 test('approval dock extracts only live waiting interactions and deduplicates keys', async () => {

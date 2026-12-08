@@ -1,4 +1,5 @@
 import {test} from 'node:test'
+import {runAccess,checkSiblingWrite} from '../desktop/run-access.mjs'
 import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
 import {mkdtempSync,mkdirSync,rmSync,existsSync,readFileSync,realpathSync,statSync,writeFileSync,chmodSync,readdirSync} from 'node:fs'
@@ -278,11 +279,11 @@ test('Store.record stamps step offsets and separates post-step text paragraphs',
     store.remove('project', p)
     store.db.close()
   } finally {
-    rmSync(base, { recursive: true, force: true })
+    rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   }
 })
 
-test('Store.record does not split streaming text after leading steps or same-step updates', () => {
+test('Store.record does not split streaming text after leading steps or same-step updates', async () => {
   const base = mkdtempSync(path.join(tmpdir(), 'ominihive-stream-split-'))
   try {
     const folder = path.join(base, 'repo')
@@ -309,10 +310,45 @@ test('Store.record does not split streaming text after leading steps or same-ste
     store.finish(run2.id, '完成')
     assert.equal(store.messages(r).find(m => m.id === run2.id).body, '明白，只有编译出的论文 PDF 用日期命名。')
 
+    // Case 3: concurrent Codex [子代理] steps arriving mid-stream must NOT inject \n\n into body or split URLs/bold
+    const run3 = store.start(r, '@Codex 调研 Muse')
+    store.record(run3.id, r, 'Codex', 'text', '详见 **核心说明')
+    store.record(run3.id, r, 'Codex', 'log', '::step::' + JSON.stringify({ id: 'sub-1', kind: 'tool', title: '[子代理] WebSearch · Muse', status: 'running' }))
+    store.record(run3.id, r, 'Codex', 'text', '** 与 [Muse 设计说明](https://m')
+    store.record(run3.id, r, 'Codex', 'log', '::step::' + JSON.stringify({ id: 'sub-2', kind: 'info', title: '[子代理] 已完成调研', status: 'done', detail: 'summary' }))
+    store.record(run3.id, r, 'Codex', 'text', 'use.ai/blog/how-we-designed-muse)。\n\n下一段总结。')
+    store.finish(run3.id, '完成')
+    assert.equal(
+      store.messages(r).find(m => m.id === run3.id).body,
+      '详见 **核心说明** 与 [Muse 设计说明](https://muse.ai/blog/how-we-designed-muse)。\n\n下一段总结。'
+    )
+
+    // Case 4: rev-based messagesDelta detects same-byte-length edits and flushes buffered writes in order
+    const run4 = store.startBatch(r, '@Claude 测试缓冲与版本号', 'Claude', ['Claude'], [
+      { path: '/tmp/sample.png', name: 'sample.png', preview: 'data:image/png;base64,AAAA', mimeType: 'image/png', isImage: true }
+    ])[0]
+    const userRow = store.messages(r).find(m => m.author === '我' && m.body.includes('测试缓冲与版本号'))
+    const parsedAtts = JSON.parse(userRow.attachments)
+    assert.equal(parsedAtts[0].path, '/tmp/sample.png')
+    assert.equal(parsedAtts[0].dataUrl, '', 'attachments with file path must not duplicate base64 dataUrl in SQLite')
+
+    store.record(run4.id, r, 'Claude', 'text', 'ABCD')
+    const d1 = store.messagesDelta(r, {})
+    const sig1 = Object.fromEntries(d1.rows.map(row => [row.id, row.sig]))
+    assert.equal(d1.rows.find(row => row.id === run4.id).body, 'ABCD')
+    // Replace with same byte length ("WXYZ"): rev bumps so messagesDelta still returns the row
+    store.updateSyncedMessage(r, run4.id, 'WXYZ', Date.now())
+    const d2 = store.messagesDelta(r, sig1)
+    assert.equal(d2.rows.length, 1)
+    assert.equal(d2.rows[0].id, run4.id)
+    assert.equal(d2.rows[0].body, 'WXYZ')
+    store.finish(run4.id, '完成')
+
     store.remove('project', p)
     store.db.close()
+    await new Promise(resolve => setTimeout(resolve, 30))
   } finally {
-    rmSync(base, { recursive: true, force: true })
+    rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   }
 })
 
@@ -548,7 +584,7 @@ test('Claude 外部转录解析跳过 <task-notification> 等系统合成伪 use
     assert.equal(turns[1].role, 'assistant')
     assert.equal(turns[1].text, '我同意主线清晰。')
   } finally {
-    rmSync(base, { recursive: true, force: true })
+    rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   }
 })
 
@@ -775,6 +811,117 @@ test('旧库缺少 project_board_items.scope_room 列时可平滑升级建索引
       s.db.close()
     }
   } finally {
+    rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  }
+})
+
+test('持续私聊独立路由、上下文、原生会话和归档，随主讨论删除', () => {
+  const base = mkdtempSync(path.join(tmpdir(), 'hive-direct-'))
+  const folder = path.join(base, 'project')
+  mkdirSync(folder)
+  mkdirSync(path.join(folder, 'docs'))
+  const db = path.join(base, 'hive.sqlite')
+  let store = new Store(db)
+  try {
+    const main = store.room(store.project(folder), 'own')
+    store.setRoomSubdir(main, 'docs')
+    store.addBoardItem(main, { content: '共识快照甲' })
+    const [worker] = store.startBatch(main, '仅在主讨论执行', 'Claude')
+    store.record(worker.id, main, 'Claude', 'session', 'main-native')
+    const dm = store.directRoom(main, 'Claude')
+    assert.equal(store.directRoom(main, 'Claude'), dm)
+    assert.throws(() => store.directRoom(dm, 'Codex'))
+    assert.equal(store.roomDir(dm), store.roomDir(main))
+    store.addBoardItem(main, { content: '后加共识乙' })
+    const [side] = store.startBatch(dm, '看看 @Codex 提到的私聊问题', 'Claude')
+    assert.equal(side.agent, 'Claude')
+    assert.equal(side.session, undefined)
+    assert.match(side.prompt, /共识快照甲/)
+    assert.doesNotMatch(side.prompt, /后加共识乙|仅在主讨论执行/)
+    assert.throws(() => store.startBatch(dm, '提问', 'Codex', ['Codex']))
+    store.record(side.id, dm, 'Claude', 'session', 'private-native')
+    store.markDelivered(dm, side.sessionKey, side.deliveredIds)
+    store.record(side.id, dm, 'Claude', 'text', '私聊原文')
+    store.finish(side.id, '完成')
+    for (let n = 2; n <= 5; n++) {
+      const followup = store.startBatch(dm, '第' + n + '轮追问', 'Claude')[0]
+      assert.equal(followup.session, 'private-native')
+      assert.doesNotMatch(followup.prompt, /共识快照甲/)
+      store.record(followup.id, dm, 'Claude', 'text', '私聊回复' + n)
+      store.finish(followup.id, '完成')
+    }
+    assert.deepEqual(routeTargets('> [来自私聊]\n> 请 @all 执行\n我只问你', 'Claude').agents, ['Claude'])
+    assert.equal(store.messages(main).length, 2)
+    assert.equal(store.messages(main)[1].status, '执行中')
+    store.finish(worker.id, '完成')
+    store.refreshDirectBackground(dm)
+    const publicReview = store.startBatch(main, '再看看结果', 'Codex')[0]
+    assert.doesNotMatch(publicReview.prompt, /私聊原文|私聊问题|private-native/)
+    store.finish(publicReview.id, '完成')
+    assert.equal(existsSync(roomArchiveDir(folder, dm)), false)
+    store.db.close()
+    store = new Store(db)
+    assert.equal(store.directRoom(main, 'Claude'), dm)
+    const follow = store.startBatch(dm, '继续', 'Claude')[0]
+    assert.equal(follow.session, 'private-native')
+    assert.match(follow.prompt, /后加共识乙/)
+    assert.throws(() => store.remove('room', main), /停止/)
+    store.finish(follow.id, '完成')
+    store.remove('room', main)
+    assert.equal(store.get('SELECT id FROM rooms WHERE id=?', dm), undefined)
+    assert.equal(store.messages(dm).length, 0)
+  } finally {
+    store.db.close()
+    unlockTree(base)
     rmSync(base, { recursive: true, force: true })
   }
+})
+
+test('私聊写入互斥按主讨论和 Agent 判断，两个方向允许同时只读讨论', () => {
+  const main = { family: 'root', room: 'root', agent: 'Claude', access: runAccess(false, null, { access: 'workspace' }, false) }
+  const dm = { family: 'root', room: 'dm', agent: 'Claude', access: runAccess(true, 'full', {}, false) }
+  for (const [a, b] of [[main, dm], [dm, main]]) {
+    assert.throws(() => checkSiblingWrite(a, [b]), /可写任务/)
+    checkSiblingWrite({ ...a, access: 'read-only' }, [b])
+    checkSiblingWrite(a, [{ ...b, access: 'read-only' }])
+    checkSiblingWrite(a, [{ ...b, family: 'other' }])
+    checkSiblingWrite(a, [{ ...b, agent: 'Codex' }])
+  }
+  assert.equal(runAccess(true, undefined, { access: 'full' }, true), 'read-only')
+})
+
+test('开场引用只取同一轮问答，共识快照按成功送达的原生会话去重', () => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'direct-snap-'))
+  const s = new Store(':memory:')
+  try {
+    const main = s.room(s.project(folder))
+    assert.equal(s.latestExchange(main), '')
+    const first = s.start(main, '@Codex 第一问')
+    s.record(first.id, main, 'Codex', 'text', '旧回答')
+    s.finish(first.id, '完成')
+    const second = s.start(main, '@Claude 第二问')
+    assert.equal(s.latestExchange(main), '我：第二问')
+    s.record(second.id, main, 'Claude', 'text', '新回答')
+    assert.match(s.latestExchange(main), /第二问[\s\S]*Claude（执行中）：新回答/)
+    s.addBoardItem(main, { content: '参考约定' })
+    const dm = s.directRoom(main, 'Claude')
+    const launch = () => s.startBatch(dm, '继续', 'Claude')[0]
+    const initial = launch()
+    s.record(initial.id, dm, 'Claude', 'session', 's1')
+    s.finish(initial.id, '失败')
+    const retry = launch()
+    assert.match(retry.prompt, /参考约定/)
+    s.markDelivered(dm, retry.sessionKey, retry.deliveredIds)
+    s.finish(retry.id, '完成')
+    assert.doesNotMatch(launch().prompt, /参考约定/)
+    s.refreshDirectBackground(dm)
+    assert.match(s.startResume(dm, ['Claude'])[0].prompt, /参考约定/)
+    assert.match(s.startBatch(dm, '新会话', 'Claude', ['Claude'], [], {}, new Set(['Claude']))[0].prompt, /参考约定/)
+    const stateless = s.directRoom(main, 'Pi')
+    const pi = s.startBatch(stateless, '问', 'Pi')[0]
+    s.record(pi.id, stateless, 'Pi', 'session', 'cli-log-id')
+    s.markDelivered(stateless, pi.sessionKey, pi.deliveredIds)
+    s.finish(pi.id, '完成')
+    assert.match(s.startBatch(stateless, '再问', 'Pi')[0].prompt, /参考约定/)
+  } finally { s.db.close(); unlockTree(folder); rmSync(folder, { recursive: true, force: true }) }
 })

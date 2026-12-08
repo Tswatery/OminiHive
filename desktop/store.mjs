@@ -174,7 +174,7 @@ export function routeTargets(text, fallbackAgents) {
   }
 
   if (!agents.length) {
-    for (const m of rest.matchAll(ANY_MENTION_RE)) {
+    for (const m of rest.replace(/^>.*$/gm, '').matchAll(ANY_MENTION_RE)) {
       addAgent(m[1])
     }
   }
@@ -233,6 +233,8 @@ export class Store {
       UPDATE messages SET status='中断' WHERE status='执行中';`)
     try { this.db.exec('ALTER TABLE messages ADD COLUMN duration INTEGER DEFAULT 0') } catch {}
     try { this.db.exec("ALTER TABLE messages ADD COLUMN attachments TEXT DEFAULT ''") } catch {}
+    try { this.db.exec('ALTER TABLE messages ADD COLUMN rev INTEGER DEFAULT 0') } catch {}
+    try { this.db.exec('CREATE INDEX IF NOT EXISTS by_room_time ON messages(room, time)') } catch {}
     try { this.db.exec('ALTER TABLE sessions ADD COLUMN last_seen_rowid INTEGER DEFAULT 0') } catch {}
     // Native client session (Codex thread / Claude session / Antigravity cascade) a reply belongs to.
     try { this.db.exec("ALTER TABLE messages ADD COLUMN session TEXT DEFAULT ''") } catch {}
@@ -241,6 +243,12 @@ export class Store {
     try { this.db.exec('ALTER TABLE rooms ADD COLUMN title_auto INTEGER DEFAULT 0') } catch {}
     try { this.db.exec("ALTER TABLE rooms ADD COLUMN subdir TEXT DEFAULT ''") } catch {}
     try { this.db.exec("ALTER TABLE rooms ADD COLUMN board_scope TEXT DEFAULT 'shared'") } catch {}
+    const roomColumns = new Set(this.all('PRAGMA table_info(rooms)').map(row => row.name))
+    if (!roomColumns.has('parent_room')) this.db.exec('ALTER TABLE rooms ADD COLUMN parent_room TEXT')
+    if (!roomColumns.has('dm_agent')) this.db.exec('ALTER TABLE rooms ADD COLUMN dm_agent TEXT')
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS direct_room_by_agent ON rooms(parent_room, dm_agent);
+      CREATE TABLE IF NOT EXISTS direct_room_background(
+        room TEXT PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE, board TEXT NOT NULL)`)
     try { this.db.exec("ALTER TABLE project_board_items ADD COLUMN scope_room TEXT DEFAULT ''") } catch {}
     try { this.db.exec('CREATE INDEX IF NOT EXISTS by_board_scope ON project_board_items(project,scope_room)') } catch {}
     try { this.db.exec('ALTER TABLE projects ADD COLUMN sort_order INTEGER DEFAULT 0') } catch {}
@@ -347,6 +355,45 @@ export class Store {
     return id
   }
 
+  latestExchange(room) {
+    this.flushRoom(room)
+    const question = this.get("SELECT rowid,body FROM messages WHERE room=? AND author='我' ORDER BY rowid DESC LIMIT 1", room)
+    if (!question) return ''
+    const reply = this.get(`SELECT author,substr(body,1,1201) AS body,status FROM messages
+      WHERE room=? AND rowid>? AND author!='我' AND body!='' ORDER BY rowid DESC LIMIT 1`, room, question.rowid)
+    const clip = (s, max) => s.length > max ? s.slice(0, max) + '…' : s
+    const parts = ['我：' + clip(extractTaskFromUserBody(question.body), 500)]
+    if (reply) parts.push(reply.author + (reply.status === '执行中' ? '（执行中）' : '') + '：' + clip(reply.body, 1200))
+    return parts.join('\n\n')
+  }
+
+  directRoom(parentId, name) {
+    const agent = normalizeAgent(name)
+    const parent = this.get('SELECT project FROM rooms WHERE id=? AND parent_room IS NULL', parentId)
+    if (!parent || !agent) throw Error('请选择主讨论和有效 Agent')
+    const existing = this.get('SELECT id FROM rooms WHERE parent_room=? AND dm_agent=?', parentId, agent)
+    if (existing) return existing.id
+    const id = randomUUID()
+    this.db.exec('BEGIN')
+    try {
+      this.run(`INSERT INTO rooms(id,project,title,title_locked,parent_room,dm_agent,board_scope)
+        VALUES(?,?,?,1,?,?,'own')`, id, parent.project, '私聊 · ' + agent, parentId, agent)
+      this.refreshDirectBackground(id)
+      this.db.exec('COMMIT')
+    } catch (error) { this.db.exec('ROLLBACK'); throw error }
+    return id
+  }
+
+  refreshDirectBackground(id) {
+    const parent = this.get('SELECT parent_room FROM rooms WHERE id=?', id)?.parent_room
+    if (!parent) throw Error('请选择私聊')
+    const source = this.getBoard(parent)
+    const board = { ...source, room: id, updatedAt: Date.now(), snapshotId: randomUUID(), projectItems: [],
+      items: source.enabled ? source.items.filter(item => item.status === 'active') : [] }
+    this.run('INSERT OR REPLACE INTO direct_room_background(room,board) VALUES(?,?)', id, JSON.stringify(board))
+    return board
+  }
+
   renameProject(id, name) {
     const clean = String(name || '').trim().slice(0, 60)
     if (!clean) throw Error('项目名称不能为空')
@@ -379,7 +426,7 @@ export class Store {
   }
 
   roomDir(id) {
-    const row = this.get("SELECT p.dir, COALESCE(r.subdir, '') AS subdir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?", id)
+    const row = this.get("SELECT p.dir, COALESCE((SELECT subdir FROM rooms WHERE id=r.parent_room),r.subdir,'') AS subdir FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?", id)
     if (!row?.dir) return ''
     const sub = String(row.subdir || '').trim()
     if (!sub) return row.dir
@@ -469,23 +516,25 @@ export class Store {
   }
 
   messages(room) {
+    this.flushRoom(room)
     return this.all('SELECT * FROM messages WHERE room=? ORDER BY rowid', room)
   }
 
   /** Lightweight projection for context archive / external sync without multi-MB attachment blobs. */
   messagesForArchive(room) {
+    this.flushRoom(room)
     return this.all('SELECT id, room, author, body, log, status, time, duration, session FROM messages WHERE room=? ORDER BY rowid', room)
   }
 
   /**
    * Incremental read for the UI: `known` maps message id -> signature the renderer
    * already has. Only new/changed rows are returned (with attachment previews slimmed),
-   * so streaming does not re-send every log and image on each change event.
+   * using the lightweight `rev` counter so SQLite never scans body/log/attachment overflow pages.
    */
   messagesDelta(room, known = {}) {
+    this.flushRoom(room)
     const sigs = this.all(
-      `SELECT id, status || ':' || COALESCE(duration,0) || ':' || length(CAST(body AS BLOB)) || ':' ||
-              length(CAST(log AS BLOB)) || ':' || length(CAST(COALESCE(attachments,'') AS BLOB)) || ':' ||
+      `SELECT id, status || ':' || COALESCE(duration,0) || ':' || COALESCE(rev,0) || ':' ||
               COALESCE(session,'') AS sig
        FROM messages WHERE room=? ORDER BY rowid`,
       room
@@ -501,8 +550,8 @@ export class Store {
   }
 
   syncArchive(room) {
-    const project = this.get('SELECT p.dir, p.name FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
-    if (!project) return new Map()
+    const project = this.get('SELECT p.dir, r.dm_agent FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
+    if (!project || project.dm_agent) return new Map()
     const allMsgs = this.messagesForArchive(room)
     const board = this.getBoard(room)
     return syncRoomArchive(project.dir, room, allMsgs, board)
@@ -546,6 +595,8 @@ export class Store {
   }
 
   getBoard(room) {
+    const snapshot = this.get('SELECT board FROM direct_room_background WHERE room=?', room)
+    if (snapshot) return JSON.parse(snapshot.board)
     const row = this.get('SELECT project, board_scope FROM rooms WHERE id=?', room)
     const project = row?.project || ''
     const scope = row?.board_scope === 'own' ? 'own' : 'shared'
@@ -644,7 +695,7 @@ export class Store {
     const project = this._boardProject(room)
     const next = scope === 'own' ? 'own' : 'shared'
     this.run('UPDATE rooms SET board_scope=? WHERE id=?', next, room)
-    if (next === 'own') this._ensureRoomBoardMeta(room)
+    this._touchBoard(project, null, room, next)
     return this._syncBoardFiles(room)
   }
 
@@ -825,9 +876,10 @@ export class Store {
 
   remove(kind, id) {
     if (kind !== 'project' && kind !== 'room') throw Error('无效的删除目标')
+    this.flushAll()
     const rooms = kind === 'project'
       ? this.all('SELECT r.id, r.project, p.dir FROM rooms r JOIN projects p ON p.id=r.project WHERE r.project=?', id)
-      : this.all('SELECT r.id, r.project, p.dir FROM rooms r JOIN projects p ON p.id=r.project WHERE r.id=?', id)
+      : this.all('SELECT r.id, r.project, p.dir FROM rooms r JOIN projects p ON p.id=r.project WHERE r.id=? OR r.parent_room=?', id, id)
     this.db.exec('BEGIN')
     try {
       for (const room of rooms) {
@@ -851,6 +903,29 @@ export class Store {
   }
 
   buildAgentPrompt(room, agent, task, session = '', sessionKey = agent, archiveMap = null, options = {}) {
+    if (options.direct && !(agent === 'Antigravity' && /^\s*\/compact(?:\s|$)/i.test(task))) {
+      const board = options.board
+      // These CLI adapters start fresh on each invocation even if they emit a session ID.
+      const resumable = !['Hermes', 'Pi', 'OhMyPi', 'MiniMax'].includes(agent)
+      const resumed = resumable && Boolean(session)
+      const receipt = 'direct-board:' + (board.snapshotId || board.updatedAt)
+      const shared = options.contextMode !== 'isolated'
+      const delivered = resumed && shared && this.get(
+        'SELECT 1 FROM session_seen WHERE room=? AND agent=? AND native=? AND msg_id=?', room, sessionKey, session, receipt)
+      const include = shared && !delivered
+      const items = include && board.enabled ? board.items : []
+      const background = items.length ? formatBoardPromptBlock({ ...board, items })
+        : include && resumed ? '更新后的主讨论共识快照为空。' : ''
+      const history = resumed ? [] : this.all(
+        "SELECT author,body FROM messages WHERE room=? AND status!='执行中' AND body!='' ORDER BY rowid DESC LIMIT 16", room
+      ).reverse()
+      const transcript = history.map(m => m.author + '：' + m.body).join('\n\n').slice(-18000)
+      const context = [background, transcript && '[本私聊最近记录]\n' + transcript].filter(Boolean).join('\n\n')
+      const prompt = (context ? PROMPT_CONTEXT_OPEN + '\n' + context + '\n' + PROMPT_CONTEXT_CLOSE + '\n\n' : '') +
+        PROMPT_TASK_OPEN + '\n' + task + '\n' + PROMPT_TASK_CLOSE
+      return { prompt, sentMsgIds: include && resumable ? [receipt] : [], contextMeta: { count: history.length, authors: [], boardCount: items.length,
+        mode: 'direct', detail: '独立私聊会话' } }
+    }
     if (agent === 'Antigravity' && /^\s*\/compact(?:\s|$)/i.test(task)) {
       return {
         prompt: String(task || '').trim(),
@@ -1057,23 +1132,28 @@ export class Store {
   }
 
   startBatch(room, text, fallbackAgents, explicitAgents, savedImages = [], sessionKeys = {}, freshAgents = null, options = {}) {
-    const parsed = routeTargets(text, fallbackAgents)
+    const project = this.get('SELECT p.dir, p.name, r.dm_agent FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
+    const directAgent = project?.dm_agent
+    if (directAgent && (typeof text !== 'string' || !text.trim() || text.length > 32000)) throw Error('请输入 32000 字符以内的任务')
+    const parsed = directAgent ? { agents: [directAgent], task: text.trim(), isAll: false } : routeTargets(text, fallbackAgents)
     const agents = Array.isArray(explicitAgents) && explicitAgents.length ? explicitAgents : parsed.agents
+    if (directAgent && (agents.length !== 1 || agents[0] !== directAgent)) throw Error('私聊仅可发送给 ' + directAgent)
     const task = parsed.task
-    const project = this.get('SELECT p.dir, p.name FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
     if (!project || canonical(project.dir) !== project.dir) throw Error('项目目录已变化，请重新选择')
     const workDir = this.roomDir(room) || project.dir
     const hasMention = new RegExp(`(?:^|\\s)@(?:${AGENT_PATTERN}|all)(?=\\s|$|[，。,.!?！？])`, 'i').test(text)
     const prefix = parsed.isAll ? '@all' : '@' + agents.join(' @')
-    const displayText = hasMention ? text.trim() : prefix + ' ' + task
-    const attJson = savedImages.length ? JSON.stringify(savedImages.map(i => ({ path: i.path, name: i.name, dataUrl: i.preview || '', mimeType: i.mimeType || '', isImage: i.isImage !== false }))) : ''
+    const displayText = !directAgent && hasMention ? text.trim() : prefix + ' ' + task
+    const attJson = savedImages.length
+      ? JSON.stringify(savedImages.map(i => ({ path: i.path, name: i.name, dataUrl: i.path ? '' : (i.preview || ''), mimeType: i.mimeType || '', isImage: i.isImage !== false })))
+      : ''
     const now = Date.now()
     const runs = []
 
     const board = this.getBoard(room)
-    const archiveMap = syncRoomArchive(project.dir, room, this.messagesForArchive(room), board)
+    const archiveMap = project.dm_agent ? new Map() : syncRoomArchive(project.dir, room, this.messagesForArchive(room), board)
     const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
-    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: workDir, board, gitFacts: options?.gitFacts || null }
+    const promptOpts = { direct: Boolean(project.dm_agent), contextMode: options?.contextMode || 'shared', projectDir: workDir, board, gitFacts: options?.gitFacts || null }
 
     const agentPrompts = new Map()
     for (const agent of agents) {
@@ -1138,7 +1218,9 @@ export class Store {
   startResume(room, explicitAgents, sessionKeys = {}, freshAgents = null, options = {}) {
     const agents = [...new Set((Array.isArray(explicitAgents) ? explicitAgents : [explicitAgents]).map(normalizeAgent).filter(Boolean))]
     if (!agents.length) throw Error('未指定可继续的 Agent')
-    const project = this.get('SELECT p.dir, p.name FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
+    const project = this.get('SELECT p.dir, p.name, r.dm_agent FROM projects p JOIN rooms r ON p.id=r.project WHERE r.id=?', room)
+    const direct = project?.dm_agent
+    if (direct && (agents.length !== 1 || agents[0] !== direct)) throw Error('私聊仅可继续 ' + direct)
     if (!project || canonical(project.dir) !== project.dir) throw Error('项目目录已变化，请重新选择')
     const workDir = this.roomDir(room) || project.dir
 
@@ -1146,9 +1228,9 @@ export class Store {
     const runs = []
     const allMessages = this.messagesForArchive(room)
     const board = this.getBoard(room)
-    const archiveMap = syncRoomArchive(project.dir, room, allMessages, board)
+    const archiveMap = project.dm_agent ? new Map() : syncRoomArchive(project.dir, room, allMessages, board)
     const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
-    const promptOpts = { contextMode: options?.contextMode || 'shared', projectDir: workDir, board, gitFacts: options?.gitFacts || null }
+    const promptOpts = { direct: Boolean(project.dm_agent), contextMode: options?.contextMode || 'shared', projectDir: workDir, board, gitFacts: options?.gitFacts || null }
 
     const lastUserRow = this.get("SELECT rowid, body FROM messages WHERE room=? AND author='我' ORDER BY rowid DESC LIMIT 1", room)
     const fallbackTask = extractTaskFromUserBody(lastUserRow?.body || '') || SILENT_RESUME_PROMPT
@@ -1229,19 +1311,116 @@ export class Store {
     )
   }
 
-  _getMsgTrack(id) {
+  _getMsgTrack(id, room = '') {
     let track = this.msgTrack.get(id)
     if (!track) {
-      const row = this.get('SELECT body, length(log) AS logLen FROM messages WHERE id=?', id)
+      const row = this.get('SELECT room, body, length(log) AS logLen FROM messages WHERE id=?', id)
       const body = row?.body || ''
-      track = { bodyLen: body.length, tail: body.slice(-2), logLen: Number(row?.logLen || 0), hadStepSinceText: false, seenStepIds: new Set() }
+      track = {
+        room: room || row?.room || '',
+        bodyLen: body.length,
+        tail: body.slice(-2),
+        logLen: Number(row?.logLen || 0),
+        hadStepSinceText: false,
+        seenStepIds: new Set(),
+        pendingBody: '',
+        pendingLog: '',
+        flushTimer: null
+      }
       this.msgTrack.set(id, track)
+    } else if (room && !track.room) {
+      track.room = room
     }
     return track
   }
 
+  _scheduleFlush(id) {
+    const track = this.msgTrack.get(id)
+    if (!track || track.flushTimer) return
+    track.flushTimer = setTimeout(() => {
+      track.flushTimer = null
+      try { this.flushMessage(id) } catch {}
+    }, 150)
+    track.flushTimer.unref?.()
+  }
+
+  flushMessage(id) {
+    const track = this.msgTrack.get(id)
+    if (!track) return
+    if (track.flushTimer) {
+      clearTimeout(track.flushTimer)
+      track.flushTimer = null
+    }
+    const bodyChunk = track.pendingBody
+    const logChunk = track.pendingLog
+    if (!bodyChunk && !logChunk) return
+    track.pendingBody = ''
+    track.pendingLog = ''
+    const META_PREFIXES = ['模型 · ', '请求思考强度 · ', '思考强度 · ', '上下文 · ', '提供商 · ', '渠道 · ']
+    const LOG_MAX = 524288
+    if (logChunk && track.logLen > LOG_MAX) {
+      const cur = (this.get('SELECT log FROM messages WHERE id=?', id)?.log || '') + logChunk
+      const isMetaLine = l => {
+        if (META_PREFIXES.some(p => l.startsWith(p))) return true
+        if (l.startsWith('::step::')) {
+          try {
+            const t = String(JSON.parse(l.slice(8))?.title || '')
+            return META_PREFIXES.some(p => t.startsWith(p))
+          } catch {}
+        }
+        return false
+      }
+      const allLines = cur.split('\n').filter(Boolean)
+      const metaLines = []
+      const bodyLines = []
+      for (const l of allLines) (isMetaLine(l) ? metaLines : bodyLines).push(l)
+      const metaBlock = metaLines.length ? metaLines.join('\n') + '\n' : ''
+      // Trim well below the cap so the next lines do not trigger another full rewrite.
+      const budget = Math.max(4096, Math.floor(LOG_MAX * 0.7) - metaBlock.length)
+      const kept = []
+      let used = 0
+      for (let i = bodyLines.length - 1; i >= 0; i--) {
+        const entry = bodyLines[i]
+        if (used + entry.length + 1 > budget && kept.length > 0) break
+        kept.push(entry)
+        used += entry.length + 1
+      }
+      kept.reverse()
+      const trimmed = metaBlock + (kept.length ? kept.join('\n') + '\n' : '')
+      if (bodyChunk) {
+        this.run('UPDATE messages SET body=body||?, log=?, rev=COALESCE(rev,0)+1 WHERE id=?', bodyChunk, trimmed, id)
+      } else {
+        this.run('UPDATE messages SET log=?, rev=COALESCE(rev,0)+1 WHERE id=?', trimmed, id)
+      }
+      track.logLen = trimmed.length
+      return
+    }
+    if (bodyChunk && logChunk) {
+      this.run('UPDATE messages SET body=body||?, log=log||?, rev=COALESCE(rev,0)+1 WHERE id=?', bodyChunk, logChunk, id)
+    } else if (bodyChunk) {
+      this.run('UPDATE messages SET body=body||?, rev=COALESCE(rev,0)+1 WHERE id=?', bodyChunk, id)
+    } else {
+      this.run('UPDATE messages SET log=log||?, rev=COALESCE(rev,0)+1 WHERE id=?', logChunk, id)
+    }
+  }
+
+  flushRoom(room) {
+    for (const [id, track] of this.msgTrack.entries()) {
+      if ((!room || !track.room || track.room === room) && (track.pendingBody || track.pendingLog)) {
+        this.flushMessage(id)
+      }
+    }
+  }
+
+  flushAll() {
+    for (const id of [...this.msgTrack.keys()]) {
+      this.flushMessage(id)
+    }
+  }
+
   record(id, room, agent, type, value) {
     if (type === 'session') {
+      this.flushMessage(id)
       this.run(
         `INSERT INTO sessions(room,agent,native,last_seen_rowid) VALUES(?,?,?,0)
          ON CONFLICT(room,agent) DO UPDATE SET
@@ -1249,12 +1428,13 @@ export class Store {
            native = excluded.native`,
         room, agent, value
       )
-      if (id && value) this.run('UPDATE messages SET session=? WHERE id=?', String(value), id)
+      if (id && value) this.run('UPDATE messages SET session=?, rev=COALESCE(rev,0)+1 WHERE id=?', String(value), id)
       return
     }
     if (!value) return
+    const FLUSH_BYTES = 16384
     if (type === 'text') {
-      const track = this._getMsgTrack(id)
+      const track = this._getMsgTrack(id, room)
       let chunk = String(value)
       if (track.hadStepSinceText && chunk.trim()) {
         if (track.bodyLen > 0 && !chunk.startsWith('\n')) {
@@ -1268,15 +1448,17 @@ export class Store {
         }
         track.hadStepSinceText = false
       }
-      this.run('UPDATE messages SET body=body||? WHERE id=?', chunk, id)
       track.bodyLen += chunk.length
       track.tail = (track.tail + chunk).slice(-2)
+      track.pendingBody += chunk
+      if (track.pendingBody.length + track.pendingLog.length >= FLUSH_BYTES) this.flushMessage(id)
+      else this._scheduleFlush(id)
       return
     }
     if (type === 'log') {
       const META_PREFIXES = ['模型 · ', '请求思考强度 · ', '思考强度 · ', '上下文 · ', '提供商 · ', '渠道 · ']
       const LOG_MAX = 524288
-      const track = this._getMsgTrack(id)
+      const track = this._getMsgTrack(id, room)
       let logVal = String(value)
       if (logVal.startsWith('::step::')) {
         try {
@@ -1286,50 +1468,25 @@ export class Store {
           if (step && !isMeta) {
             const stepId = typeof step.id === 'string' ? step.id : ''
             const isNewStep = !stepId || !track.seenStepIds.has(stepId)
+            const isSubagent = Boolean(step.subagent) || title.startsWith('[子代理]')
             if (isNewStep) {
               if (stepId) track.seenStepIds.add(stepId)
               if (typeof step.offset !== 'number') step.offset = track.bodyLen
-              if (track.bodyLen > 0) track.hadStepSinceText = true
+              // Concurrent subagent steps arrive asynchronously while the main agent is streaming text;
+              // never force a paragraph break into the main agent's live token stream.
+              if (track.bodyLen > 0 && !isSubagent) track.hadStepSinceText = true
               logVal = '::step::' + JSON.stringify(step)
             }
           }
         } catch {}
       }
       const line = logVal + '\n'
-      if (track.logLen + line.length <= LOG_MAX) {
-        this.run('UPDATE messages SET log=log||? WHERE id=?', line, id)
-        track.logLen += line.length
+      track.pendingLog += line
+      track.logLen += line.length
+      if (track.logLen > LOG_MAX || track.pendingBody.length + track.pendingLog.length >= FLUSH_BYTES) {
+        this.flushMessage(id)
       } else {
-        const cur = (this.get('SELECT log FROM messages WHERE id=?', id)?.log || '') + line
-        const isMetaLine = l => {
-          if (META_PREFIXES.some(p => l.startsWith(p))) return true
-          if (l.startsWith('::step::')) {
-            try {
-              const t = String(JSON.parse(l.slice(8))?.title || '')
-              return META_PREFIXES.some(p => t.startsWith(p))
-            } catch {}
-          }
-          return false
-        }
-        const allLines = cur.split('\n').filter(Boolean)
-        const metaLines = []
-        const bodyLines = []
-        for (const l of allLines) (isMetaLine(l) ? metaLines : bodyLines).push(l)
-        const metaBlock = metaLines.length ? metaLines.join('\n') + '\n' : ''
-        // Trim well below the cap so the next lines do not trigger another full rewrite.
-        const budget = Math.max(4096, Math.floor(LOG_MAX * 0.7) - metaBlock.length)
-        const kept = []
-        let used = 0
-        for (let i = bodyLines.length - 1; i >= 0; i--) {
-          const entry = bodyLines[i]
-          if (used + entry.length + 1 > budget && kept.length > 0) break
-          kept.push(entry)
-          used += entry.length + 1
-        }
-        kept.reverse()
-        const trimmed = metaBlock + (kept.length ? kept.join('\n') + '\n' : '')
-        this.run('UPDATE messages SET log=? WHERE id=?', trimmed, id)
-        track.logLen = trimmed.length
+        this._scheduleFlush(id)
       }
     }
   }
@@ -1350,10 +1507,11 @@ export class Store {
 
   updateSyncedMessage(room, id, body, time) {
     if (!id || !body) return false
+    this.flushMessage(id)
     if (Number.isFinite(time) && time > 0) {
-      this.run('UPDATE messages SET body=?, time=MAX(COALESCE(time, 0), ?) WHERE id=?', body, time, id)
+      this.run('UPDATE messages SET body=?, time=MAX(COALESCE(time, 0), ?), rev=COALESCE(rev,0)+1 WHERE id=?', body, time, id)
     } else {
-      this.run('UPDATE messages SET body=? WHERE id=?', body, id)
+      this.run('UPDATE messages SET body=?, rev=COALESCE(rev,0)+1 WHERE id=?', body, id)
     }
     // The body grew (late callback / finished commentary): agents that already read the old text
     // must receive it again, otherwise the new part never reaches them.
@@ -1363,14 +1521,16 @@ export class Store {
   }
 
   setStatus(id, status) {
-    this.run('UPDATE messages SET status=? WHERE id=?', status, id)
+    this.flushMessage(id)
+    this.run('UPDATE messages SET status=?, rev=COALESCE(rev,0)+1 WHERE id=?', status, id)
   }
 
   finish(id, status) {
+    this.flushMessage(id)
     this.msgTrack.delete(id)
     const row = this.get('SELECT room, time FROM messages WHERE id=?', id)
     const duration = row?.time ? Math.max(0, Date.now() - row.time) : 0
-    this.run('UPDATE messages SET status=?, duration=? WHERE id=?', status, duration, id)
+    this.run('UPDATE messages SET status=?, duration=?, rev=COALESCE(rev,0)+1 WHERE id=?', status, duration, id)
     if (row?.room) this.syncArchive(row.room)
   }
 }
