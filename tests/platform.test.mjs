@@ -133,7 +133,7 @@ test('Windows .cmd in a Program Files path actually executes after the quote fix
     const dir = path.join(root, 'Program Files', 'nodejs')
     mkdirSync(dir, { recursive: true })
     const bat = path.join(dir, 'echo-args.cmd')
-    writeFileSync(bat, '@echo off\r\necho %1\r\n')
+    writeFileSync(bat, '@echo off\r\necho %~1\r\n')
     const { stdout } = await execFileResolved(bat, ['hello world'], { timeout: 8000 })
     assert.equal(String(stdout).trim(), 'hello world')
   } finally {
