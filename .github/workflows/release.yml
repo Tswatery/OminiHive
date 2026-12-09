@@ -71,11 +71,23 @@ jobs:
       - name: Create Windows zip archive
         shell: pwsh
         run: Compress-Archive -Path release/OminiHive-win32-x64 -DestinationPath "OminiHive-v${{ steps.meta.outputs.version }}-win32-x64.zip" -Force
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          $nsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          if (-not (Test-Path $nsis)) {
+            choco install nsis -y --no-progress
+          }
+          if (Test-Path $nsis) { "MAKENSIS=$nsis" >> $env:GITHUB_ENV }
+      - name: Build Windows installer
+        run: node scripts/windows-installer.mjs
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: OminiHive-Windows-x64
-          path: OminiHive-v*-win32-x64.zip
+          path: |
+            OminiHive-v*-win32-x64.zip
+            release/OminiHive-v*-win32-x64-Setup.exe
 
   publish-release:
     name: Publish GitHub Release
@@ -115,5 +127,7 @@ jobs:
           tag_name: v${{ needs.build-macos.outputs.version }}
           name: OminiHive v${{ needs.build-macos.outputs.version }}
           body_path: release-notes.md
-          files: dist-assets/*.zip
+          files: |
+            dist-assets/*.zip
+            dist-assets/*.exe
           generate_release_notes: true

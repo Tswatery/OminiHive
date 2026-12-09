@@ -111,6 +111,15 @@ npm test            # 单元测试
 npm run package     # 打包为 release/OminiHive-darwin-arm64/OminiHive.app
 ```
 
+Windows 构建（在 Windows + NSIS 环境执行）：
+
+```bash
+npm run package:win           # 生成 release/OminiHive-win32-x64（文件夹）
+npm run package:win:installer # 生成 OminiHive-v*-win32-x64-Setup.exe（单文件安装包）
+```
+
+Windows 发行同时保留文件夹 zip：应用内更新用它做增量替换；普通用户第一次安装直接运行 `Setup.exe`，不需要解压。
+
 打包说明：
 - 打包时会优先复用本机缓存中同版本的 Electron 压缩包，也可以通过 `OMINIHIVE_ELECTRON_ZIPS` 指定所在目录。
 - 在 macOS 26 且安装了 Xcode 26 的环境下，会额外编译 `assets/icon-composer/OminiHive.icon`（Liquid Glass 图标）；其他环境只使用 `.icns`。

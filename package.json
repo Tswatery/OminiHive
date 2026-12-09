@@ -13,6 +13,7 @@
     "package:mac": "npm run build && node scripts/package.mjs --platform=darwin --arch=arm64",
     "package:win": "npm run build && node scripts/package.mjs --platform=win32 --arch=x64",
     "package:win:arm64": "npm run build && node scripts/package.mjs --platform=win32 --arch=arm64",
+    "package:win:installer": "node scripts/windows-installer.mjs",
     "release": "node scripts/release.mjs",
     "test:live": "npm run build && node tests/live.mjs"
   },

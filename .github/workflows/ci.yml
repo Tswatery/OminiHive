@@ -33,3 +33,25 @@ jobs:
         run: npm run build
       - name: Run unit tests
         run: npm test
+      - name: Package Windows bundle
+        if: runner.os == 'Windows' && github.event_name == 'push'
+        run: npm run package:win
+      - name: Install NSIS
+        if: runner.os == 'Windows' && github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $nsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          if (-not (Test-Path $nsis)) {
+            choco install nsis -y --no-progress
+          }
+          if (Test-Path $nsis) { "MAKENSIS=$nsis" >> $env:GITHUB_ENV }
+      - name: Build Windows installer
+        if: runner.os == 'Windows' && github.event_name == 'push'
+        run: node scripts/windows-installer.mjs
+      - name: Upload Windows installer
+        if: runner.os == 'Windows' && github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: OminiHive-Windows-installer
+          path: release/OminiHive-v*-win32-x64-Setup.exe
+          if-no-files-found: error
