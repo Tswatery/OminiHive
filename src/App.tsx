@@ -2250,7 +2250,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   function unconfiguredMessage(a: Agent): string {
     return tree && !tree.agents[a]
       ? `${a} 尚未安装 CLI，不可用`
-      : `${a} 尚未配置可用模型，请先完成配置后再使用`
+      : a === 'OhMyPi'
+        ? 'OhMyPi 尚未配置可用模型，请先运行 omp 或在 ~/.omp/agent/models.yml 中配置'
+        : `${a} 尚未配置可用模型，请先完成配置后再使用`
   }
 
   async function addImageFiles(files: FileList | File[]) {

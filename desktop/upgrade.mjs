@@ -9,6 +9,21 @@ import {
 } from './platform.mjs'
 
 export const privateDir = path.join(userAppDataDir(), 'cli')
+// npm may inherit a global cache/prefix under Program Files (unwritable for a normal user).
+// Force all installs into OminiHive's own user-writable cache.
+export const managedNpmCache = path.join(userAppDataDir(), 'npm-cache')
+
+/** All npm child processes use OminiHive's own cache, never a Program Files npmrc cache. */
+export function npmInstallEnv(baseEnv = {}, extraEnv = {}, cacheDir = managedNpmCache) {
+  return {
+    ...baseEnv,
+    ...(extraEnv || {}),
+    npm_config_cache: cacheDir,
+    npm_config_color: 'false',
+    npm_config_progress: 'false',
+    npm_config_update_notifier: 'false'
+  }
+}
 const binSuffix = IS_WIN ? '.cmd' : ''
 export const managedCodex = path.join(privateDir, 'codex' + binSuffix)
 export const managedGemini = path.join(privateDir, 'gemini' + binSuffix)
@@ -191,14 +206,19 @@ function runInstallProcess(file, args, options, onProgress, stage) {
 async function installNpmPackage(agent, target, options, onProgress) {
   const spec = NPM_SPECS[agent]
   const runner = await resolveNpmInvocation(options.env.PATH)
-  const runOptions = runner.env ? { ...options, env: { ...options.env, ...runner.env } } : options
+  const npmEnv = npmInstallEnv(options.env, runner.env)
+  const runOptions = { ...options, env: npmEnv }
   await mkdir(privateDir, { recursive: true, mode: 0o700 })
+  await mkdir(managedNpmCache, { recursive: true, mode: 0o700 })
   const stage = await mkdtemp(path.join(privateDir, agent.toLowerCase() + '-install-'))
   try {
     const pkgRef = target ? `${spec.pkg}@${target}` : `${spec.pkg}@latest`
     const stageLabel = `正在通过 npm 安装 ${spec.pkg}…`
     onProgress?.({ stage: stageLabel, line: '', percent: null })
-    await runInstallProcess(runner.cmd, [...runner.args, 'install', '--prefix', stage, '--no-save', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', pkgRef], { ...runOptions, cwd: stage }, onProgress, stageLabel)
+    await runInstallProcess(runner.cmd, [
+      ...runner.args, 'install', '--prefix', stage, '--cache', managedNpmCache,
+      '--no-save', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', pkgRef
+    ], { ...runOptions, cwd: stage }, onProgress, stageLabel)
     onProgress?.({ stage: '正在配置可执行文件链接…', line: '', percent: 90 })
     if (IS_WIN) {
       // On Windows, file symlinks require Developer Mode / elevation; write a clean .cmd shim pointing to the installed bin.

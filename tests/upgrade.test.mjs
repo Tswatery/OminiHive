@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { decodeWindowsProcessChunk, resolveNpmInvocation } from '../desktop/upgrade.mjs'
+import { decodeWindowsProcessChunk, managedNpmCache, npmInstallEnv, resolveNpmInvocation } from '../desktop/upgrade.mjs'
 
 test('Windows GBK console output is decoded instead of shown as mojibake', () => {
   // "'D:\Program' 不是内部或外部命令，也不是可运行的程序或批处理文件。" in GBK.
@@ -65,4 +65,18 @@ test('Windows npm install prefers node.exe and npm-cli.js over the npm.cmd shim'
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('npm installs override a Program Files cache with OminiHive user data', () => {
+  const env = npmInstallEnv(
+    { PATH: 'D:\\Program Files\\nodejs', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    { ELECTRON_RUN_AS_NODE: '1' }
+  )
+  assert.equal(env.npm_config_cache, managedNpmCache)
+  assert.ok(env.npm_config_cache.endsWith('npm-cache'))
+  assert.equal(env.PATH, 'D:\\Program Files\\nodejs')
+  assert.equal(env.ComSpec, 'C:\\Windows\\System32\\cmd.exe')
+  assert.equal(env.ELECTRON_RUN_AS_NODE, '1')
+  assert.equal(env.npm_config_color, 'false')
+  assert.equal(env.npm_config_progress, 'false')
 })
