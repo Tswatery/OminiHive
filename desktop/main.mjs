@@ -9,6 +9,8 @@ import { createQuotaClient } from './volc-quota.mjs'
 import { createBagaQuotaClient, resolveBagaConfig, ancestorConfigCandidates } from './baga-quota.mjs'
 import { createContextUsage } from './context-usage.mjs'
 import { createAgentQuota } from './agent-quota.mjs'
+import { createAppUpdater } from './app-updater.mjs'
+import { createPendingInputTracker } from './pending-input.mjs'
 import { probeClaudeWindow } from './claude-window.mjs'
 import { antigravityEnv, initProxyConfig, getProxyStatus, setProxyConfig } from './antigravity-env.mjs'
 import { createCatalog } from './catalog.mjs'
@@ -44,6 +46,8 @@ let bgTasksTimer = null
 const stoppedMsgIds = new Set()
 // room:agent -> in-flight desktop cancellation, so an "interrupt and send" waits for it.
 const bgCancels = new Map()
+// Waiting interactions surfaced in the sidebar even when the room is hidden.
+const pendingInputs = createPendingInputTracker()
 
 function stopBackground(key) {
   const bg = bgRunning.get(key)
@@ -53,6 +57,7 @@ function stopBackground(key) {
   stoppedMsgIds.add(bg.msgId)
   if (stoppedMsgIds.size > 200) stoppedMsgIds.delete(stoppedMsgIds.values().next().value)
   store.finish(bg.msgId, '已停止')
+  if (pendingInputs.clearForMessage(bg.msgId)) changed({ tree: true })
   if (!bg.cascadeId) return null
   const p = cancelDesktopBackground(bg.cascadeId).catch(() => false).finally(() => {
     if (bgCancels.get(key)?.promise === p) bgCancels.delete(key)
@@ -565,6 +570,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
             changed()
             return
           }
+          if (type === 'log' && pendingInputs.track(room, item, value)) changed({ tree: true })
           store.record(item.id, room, type === 'session' ? item.sessionKey : item.agent, type, value)
           changed(type === 'session' ? { tree: true, messageRoom: room } : { messageRoom: room })
         }
@@ -581,6 +587,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
       store.record(item.id, room, item.agent, 'log', e.message)
       store.finish(item.id, controller.signal.aborted ? '已停止' : '失败')
     } finally {
+      pendingInputs.clearForMessage(item.id)
       if (jobs.get(key) === job) jobs.delete(key)
       if (bgRunning.get(key)?.msgId !== item.id) contextUsage.setLive(room, item.agent, false)
       changed()
@@ -682,12 +689,26 @@ else app.whenReady().then(async () => {
   })
   // Warm the cache before the window asks, so the status bar is filled on first paint.
   void agentQuota.read(false)
+  const appUpdater = createAppUpdater({
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    platform: process.platform,
+    userData: app.getPath('userData'),
+    version: app.getVersion(),
+    fetchImpl: (url, opts) => net.fetch(url, opts),
+    quit: () => app.quit(),
+    onProgress: progress => {
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('app-update-progress', progress)
+    }
+  })
+  appUpdater.cleanup()
   session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false))
   handle('tree', () => ({
     ...store.tree(),
     agents: availability(),
     running: allRunning(),
-    bgTasks: Object.fromEntries(roomBgTasks)
+    bgTasks: Object.fromEntries(roomBgTasks),
+    needsInput: pendingInputs.tree()
   }))
   handle('messages', room => { activeRoomId = room; void syncRoom(room); void refreshAntigravityBgTasks(); return store.messages(room) })
   // Streaming refreshes: only changed rows. External-client sync runs on the first load
@@ -886,6 +907,19 @@ else app.whenReady().then(async () => {
     currentVersion: app.getVersion(),
     fetchImpl: (url, opts) => net.fetch(url, opts)
   }))
+  handle('downloadAppUpdate', async () => {
+    const info = await checkAppUpdate({
+      currentVersion: app.getVersion(),
+      fetchImpl: (url, opts) => net.fetch(url, opts)
+    })
+    if (!info.hasUpdate) throw Error('当前已是最新版本')
+    return appUpdater.download(info)
+  })
+  handle('appUpdateState', () => appUpdater.status())
+  handle('installAppUpdate', () => {
+    if ([...jobs.values()].length || bgRunning.size) throw Error('请先等待当前任务结束再更新')
+    return appUpdater.install()
+  })
   handle('upgrade', async agent => {
     if ([...jobs.values()].some(job => job.agent === agent)) throw Error('请等待 ' + agent + ' 当前任务结束后再更新')
     await upgrade(agent, row => { if (win && !win.isDestroyed()) win.webContents.send('upgrade-state', row) })
@@ -957,10 +991,15 @@ else app.whenReady().then(async () => {
   })
   handle('respondInteraction', async req => {
     if (String(req?.interactionId || req?.cascadeId).startsWith('codex-')) {
-      if (await respondAgentInteraction(req)) return true
+      if (await respondAgentInteraction(req)) {
+        if (pendingInputs.acknowledge(req)) changed({ tree: true })
+        return true
+      }
       throw Error('这条 Codex 请求已结束或正在提交。')
     }
-    return respondDesktopInteraction(req)
+    const ok = await respondDesktopInteraction(req)
+    if (ok && pendingInputs.acknowledge(req)) changed({ tree: true })
+    return ok
   })
   handle('focusAntigravity', () => focusDesktopApp())
   handle('setTheme', mode => {

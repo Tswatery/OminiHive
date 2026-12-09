@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import {
   Folder, FolderPlus, FolderOpen, MessageSquare, Plus, Square, Search, Pin,
   PanelLeft, Compass, Copy, Check, CornerDownRight,
-  RotateCcw, Sparkles, ChevronRight, ChevronDown, ChevronUp, X, Hash, Users, FileText, UserPlus, ExternalLink, Sun, Moon, Pencil, Eye, FolderSearch, Image as ImageIcon, Terminal
+  RotateCcw, Sparkles, ChevronRight, ChevronDown, ChevronUp, X, Hash, Users, FileText, UserPlus, ExternalLink, Sun, Moon, Pencil, Eye, FolderSearch, Image as ImageIcon, Terminal, MessageCircleQuestion
 } from 'lucide-react'
 import { Theme, Button } from '@radix-ui/themes'
 import '@radix-ui/themes/styles.css'
@@ -59,7 +59,7 @@ import { useAgentPrefs, resolveConfiguredModel, type AgentPrefs } from './useAge
 import { useSendQueue, type QueuedMessage } from './useSendQueue'
 import { SendQueueBar } from './SendQueueBar'
 import { TypewriterTitle, isAutoTitle } from './TypewriterTitle'
-import { UpdateModal, type AppUpdateInfo } from './UpdateModal'
+import { UpdateModal, type AppUpdateInfo, type AppUpdateProgress, type UpdatePhase } from './UpdateModal'
 import { NewRoomConsensusDialog } from './NewRoomConsensusDialog'
 import { applyTypography, loadTypography, saveTypography, type TypographyPrefs } from './typography'
 import './tokens.css'
@@ -75,7 +75,7 @@ const FACTS_MIN_INTERVAL_MS = 1500
 const isJobQuiet = (j: RunningJob, now: number) => isRunQuiet(j.lastActivityAt, j.startedAt, now)
 type BgTask = { id: string; title: string }
 type SessionBinding = { room: string; agent: string; native?: string }
-type Tree = { projects: Project[]; rooms: Room[]; agents: Record<Agent, boolean>; running?: RunningJob[]; sessions?: SessionBinding[]; bgTasks?: Record<string, BgTask[]> }
+type Tree = { projects: Project[]; rooms: Room[]; agents: Record<Agent, boolean>; running?: RunningJob[]; sessions?: SessionBinding[]; bgTasks?: Record<string, BgTask[]>; needsInput?: { room: string; agent: Agent; title?: string }[] }
 type SkillEntry = { id: string; name: string; description: string; source: string; path: string; kind?: 'slash' | 'skill' }
 declare global {
   interface Window {
@@ -122,6 +122,10 @@ declare global {
       upgrade(agent: string): Promise<void>
       appVersion(): Promise<string>
       checkAppUpdate(): Promise<AppUpdateInfo>
+      downloadAppUpdate(): Promise<{ version: string; ready: boolean }>
+      installAppUpdate(): Promise<{ version: string; installing: boolean }>
+      appUpdateState(): Promise<{ phase: UpdatePhase; ready: boolean; version: string; supported: boolean }>
+      onAppUpdateProgress(fn: (progress: AppUpdateProgress) => void): () => void
       onUpgrade(fn: (row: ClientInfo) => void): () => void
       cachedModels(agent: Agent): Promise<{ list: ModelOption[]; reference: boolean }>
       models(agent: Agent): Promise<ModelOption[]>
@@ -1066,6 +1070,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [appVersion, setAppVersion] = useState('')
   const [appUpdate, setAppUpdate] = useState<AppUpdateInfo | null>(null)
   const [updateModalOpen, setUpdateModalOpen] = useState(false)
+  const [updateSupported, setUpdateSupported] = useState(false)
+  const [updatePhase, setUpdatePhase] = useState<UpdatePhase>('idle')
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null)
+  const [updateError, setUpdateError] = useState('')
   const [newRoomChoice, setNewRoomChoice] = useState<{ projectId: string; projectName: string; count: number } | null>(null)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [typography, setTypography] = useState<TypographyPrefs>(() => loadTypography())
@@ -1328,6 +1336,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     resumableCount: resumableTargets.length
   })
   const pendingInteractions = useMemo(() => collectPendingInteractions(roomMessages), [roomMessages])
+  const needsInputByRoom = useMemo(
+    () => new Map((tree?.needsInput || []).map(item => [item.room, item])),
+    [tree?.needsInput]
+  )
   const findMatches = useMemo(() => (findOpen ? findRoomMessageMatches(roomMessages, findQuery) : []), [findOpen, roomMessages, findQuery])
   const findMatchSet = useMemo(() => new Set(findMatches), [findMatches])
   const activeFindMsgId = findMatches.length > 0 ? findMatches[Math.min(findIdx, findMatches.length - 1)] : ''
@@ -1390,6 +1402,26 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     return () => { alive = false; clearTimeout(timer) }
   }, [])
 
+  useEffect(() => {
+    let alive = true
+    void api.appUpdateState?.().then(state => {
+      if (!alive || !state) return
+      setUpdateSupported(Boolean(state.supported))
+      if (state.phase && state.phase !== 'idle') {
+        setUpdatePhase(state.phase)
+        setUpdateProgress({ phase: state.phase as AppUpdateProgress['phase'], version: state.version })
+      }
+    }).catch(() => {})
+    const off = api.onAppUpdateProgress?.(next => {
+      if (!alive || !next) return
+      setUpdateProgress(next)
+      setUpdatePhase(next.phase)
+      if (next.phase === 'error') setUpdateError(next.message || '更新失败')
+      else setUpdateError('')
+    })
+    return () => { alive = false; off?.() }
+  }, [])
+
   async function handleCheckAppUpdate(manual = true) {
     if (checkingUpdate || !api.checkAppUpdate) return
     setCheckingUpdate(true)
@@ -1413,6 +1445,43 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (ver) localStorage.setItem('ominihive:skipped-version', ver)
     setUpdateModalOpen(false)
     showToast(`已跳过 v${ver}，有更新版本时会再次提醒`)
+  }
+
+  async function handleStartAppUpdate() {
+    setUpdateError('')
+    setUpdateProgress({ phase: 'downloading' })
+    setUpdatePhase('downloading')
+    try {
+      const result = await api.downloadAppUpdate()
+      setUpdatePhase('ready')
+      setUpdateProgress({ phase: 'ready', version: result?.version })
+      setUpdateModalOpen(true)
+      if (result?.version) {
+        setAppUpdate(prev => prev ? { ...prev, latestVersion: result.version, hasUpdate: true } : prev)
+      }
+    } catch (e) {
+      setUpdatePhase('error')
+      setUpdateError(cleanError(e))
+    }
+  }
+
+  async function handleInstallAppUpdate() {
+    setUpdateError('')
+    setUpdatePhase('installing')
+    setUpdateProgress({ phase: 'installing' })
+    try {
+      await api.installAppUpdate()
+    } catch (e) {
+      // The package is still staged; let the user stop running tasks / retry the install.
+      setUpdatePhase('ready')
+      setUpdateError(cleanError(e))
+    }
+  }
+
+  function handleManualAppUpdate() {
+    setUpdateModalOpen(false)
+    const url = appUpdate?.downloadUrl || appUpdate?.releaseUrl
+    if (url) void api.openExternal(url)
   }
 
   useEffect(() => {
@@ -2690,6 +2759,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               const projRunningAgents = [...new Set(projJobs.map(j => j.agent))]
               const projStalledAgents = [...new Set(projJobs.filter(j => isJobQuiet(j, stallNow)).map(j => j.agent))]
               const projDoneAgents = [...new Set(allProjRooms.flatMap(r => [...(unreadDoneRooms[r.id] || []), ...(justDoneRooms[r.id] || [])]))]
+              const projInput = allProjRooms.map(r => needsInputByRoom.get(r.id)).find(Boolean)
               const projJustDone = [...new Set(allProjRooms.flatMap(r => justDoneRooms[r.id] || []))]
               const isDragging = draggingProject === p.id
               const dropPos = dropProject?.id === p.id && draggingProject && draggingProject !== p.id ? dropProject.pos : null
@@ -2794,6 +2864,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                           {isOpen ? <FolderOpen size={15} /> : <Folder size={15} />}
                           <span>{p.name}</span>
                           <AgentStatusDots running={projRunningAgents} stalled={projStalledAgents} done={projDoneAgents} justDone={projJustDone} scope="项目中" />
+                          {projInput && (
+                            <span className="room-input-badge project" title={`${projInput.agent} 正在等待：${projInput.title || '需要你的输入'}`}>
+                              <MessageCircleQuestion size={11} aria-hidden="true" />
+                              <span>需要输入</span>
+                            </span>
+                          )}
                         </button>
                         <div className="row-actions">
                           <button
@@ -2826,9 +2902,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                         const roomJobs = (tree.running || []).filter(j => roomIds.has(j.room))
                         const roomJustDone = [...roomIds].flatMap(id => justDoneRooms[id] || [])
                         const roomDoneAgents = [...new Set([...roomIds].flatMap(id => unreadDoneRooms[id] || []).concat(roomJustDone))]
+                        const roomInput = [...roomIds].map(id => needsInputByRoom.get(id)).find(Boolean)
                         const isEditing = editingRoom === r.id
                         return (
-                          <div key={r.id} className={'navrow roomrow ' + (r.id === parentId ? 'active' : '') + (isEditing ? ' editing' : '')}>
+                          <div key={r.id} className={'navrow roomrow ' + (r.id === parentId ? 'active' : '') + (isEditing ? ' editing' : '') + (roomInput ? ' needs-input' : '')}>
                             {isEditing ? (
                               <div className="rename-box">
                                 <span className="rename-ico" aria-hidden="true">
@@ -2903,6 +2980,12 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                                         <span className="room-age">{formatCompactTimeAgo(r.last_time, stallNow)}</span>
                                       ) : null}
                                     </span>
+                                    {roomInput && (
+                                      <span className="room-input-badge" title={`${roomInput.agent} 正在等待：${roomInput.title || '需要你的输入'}`}>
+                                        <MessageCircleQuestion size={11} aria-hidden="true" />
+                                        <span>需要用户输入</span>
+                                      </span>
+                                    )}
                                     {r.subdir ? (
                                       <span className="room-subdir-line">
                                         <Folder size={10} />
@@ -3011,11 +3094,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         />
 
         {parentRoom && <DiscussionTabs tabs={tabs} selected={room} agents={enabledPool}
-          hiddenUnread={(tree?.rooms || []).filter(r => r.parent_room === parentId && r.dm_agent && closedTabs.includes(r.id) && r.id !== room && unreadDoneRooms[r.id]?.length).map(r => r.dm_agent!)}
+          hiddenUnread={(tree?.rooms || []).filter(r => r.parent_room === parentId && r.dm_agent && closedTabs.includes(r.id) && r.id !== room && (unreadDoneRooms[r.id]?.length || needsInputByRoom.has(r.id))).map(r => r.dm_agent!)}
           picker={dmPicker} onPicker={open => { if (!open) pendingQuote.current = ''; setDmPicker(open) }}
           onSelect={setRoom} onOpen={a => void openDirect(a)}
           onClose={id => { setClosedTabs(prev => [...prev.filter(t => t !== id), id]); if (room === id) setRoom(parentId) }}
-          status={id => tree?.running?.some(j => j.room === id) ? '执行中' : unreadDoneRooms[id]?.length ? '有新回复' : justDoneRooms[id]?.length ? '已完成' : ''}
+          status={id => needsInputByRoom.has(id) ? '需要输入' : tree?.running?.some(j => j.room === id) ? '执行中' : unreadDoneRooms[id]?.length ? '有新回复' : justDoneRooms[id]?.length ? '已完成' : ''}
         />}
         {directAgent && <div className="direct-background">
           <span>已带入共识 · {contextMode === 'isolated' ? 0 : activeBoardItems.length} 条</span>
@@ -3867,12 +3950,15 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       <UpdateModal
         open={updateModalOpen}
         info={appUpdate}
+        phase={updatePhase}
+        progress={updateProgress}
+        error={updateError}
+        canAutoUpdate={updateSupported}
         onClose={() => setUpdateModalOpen(false)}
         onSkip={handleSkipUpdateVersion}
-        onDownload={url => {
-          setUpdateModalOpen(false)
-          if (url) void api.openExternal(url)
-        }}
+        onDownload={() => void handleStartAppUpdate()}
+        onInstall={() => void handleInstallAppUpdate()}
+        onManualDownload={handleManualAppUpdate}
         onOpenRelease={url => {
           if (url) void api.openExternal(url)
         }}

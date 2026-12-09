@@ -557,6 +557,66 @@ aside nav {
   white-space: nowrap;
 }
 
+.navrow.roomrow.needs-input {
+  background: color-mix(in srgb, #d97706 7%, transparent);
+}
+
+.navrow.roomrow.needs-input:hover {
+  background: color-mix(in srgb, #d97706 12%, transparent);
+}
+
+.room-input-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.1);
+  border: 1px solid rgba(217, 119, 6, 0.18);
+  white-space: nowrap;
+}
+
+.room-input-badge svg {
+  flex: none;
+  opacity: 0.92;
+}
+
+.room-input-badge span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.room-input-badge.project {
+  margin-left: 2px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 600;
+  align-self: center;
+}
+
+[data-theme="dark"] .navrow.roomrow.needs-input,
+.dark .navrow.roomrow.needs-input {
+  background: rgba(251, 191, 36, 0.08);
+}
+
+[data-theme="dark"] .navrow.roomrow.needs-input:hover,
+.dark .navrow.roomrow.needs-input:hover {
+  background: rgba(251, 191, 36, 0.13);
+}
+
+[data-theme="dark"] .room-input-badge,
+.dark .room-input-badge {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.22);
+}
+
 .room-dots {
   display: inline-flex;
   align-items: center;
@@ -9720,6 +9780,65 @@ main {
   color: var(--text-secondary);
 }
 
+.update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.update-progress-bar {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 0.18s ease;
+}
+
+.update-progress-fill.indeterminate {
+  width: 38% !important;
+  animation: update-indeterminate 1.15s ease-in-out infinite;
+}
+
+@keyframes update-indeterminate {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(290%); }
+}
+
+.update-progress-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.update-progress-line.ready {
+  justify-content: flex-start;
+  color: var(--success);
+  font-weight: 540;
+}
+
+.update-error {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--danger);
+}
+
 .update-meta-row {
   display: flex;
   align-items: center;
@@ -9767,9 +9886,14 @@ main {
   border-radius: 6px;
 }
 
-.update-skip-btn:hover {
+.update-skip-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.update-skip-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .update-actions-right {

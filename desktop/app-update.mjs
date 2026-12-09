@@ -87,7 +87,8 @@ export async function checkAppUpdate({
       releaseUrl: `https://github.com/${repo}/releases`,
       downloadUrl: '',
       assetName: '',
-      assetSize: 0
+      assetSize: 0,
+      assetDigest: ''
     }
   }
   const latest = String(data.tag_name || data.name || '').trim().replace(/^v/i, '')
@@ -103,6 +104,7 @@ export async function checkAppUpdate({
     releaseUrl,
     downloadUrl: asset?.browser_download_url || releaseUrl,
     assetName: asset?.name || '',
-    assetSize: Number(asset?.size) || 0
+    assetSize: Number(asset?.size) || 0,
+    assetDigest: String(asset?.digest || '')
   }
 }

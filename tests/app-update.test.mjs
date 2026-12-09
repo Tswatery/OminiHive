@@ -12,7 +12,7 @@ test('compareVersions handles semver prefixes and prereleases', () => {
 
 test('pickPlatformAsset selects matching archive for macOS and Windows', () => {
   const assets = [
-    { name: 'OminiHive-v0.3.8-darwin-arm64.zip', browser_download_url: 'https://example.com/mac.zip', size: 130000000 },
+    { name: 'OminiHive-v0.3.8-darwin-arm64.zip', browser_download_url: 'https://example.com/mac.zip', size: 130000000, digest: 'sha256:abc' },
     { name: 'OminiHive-v0.3.8-win32-x64.zip', browser_download_url: 'https://example.com/win.zip', size: 150000000 }
   ]
   assert.equal(pickPlatformAsset(assets, 'darwin', 'arm64')?.name, 'OminiHive-v0.3.8-darwin-arm64.zip')
@@ -39,7 +39,7 @@ test('checkAppUpdate detects newer GitHub release and resolves platform download
       published_at: '2026-12-04T02:00:00Z',
       html_url: 'https://github.com/Tswatery/OminiHive/releases/tag/v0.3.8',
       assets: [
-        { name: 'OminiHive-v0.3.8-darwin-arm64.zip', browser_download_url: 'https://github.com/dl/mac.zip', size: 131000000 }
+        { name: 'OminiHive-v0.3.8-darwin-arm64.zip', browser_download_url: 'https://github.com/dl/mac.zip', size: 131000000, digest: 'sha256:deadbeef' }
       ]
     })
   })
@@ -52,6 +52,7 @@ test('checkAppUpdate detects newer GitHub release and resolves platform download
   assert.equal(info.hasUpdate, true)
   assert.equal(info.latestVersion, '0.3.8')
   assert.equal(info.downloadUrl, 'https://github.com/dl/mac.zip')
+  assert.equal(info.assetDigest, 'sha256:deadbeef')
   assert.equal(info.notes, '### 本次更新\n- 新增应用更新检测')
 
   const same = await checkAppUpdate({
