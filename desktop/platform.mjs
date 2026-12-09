@@ -42,18 +42,38 @@ export function joinPathEnv(dirs = [], platform = process.platform) {
   return [...new Set(dirs.filter(Boolean))].join(delim)
 }
 
-export function buildSearchDirs(platform = process.platform, env = process.env) {
+/** Extract custom `prefix=...` from a user's `.npmrc` (common on Windows when set to `node_global`). */
+export function readNpmrcPrefix(npmrcPath = path.join(homedir(), '.npmrc')) {
+  try {
+    const raw = readFileSync(npmrcPath, 'utf8')
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue
+      const m = trimmed.match(/^prefix\s*=\s*(.+)$/i)
+      if (m) {
+        const val = m[1].trim().replace(/^["']|["']$/g, '').trim()
+        if (val) return val
+      }
+    }
+  } catch {}
+  return ''
+}
+
+export function buildSearchDirs(platform = process.platform, env = process.env, npmrcPath = path.join(homedir(), '.npmrc')) {
   const h = homedir()
   const pathRaw = env.PATH || env.Path || ''
   const delim = platform === 'win32' ? ';' : ':'
   const fromEnv = pathRaw.split(delim).map(s => s.trim()).filter(p => p && path.isAbsolute(p))
+  const npmPrefix = readNpmrcPrefix(npmrcPath)
 
   if (platform === 'win32') {
     const appData = env.APPDATA || path.join(h, 'AppData', 'Roaming')
     const localAppData = env.LOCALAPPDATA || path.join(h, 'AppData', 'Local')
+    const extraPrefix = npmPrefix && (path.win32.isAbsolute(npmPrefix) || path.isAbsolute(npmPrefix)) ? [npmPrefix] : []
     return [
       ...new Set([
         path.join(appData, 'npm'),
+        ...extraPrefix,
         path.join(h, '.local', 'bin'),
         path.join(localAppData, 'Programs', 'claude'),
         path.join(localAppData, 'Microsoft', 'WinGet', 'Links'),
@@ -70,9 +90,11 @@ export function buildSearchDirs(platform = process.platform, env = process.env) 
     ]
   }
 
+  const extraUnixPrefix = npmPrefix && path.isAbsolute(npmPrefix) ? [path.join(npmPrefix, 'bin')] : []
   return [
     ...new Set([
       path.join(h, '.local/bin'),
+      ...extraUnixPrefix,
       path.join(h, '.kimi-code/bin'),
       path.join(h, '.minimax-code/bin'),
       path.join(h, '.opencode/bin'),

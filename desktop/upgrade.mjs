@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { access, mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
@@ -9,21 +9,56 @@ import {
 } from './platform.mjs'
 
 export const privateDir = path.join(userAppDataDir(), 'cli')
-// npm may inherit a global cache/prefix under Program Files (unwritable for a normal user).
-// Force all installs into OminiHive's own user-writable cache.
+// npm may inherit a global cache/prefix/logs-dir under Program Files (unwritable for a normal user)
+// via ~/.npmrc, global npmrc, or uppercase Windows env vars like NPM_CONFIG_CACHE.
+// Isolate all npm child processes into OminiHive's own user-writable cache and logs directory.
 export const managedNpmCache = path.join(userAppDataDir(), 'npm-cache')
+export const managedNpmLogs = path.join(managedNpmCache, '_logs')
 
-/** All npm child processes use OminiHive's own cache, never a Program Files npmrc cache. */
-export function npmInstallEnv(baseEnv = {}, extraEnv = {}, cacheDir = managedNpmCache) {
-  return {
-    ...baseEnv,
-    ...(extraEnv || {}),
+const CONFLICTING_NPM_ENV_RE = /^npm_config_(?:cache|logs[_-]dir|prefix|global|userconfig|globalconfig|init[_-]module)$/i
+const SAFE_NPMRC_KEY_RE = /^(?:proxy|https-proxy|noproxy|no-proxy|strict-ssl|cafile|ca|fetch-retry-[a-z-]+|fetch-timeout)$/i
+
+/** Keep only safe network/proxy settings from a user's .npmrc so Program Files cache/prefix never leak in. */
+export function buildIsolatedNpmrcContent(raw = '') {
+  const kept = []
+  for (const line of String(raw || '').split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(';')) continue
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const key = trimmed.slice(0, eq).trim()
+    if (SAFE_NPMRC_KEY_RE.test(key)) kept.push(trimmed)
+  }
+  return kept.length ? kept.join('\n') + '\n' : ''
+}
+
+/** All npm child processes use OminiHive's own cache/logs/prefix, never a Program Files npmrc. */
+export function npmInstallEnv(baseEnv = {}, extraEnv = {}, cacheOrOpts = managedNpmCache) {
+  const opts = typeof cacheOrOpts === 'string'
+    ? { cacheDir: cacheOrOpts }
+    : (cacheOrOpts || {})
+  const cacheDir = opts.cacheDir || managedNpmCache
+  const logsDir = opts.logsDir || path.join(cacheDir, '_logs')
+  const merged = { ...baseEnv, ...(extraEnv || {}) }
+  // Windows env blocks are case-insensitive; remove any NPM_CONFIG_* uppercase variants first.
+  for (const key of Object.keys(merged)) {
+    if (CONFLICTING_NPM_ENV_RE.test(key)) delete merged[key]
+  }
+  const env = {
+    ...merged,
     npm_config_cache: cacheDir,
+    npm_config_logs_dir: logsDir,
     npm_config_global: 'false',
     npm_config_color: 'false',
     npm_config_progress: 'false',
-    npm_config_update_notifier: 'false'
+    npm_config_update_notifier: 'false',
+    npm_config_audit: 'false',
+    npm_config_fund: 'false'
   }
+  if (opts.prefix) env.npm_config_prefix = opts.prefix
+  if (opts.userconfig) env.npm_config_userconfig = opts.userconfig
+  if (opts.globalconfig) env.npm_config_globalconfig = opts.globalconfig
+  return env
 }
 const binSuffix = IS_WIN ? '.cmd' : ''
 export const managedCodex = path.join(privateDir, 'codex' + binSuffix)
@@ -207,17 +242,37 @@ function runInstallProcess(file, args, options, onProgress, stage) {
 async function installNpmPackage(agent, target, options, onProgress) {
   const spec = NPM_SPECS[agent]
   const runner = await resolveNpmInvocation(options.env.PATH)
-  const npmEnv = npmInstallEnv(options.env, runner.env)
-  const runOptions = { ...options, env: npmEnv }
   await mkdir(privateDir, { recursive: true, mode: 0o700 })
   await mkdir(managedNpmCache, { recursive: true, mode: 0o700 })
+  await mkdir(managedNpmLogs, { recursive: true, mode: 0o700 })
   const stage = await mkdtemp(path.join(privateDir, agent.toLowerCase() + '-install-'))
   try {
+    // Isolate npm from broken ~/.npmrc or D:\Program Files\nodejs\etc\npmrc while preserving proxy rules.
+    const isolatedNpmrc = path.join(stage, '.ominihive-npmrc')
+    let userNpmrcRaw = ''
+    try { userNpmrcRaw = await readFile(path.join(homedir(), '.npmrc'), 'utf8') } catch {}
+    await writeFile(isolatedNpmrc, buildIsolatedNpmrcContent(userNpmrcRaw), 'utf8')
+    await writeFile(path.join(stage, 'package.json'), '{"private":true}\n', 'utf8')
+
+    const npmEnv = npmInstallEnv(options.env, runner.env, {
+      cacheDir: managedNpmCache,
+      logsDir: managedNpmLogs,
+      prefix: stage,
+      userconfig: isolatedNpmrc,
+      globalconfig: isolatedNpmrc
+    })
+    const runOptions = { ...options, env: npmEnv }
     const pkgRef = target ? `${spec.pkg}@${target}` : `${spec.pkg}@latest`
     const stageLabel = `正在通过 npm 安装 ${spec.pkg}…`
     onProgress?.({ stage: stageLabel, line: '', percent: null })
     await runInstallProcess(runner.cmd, [
-      ...runner.args, 'install', '--prefix', stage, '--cache', managedNpmCache, '--global=false',
+      ...runner.args, 'install',
+      '--prefix', stage,
+      '--cache', managedNpmCache,
+      '--logs-dir', managedNpmLogs,
+      '--userconfig', isolatedNpmrc,
+      '--globalconfig', isolatedNpmrc,
+      '--global=false',
       '--no-save', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', pkgRef
     ], { ...runOptions, cwd: stage }, onProgress, stageLabel)
     onProgress?.({ stage: '正在配置可执行文件链接…', line: '', percent: 90 })

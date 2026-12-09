@@ -39,9 +39,9 @@ export const installHints = {
   Grok: '本机 Grok Build CLI',
   Hermes: '安装时运行官方安装脚本',
   Pi: '通过 npm 安装',
-  MiniMax: '安装时运行官方安装脚本，失败时改用 npm',
+  MiniMax: IS_WIN ? '通过 npm (@minimax-ai/code / mcode) 安装' : '安装时运行官方安装脚本，失败时改用 npm',
   DeepSeek: '通过 npm (@deepseek-ai/dsh) 安装',
-  OhMyPi: '安装时运行官方安装脚本，失败时改用 npm',
+  OhMyPi: IS_WIN ? '通过 npm (@oh-my-pi/pi-coding-agent / omp) 安装' : '安装时运行 omp 官方安装脚本，失败时改用 npm',
   WorkBuddy: '自动复用本机 WorkBuddy.app 内置 CLI 或独立 codebuddy CLI'
 }
 

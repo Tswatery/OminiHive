@@ -3,7 +3,11 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { decodeWindowsProcessChunk, managedNpmCache, npmInstallEnv, resolveNpmInvocation } from '../desktop/upgrade.mjs'
+import {
+  buildIsolatedNpmrcContent, decodeWindowsProcessChunk, managedNpmCache, managedNpmLogs,
+  npmInstallEnv, resolveNpmInvocation
+} from '../desktop/upgrade.mjs'
+import { buildSearchDirs, readNpmrcPrefix } from '../desktop/platform.mjs'
 
 test('Windows GBK console output is decoded instead of shown as mojibake', () => {
   // "'D:\Program' 不是内部或外部命令，也不是可运行的程序或批处理文件。" in GBK.
@@ -67,17 +71,71 @@ test('Windows npm install prefers node.exe and npm-cli.js over the npm.cmd shim'
   }
 })
 
-test('npm installs override a Program Files cache with OminiHive user data', () => {
+test('npm installs strip uppercase NPM_CONFIG_* vars and isolate cache, logs-dir, prefix and npmrc', () => {
   const env = npmInstallEnv(
-    { PATH: 'D:\\Program Files\\nodejs', ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
-    { ELECTRON_RUN_AS_NODE: '1' }
+    {
+      PATH: 'D:\\Program Files\\nodejs',
+      ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+      NPM_CONFIG_CACHE: 'D:\\Program Files\\nodejs\\node_cache',
+      NPM_CONFIG_LOGS_DIR: 'D:\\Program Files\\nodejs\\node_cache\\_logs',
+      NPM_CONFIG_PREFIX: 'D:\\Program Files\\nodejs\\node_global',
+      NPM_CONFIG_GLOBAL: 'true',
+      NPM_CONFIG_USERCONFIG: 'C:\\Users\\demo\\.npmrc',
+      NPM_CONFIG_GLOBALCONFIG: 'D:\\Program Files\\nodejs\\etc\\npmrc'
+    },
+    { ELECTRON_RUN_AS_NODE: '1' },
+    {
+      cacheDir: managedNpmCache,
+      logsDir: managedNpmLogs,
+      prefix: 'C:\\Users\\demo\\AppData\\Roaming\\OminiHive\\cli\\stage',
+      userconfig: 'C:\\Users\\demo\\AppData\\Roaming\\OminiHive\\cli\\stage\\.ominihive-npmrc',
+      globalconfig: 'C:\\Users\\demo\\AppData\\Roaming\\OminiHive\\cli\\stage\\.ominihive-npmrc'
+    }
   )
+  assert.equal(env.NPM_CONFIG_CACHE, undefined)
+  assert.equal(env.NPM_CONFIG_LOGS_DIR, undefined)
+  assert.equal(env.NPM_CONFIG_PREFIX, undefined)
+  assert.equal(env.NPM_CONFIG_GLOBAL, undefined)
+  assert.equal(env.NPM_CONFIG_USERCONFIG, undefined)
+  assert.equal(env.NPM_CONFIG_GLOBALCONFIG, undefined)
   assert.equal(env.npm_config_cache, managedNpmCache)
+  assert.equal(env.npm_config_logs_dir, managedNpmLogs)
   assert.ok(env.npm_config_cache.endsWith('npm-cache'))
+  assert.ok(env.npm_config_logs_dir.endsWith('_logs'))
+  assert.equal(env.npm_config_prefix, 'C:\\Users\\demo\\AppData\\Roaming\\OminiHive\\cli\\stage')
+  assert.equal(env.npm_config_userconfig, 'C:\\Users\\demo\\AppData\\Roaming\\OminiHive\\cli\\stage\\.ominihive-npmrc')
+  assert.equal(env.npm_config_globalconfig, 'C:\\Users\\demo\\AppData\\Roaming\\OminiHive\\cli\\stage\\.ominihive-npmrc')
   assert.equal(env.PATH, 'D:\\Program Files\\nodejs')
   assert.equal(env.ComSpec, 'C:\\Windows\\System32\\cmd.exe')
   assert.equal(env.ELECTRON_RUN_AS_NODE, '1')
   assert.equal(env.npm_config_global, 'false')
   assert.equal(env.npm_config_color, 'false')
   assert.equal(env.npm_config_progress, 'false')
+})
+
+test('isolated npmrc drops Program Files cache/prefix/logs-dir while keeping proxy settings', () => {
+  const filtered = buildIsolatedNpmrcContent([
+    '# user npmrc',
+    'prefix=D:\\Program Files\\nodejs\\node_global',
+    'cache=D:\\Program Files\\nodejs\\node_cache',
+    'logs-dir=D:\\Program Files\\nodejs\\node_cache\\_logs',
+    'global=true',
+    'proxy=http://127.0.0.1:7897',
+    'https-proxy=http://127.0.0.1:7897',
+    'strict-ssl=false'
+  ].join('\r\n'))
+  assert.equal(filtered, 'proxy=http://127.0.0.1:7897\nhttps-proxy=http://127.0.0.1:7897\nstrict-ssl=false\n')
+})
+
+test('Windows search dirs include custom npmrc prefix so globally installed CLIs like omp are discovered', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'omini-npmrc-prefix-'))
+  try {
+    const npmrc = path.join(dir, '.npmrc')
+    writeFileSync(npmrc, 'cache=D:\\Program Files\\nodejs\\node_cache\r\nprefix="D:\\Program Files\\nodejs\\node_global"\r\n')
+    assert.equal(readNpmrcPrefix(npmrc), 'D:\\Program Files\\nodejs\\node_global')
+    const dirs = buildSearchDirs('win32', { APPDATA: 'C:\\Users\\demo\\AppData\\Roaming', PATH: '' }, npmrc)
+    assert.ok(dirs.includes('D:\\Program Files\\nodejs\\node_global'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
