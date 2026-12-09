@@ -46,7 +46,6 @@ Name "OminiHive ${version}"
 OutFile "${outFile}"
 InstallDir "${installDir}"
 RequestExecutionLevel user
-SetShellVarContext current
 SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 BrandingText "OminiHive"
@@ -71,6 +70,7 @@ VIAddVersionKey "LegalCopyright" ""
 
 Section "OminiHive" SEC_MAIN
   SectionIn RO
+  SetShellVarContext current
   nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq ${appExe}" /NH | find /I "${appExe}"'
   Pop $0
   Pop $1
@@ -99,6 +99,7 @@ Section "OminiHive" SEC_MAIN
 SectionEnd
 
 Section "Uninstall"
+  SetShellVarContext current
   Delete "$INSTDIR\\Uninstall.exe"
   RMDir /r "$INSTDIR"
   Delete "$SMPROGRAMS\\OminiHive\\OminiHive.lnk"
