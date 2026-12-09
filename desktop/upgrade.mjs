@@ -19,6 +19,7 @@ export function npmInstallEnv(baseEnv = {}, extraEnv = {}, cacheDir = managedNpm
     ...baseEnv,
     ...(extraEnv || {}),
     npm_config_cache: cacheDir,
+    npm_config_global: 'false',
     npm_config_color: 'false',
     npm_config_progress: 'false',
     npm_config_update_notifier: 'false'
@@ -216,7 +217,7 @@ async function installNpmPackage(agent, target, options, onProgress) {
     const stageLabel = `正在通过 npm 安装 ${spec.pkg}…`
     onProgress?.({ stage: stageLabel, line: '', percent: null })
     await runInstallProcess(runner.cmd, [
-      ...runner.args, 'install', '--prefix', stage, '--cache', managedNpmCache,
+      ...runner.args, 'install', '--prefix', stage, '--cache', managedNpmCache, '--global=false',
       '--no-save', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', pkgRef
     ], { ...runOptions, cwd: stage }, onProgress, stageLabel)
     onProgress?.({ stage: '正在配置可执行文件链接…', line: '', percent: 90 })
