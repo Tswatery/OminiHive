@@ -11,6 +11,7 @@ import {
   candidateExecutablePaths,
   extractNodeScriptFromCmdShim,
   resolveSpawnSpec,
+  execFileResolved,
   spawnChildOptions
 } from '../desktop/platform.mjs'
 import { parseWindowsSystemProxy, parseDarwinSystemProxy } from '../desktop/antigravity-env.mjs'
@@ -97,13 +98,46 @@ test('extractNodeScriptFromCmdShim and resolveSpawnSpec bypass cmd.exe for npm .
     writeFileSync(plainBat, '@echo off\r\nmy-native-tool.exe %*\r\n')
     const batSpec = resolveSpawnSpec(plainBat, ['-p', 'hello & world'], { ComSpec: 'C:\\Windows\\System32\\cmd.exe' }, 'win32')
     assert.equal(batSpec.cmd, 'C:\\Windows\\System32\\cmd.exe')
-    assert.deepEqual(batSpec.args, ['/d', '/s', '/c', plainBat, '-p', 'hello & world'])
+    assert.deepEqual(batSpec.args, ['/d', '/s', '/c', `chcp 65001>nul & ${plainBat} -p "hello & world"`])
+    assert.equal(batSpec.windowsVerbatimArguments, true)
 
     // spawnChildOptions hides console windows and disables detached process groups on win32
     assert.deepEqual(spawnChildOptions({ stdio: 'pipe' }, 'win32'), { stdio: 'pipe', detached: false, windowsHide: true })
     assert.deepEqual(spawnChildOptions({ stdio: 'pipe' }, 'darwin'), { stdio: 'pipe', detached: true })
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Windows .cmd fallback quotes a Program Files path instead of splitting at the space', () => {
+  const spec = resolveSpawnSpec(
+    'D:\\Program Files\\nodejs\\npm.cmd',
+    ['install', '--prefix', 'D:\\Program Files\\OminiHive\\cli\\gemini-install-abc'],
+    { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    'win32'
+  )
+  assert.equal(spec.cmd, 'C:\\Windows\\System32\\cmd.exe')
+  assert.equal(spec.windowsVerbatimArguments, true)
+  assert.equal(spec.args[0], '/d')
+  assert.equal(spec.args[1], '/s')
+  assert.equal(spec.args[2], '/c')
+  assert.equal(
+    spec.args[3],
+    'chcp 65001>nul & "D:\\Program Files\\nodejs\\npm.cmd" install --prefix "D:\\Program Files\\OminiHive\\cli\\gemini-install-abc"'
+  )
+})
+
+test('Windows .cmd in a Program Files path actually executes after the quote fix', { skip: process.platform !== 'win32' }, async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'omini-cmd-space-'))
+  try {
+    const dir = path.join(root, 'Program Files', 'nodejs')
+    mkdirSync(dir, { recursive: true })
+    const bat = path.join(dir, 'echo-args.cmd')
+    writeFileSync(bat, '@echo off\r\necho %1\r\n')
+    const { stdout } = await execFileResolved(bat, ['hello world'], { timeout: 8000 })
+    assert.equal(String(stdout).trim(), 'hello world')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
 

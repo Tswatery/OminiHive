@@ -4,7 +4,7 @@ import { constants } from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import {
-  IS_WIN, candidateExecutablePaths, resolveSpawnSpec,
+  IS_WIN, candidateExecutablePaths, resolveSpawnSpec, extractNodeScriptFromCmdShim,
   joinPathEnv, userAppDataDir
 } from './platform.mjs'
 
@@ -32,12 +32,12 @@ const NPM_SPECS = {
   OhMyPi: { pkg: '@oh-my-pi/pi-coding-agent', bin: 'omp', dest: managedOhMyPi }
 }
 
-async function findNpm(envPath) {
-  const dirs = String(envPath || '').split(path.delimiter).filter(Boolean)
+async function findNpm(envPath, platform = process.platform) {
+  const dirs = String(envPath || '').split(platform === 'win32' ? ';' : ':').filter(Boolean)
   for (const dir of dirs) {
-    for (const file of candidateExecutablePaths(dir, 'npm')) {
+    for (const file of candidateExecutablePaths(dir, 'npm', platform)) {
       try {
-        await access(file, IS_WIN ? constants.R_OK : constants.X_OK)
+        await access(file, platform === 'win32' ? constants.R_OK : constants.X_OK)
         return file
       } catch {}
     }
@@ -45,7 +45,66 @@ async function findNpm(envPath) {
   throw Error('安装或更新需要本机的 npm，请先安装 Node.js。')
 }
 
+async function findNodeExe(envPath, platform = process.platform) {
+  for (const dir of String(envPath || '').split(platform === 'win32' ? ';' : ':')) {
+    for (const file of candidateExecutablePaths(dir, 'node', platform)) {
+      try { await access(file, platform === 'win32' ? constants.R_OK : constants.X_OK); return file } catch {}
+    }
+  }
+  return ''
+}
+
+async function findNpmCliJs(npmPath, envPath, platform = process.platform) {
+  const base = path.dirname(npmPath)
+  const candidates = [
+    path.join(base, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.join(base, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    path.join(base, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  ]
+  for (const dir of String(envPath || '').split(platform === 'win32' ? ';' : ':')) {
+    candidates.push(path.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'))
+  }
+  for (const file of candidates) {
+    try { await access(file, constants.R_OK); return file } catch {}
+  }
+  return ''
+}
+
+/**
+ * Prefer the Node runtime + npm-cli.js directly on Windows. `npm.cmd` is only a shim, and
+ * going through cmd.exe is exactly where paths like `D:\\Program Files\\nodejs` break apart.
+ */
+export async function resolveNpmInvocation(envPath, platform = process.platform) {
+  const npm = await findNpm(envPath, platform)
+  if (platform !== 'win32' || !/\.(?:cmd|bat)$/i.test(npm)) return { cmd: npm, args: [] }
+  let js = ''
+  try {
+    const fromShim = extractNodeScriptFromCmdShim(npm)
+    if (fromShim) {
+      await access(fromShim, constants.R_OK)
+      js = fromShim
+    }
+  } catch {}
+  if (!js) js = await findNpmCliJs(npm, envPath, platform)
+  if (!js) return { cmd: npm, args: [] }
+  const localNode = path.join(path.dirname(npm), 'node.exe')
+  try {
+    await access(localNode, constants.R_OK)
+    return { cmd: localNode, args: [js] }
+  } catch {}
+  const pathNode = await findNodeExe(envPath, platform)
+  if (pathNode) return { cmd: pathNode, args: [js] }
+  return { cmd: process.execPath, args: [js], env: { ELECTRON_RUN_AS_NODE: '1' } }
+}
+
 const ANSI_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g
+
+/** Windows console programs (cmd/PowerShell) may write GBK while npm/node writes UTF-8. */
+export function decodeWindowsProcessChunk(buffer, platform = process.platform) {
+  const text = buffer.toString('utf8')
+  if (platform !== 'win32' || !text.includes('\uFFFD')) return text
+  try { return new TextDecoder('gbk').decode(buffer) } catch { return text }
+}
 
 function parseProgressLine(rawLine) {
   const clean = String(rawLine || '').replace(ANSI_RE, '').replace(/\s+/g, ' ').trim()
@@ -62,31 +121,43 @@ function parseProgressLine(rawLine) {
 function runInstallProcess(file, args, options, onProgress, stage) {
   return new Promise((resolve, reject) => {
     const spec = resolveSpawnSpec(file, args, options.env || process.env)
-    const child = spawn(spec.cmd, spec.args, {
+    const childOpts = {
       cwd: options.cwd,
       env: spec.env,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe']
-    })
-    let stdout = ''
-    let stderr = ''
+    }
+    if (spec.windowsVerbatimArguments) childOpts.windowsVerbatimArguments = true
+    const child = spawn(spec.cmd, spec.args, childOpts)
+    let stdoutBuf = Buffer.alloc(0)
+    let stderrBuf = Buffer.alloc(0)
     let settled = false
     let lastEmit = 0
     const maxTail = 64 * 1024
     const timeoutMs = options.timeout || 300000
+    const output = () => ({
+      stdout: decodeWindowsProcessChunk(stdoutBuf),
+      stderr: decodeWindowsProcessChunk(stderrBuf)
+    })
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
       try { child.kill('SIGTERM') } catch {}
-      reject(Object.assign(Error('安装超时，请检查网络连接后重试'), { stdout, stderr }))
+      reject(Object.assign(Error('安装超时，请检查网络连接后重试'), output()))
     }, timeoutMs)
 
+    const appendTail = (prev, buf) => {
+      const next = Buffer.concat([prev, buf])
+      return next.length > maxTail ? next.subarray(next.length - maxTail) : next
+    }
     const pushChunk = (buf, isErr) => {
-      const text = buf.toString('utf8')
-      if (isErr) stderr = (stderr + text).slice(-maxTail)
-      else stdout = (stdout + text).slice(-maxTail)
+      // Keep raw bytes so a multi-byte GBK/UTF-8 character split across chunks can still
+      // be decoded correctly when the command fails.
+      if (isErr) stderrBuf = appendTail(stderrBuf, buf)
+      else stdoutBuf = appendTail(stdoutBuf, buf)
       if (!onProgress) return
       const now = Date.now()
+      const text = decodeWindowsProcessChunk(isErr ? stderrBuf : stdoutBuf)
       const parts = text.split(/[\r\n]+/)
       let latest = null
       for (let i = parts.length - 1; i >= 0; i--) {
@@ -105,28 +176,29 @@ function runInstallProcess(file, args, options, onProgress, stage) {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      reject(Object.assign(err, { stdout, stderr }))
+      reject(Object.assign(err, output()))
     })
     child.on('close', code => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      if (code === 0) resolve({ stdout, stderr })
-      else reject(Object.assign(Error(`退出码 ${code}`), { code, stdout, stderr }))
+      if (code === 0) resolve(output())
+      else reject(Object.assign(Error(`退出码 ${code}`), { code, ...output() }))
     })
   })
 }
 
 async function installNpmPackage(agent, target, options, onProgress) {
   const spec = NPM_SPECS[agent]
-  const npm = await findNpm(options.env.PATH)
+  const runner = await resolveNpmInvocation(options.env.PATH)
+  const runOptions = runner.env ? { ...options, env: { ...options.env, ...runner.env } } : options
   await mkdir(privateDir, { recursive: true, mode: 0o700 })
   const stage = await mkdtemp(path.join(privateDir, agent.toLowerCase() + '-install-'))
   try {
     const pkgRef = target ? `${spec.pkg}@${target}` : `${spec.pkg}@latest`
     const stageLabel = `正在通过 npm 安装 ${spec.pkg}…`
     onProgress?.({ stage: stageLabel, line: '', percent: null })
-    await runInstallProcess(npm, ['install', '--prefix', stage, '--no-save', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', pkgRef], { ...options, cwd: stage }, onProgress, stageLabel)
+    await runInstallProcess(runner.cmd, [...runner.args, 'install', '--prefix', stage, '--no-save', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', pkgRef], { ...runOptions, cwd: stage }, onProgress, stageLabel)
     onProgress?.({ stage: '正在配置可执行文件链接…', line: '', percent: 90 })
     if (IS_WIN) {
       // On Windows, file symlinks require Developer Mode / elevation; write a clean .cmd shim pointing to the installed bin.

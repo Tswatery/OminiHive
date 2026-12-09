@@ -168,6 +168,22 @@ function resolveDeepSeekDesktopLauncher(cmdFilePath) {
   }
 }
 
+/** Quote one token for a `cmd.exe /c` command line (paths with spaces are the common case). */
+export function quoteWindowsCmdArgument(value) {
+  const text = String(value ?? '')
+  if (!text) return '""'
+  if (!/[ \t"&<>|^()]/.test(text)) return text
+  return '"' + text.replace(/"/g, '""') + '"'
+}
+
+/**
+ * Build the command string for `cmd.exe /c`. The caller must spawn with
+ * `windowsVerbatimArguments: true` so Node does not re-quote the whole string.
+ */
+export function buildWindowsCmdCommand(exe, args = []) {
+  return [exe, ...args].map(quoteWindowsCmdArgument).join(' ')
+}
+
 /**
  * Resolve `(exe, args, env)` into a safe cross-platform spawn/execFile invocation without `shell: true` injection risks.
  */
@@ -192,9 +208,17 @@ export function resolveSpawnSpec(exe, args = [], env = process.env, platform = p
       nextEnv.ELECTRON_RUN_AS_NODE = '1'
       return { cmd: process.execPath, args: [nodeEntry, ...args], env: nextEnv }
     }
-    // Non-Node batch wrapper: run through cmd.exe with /d /s /c and quoted tokens
+    // Non-Node batch wrapper: run through cmd.exe with /d /s /c and an explicitly quoted
+    // command string. Passing the .cmd path as a separate spawn argument breaks on
+    // "D:\\Program Files\\nodejs\\npm.cmd" because cmd only sees "D:\\Program".
+    // chcp 65001 keeps cmd's own diagnostics UTF-8 instead of GBK mojibake.
     const comspec = nextEnv.ComSpec || nextEnv.COMSPEC || 'cmd.exe'
-    return { cmd: comspec, args: ['/d', '/s', '/c', cleanExe, ...args], env: nextEnv }
+    return {
+      cmd: comspec,
+      args: ['/d', '/s', '/c', 'chcp 65001>nul & ' + buildWindowsCmdCommand(cleanExe, args)],
+      env: nextEnv,
+      windowsVerbatimArguments: true
+    }
   }
 
   return { cmd: cleanExe, args: [...args], env: nextEnv }
@@ -210,12 +234,14 @@ export function spawnChildOptions(extra = {}, platform = process.platform) {
 export function spawnResolved(exe, args = [], options = {}, platform = process.platform) {
   const spec = resolveSpawnSpec(exe, args, options.env || process.env, platform)
   const opts = { ...options, env: spec.env, ...(platform === 'win32' ? { windowsHide: true } : {}) }
+  if (spec.windowsVerbatimArguments) opts.windowsVerbatimArguments = true
   return spawn(spec.cmd, spec.args, opts)
 }
 
 export function execFileResolved(exe, args = [], options = {}, platform = process.platform) {
   const spec = resolveSpawnSpec(exe, args, options.env || process.env, platform)
   const opts = { ...options, env: spec.env, ...(platform === 'win32' ? { windowsHide: true } : {}) }
+  if (spec.windowsVerbatimArguments) opts.windowsVerbatimArguments = true
   return execFileAsync(spec.cmd, spec.args, opts)
 }
 
