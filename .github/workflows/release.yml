@@ -128,6 +128,6 @@ jobs:
           name: OminiHive v${{ needs.build-macos.outputs.version }}
           body_path: release-notes.md
           files: |
-            dist-assets/*.zip
-            dist-assets/*.exe
+            dist-assets/**/*.zip
+            dist-assets/**/*.exe
           generate_release_notes: true
