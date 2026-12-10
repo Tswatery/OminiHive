@@ -57,6 +57,12 @@ function ContextDetail({ usage, agent }: { usage: ContextUsage; agent: string })
         <span>会话文件</span>
         <b>{formatBytes(usage.sessionBytes)}</b>
       </div>
+      {(usage.compactionCount ?? 0) > 0 && (
+        <div className="ctx-tip-row">
+          <span>上下文压缩</span>
+          <b>{usage.compactionCount} 次</b>
+        </div>
+      )}
       {usage.images && usage.images.count > 0 && (
         <>
           <div className="ctx-tip-row">
@@ -130,6 +136,9 @@ export function ContextChip({
         >
           {session?.fresh ? <Sparkles size={13} /> : <ContextRing pct={usage?.percentage ?? null} />}
           {label && <span className="ctx-chip-pct">{label}</span>}
+          {!session?.fresh && !compact && (usage?.compactionCount ?? 0) > 0 && (
+            <span className="ctx-chip-compact">压缩 {usage!.compactionCount}</span>
+          )}
           {!session?.fresh && !compact && usage?.sessionBytes != null && (
             <span className="ctx-chip-size">{formatBytes(usage.sessionBytes)}</span>
           )}
@@ -175,6 +184,7 @@ export function ContextInline({ usage, agent }: { usage?: ContextUsage; agent: s
   if (usage.usedTokens != null) {
     parts.push('上下文 ' + (usage.percentage != null ? usage.percentage.toFixed(usage.percentage < 10 ? 1 : 0) + '%' : formatTokens(usage.usedTokens)))
   }
+  if ((usage.compactionCount ?? 0) > 0) parts.push(`压缩 ${usage.compactionCount} 次`)
   if (usage.sessionBytes != null) parts.push('会话 ' + formatBytes(usage.sessionBytes))
   if (usage.images && usage.images.contextCount > 0) parts.push('图片 ' + usage.images.contextCount)
   return (

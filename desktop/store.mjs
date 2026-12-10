@@ -1464,7 +1464,7 @@ export class Store {
         try {
           const step = JSON.parse(logVal.slice(8))
           const title = String(step?.title || '')
-          const isMeta = META_PREFIXES.some(p => title.startsWith(p))
+          const isMeta = step?.kind === 'plan' || META_PREFIXES.some(p => title.startsWith(p))
           if (step && !isMeta) {
             const stepId = typeof step.id === 'string' ? step.id : ''
             const isNewStep = !stepId || !track.seenStepIds.has(stepId)

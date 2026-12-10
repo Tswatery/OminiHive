@@ -1696,22 +1696,6 @@ main {
   font-size: 1.1em;
 }
 
-.markdown .inline-path {
-  cursor: pointer;
-  color: var(--link);
-  text-decoration: underline;
-  text-decoration-color: var(--link-underline);
-  text-underline-offset: 2.5px;
-  text-decoration-thickness: 1px;
-  transition: color 0.12s ease, text-decoration-color 0.12s ease, background-color 0.12s ease;
-}
-
-.markdown .inline-path:hover {
-  color: var(--link-hover);
-  text-decoration-color: var(--link-hover);
-  background: var(--link-bg-hover);
-}
-
 .markdown a,
 .md-link {
   color: var(--link);
@@ -5904,6 +5888,14 @@ main {
 .ctx-chip.warn .ctx-chip-pct { color: #d97706; }
 .ctx-chip.critical .ctx-chip-pct { color: var(--danger); }
 .ctx-chip-size { color: var(--text-muted); font-size: 11px; }
+.ctx-chip-compact {
+  color: var(--text-secondary);
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-soft);
+  line-height: 16px;
+}
 .ctx-chip.live .ctx-ring { animation: ctx-breathe 1.6s ease-in-out infinite; }
 @keyframes ctx-breathe { 50% { opacity: 0.55; } }
 
@@ -6316,7 +6308,8 @@ progress.quota-mini-progress::-moz-progress-bar {
 .toolbar-left > .tool-chip-sub, .tool-chip-sub { flex: none; }
 .ctx-chip { padding: 0 9px 0 7px; }
 @container (max-width: 640px) {
-  .ctx-chip-size { display: none; }
+  .ctx-chip-size,
+  .ctx-chip-compact { display: none; }
 }
 
 /* Model chip shrinks cleanly: secondary session byte size yields first so model name stays readable. */
@@ -10392,6 +10385,101 @@ main {
   margin-top: 8px;
 }
 
+.plan-checklist-card {
+  margin: 10px 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-soft, var(--bg-elevated));
+  overflow: hidden;
+}
+
+.plan-checklist-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.plan-checklist-head:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.plan-checklist-ico {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.plan-checklist-count {
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.plan-checklist-caret {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.plan-checklist-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 10px 8px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.plan-checklist-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.plan-step-ico {
+  flex: none;
+  margin-top: 2px;
+}
+
+.plan-step-ico.is-done { color: var(--success, #16a34a); }
+.plan-step-ico.is-progress { color: var(--accent); }
+.plan-step-ico.is-pending { color: var(--text-muted); opacity: 0.7; }
+.plan-step-ico.is-failed { color: var(--danger); }
+.plan-step-ico.is-skipped { color: var(--text-muted); opacity: 0.65; }
+
+.plan-checklist-item.is-done .plan-checklist-text {
+  color: var(--text-muted);
+}
+
+.plan-checklist-item.is-progress .plan-checklist-text {
+  color: var(--text-primary);
+  font-weight: 560;
+}
+
+.plan-checklist-item.is-failed .plan-checklist-text {
+  color: var(--danger);
+}
+
+.plan-checklist-item.is-skipped .plan-checklist-text {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
 .msg-bg-tasks-trigger {
   display: inline-flex;
   align-items: center;
@@ -10703,4 +10791,8 @@ main {
 .direct-recipient { gap: 6px; font-size: 12px; }
 .dm-avatar { padding: 0; cursor: pointer; }
 .discussion-unread-count { min-width: 1.4em; border-radius: 1em; background: var(--accent-9); color: var(--accent-contrast); font-size: 10px; text-align: center; }
-.discussion-picker small { margin-inline-start: auto; color: var(--accent-11); }
+.discussion-closed-count { min-width: 1.4em; border-radius: 1em; background: var(--gray-4); color: var(--gray-11); font-size: 10px; text-align: center; }
+.discussion-picker-label { padding: 4px 7px 2px; font-size: 11px; color: var(--gray-10); font-weight: 500; }
+.discussion-picker-sep { height: 1px; margin: 4px 2px; background: var(--gray-5); }
+.discussion-picker small { margin-inline-start: auto; padding-left: 12px; color: var(--accent-11); }
+.discussion-picker small.muted { color: var(--gray-10); }

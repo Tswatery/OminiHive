@@ -17,7 +17,7 @@ import { createCatalog } from './catalog.mjs'
 import { readSharedChat } from './shared-chat.mjs'
 import { Store, routeTargets } from './store.mjs'
 import { execute, availability, respondAgentInteraction, killAllAgentProcesses, syncCodexProject, setCodexThreadName } from './agents.mjs'
-import { respondDesktopInteraction, focusDesktopApp, cancelDesktopBackground, ensureDesktopProject, readDesktopTitle, setDesktopTitle, readDesktopContext, readDesktopBackgroundTasks } from './antigravity-desktop.mjs'
+import { respondDesktopInteraction, focusDesktopApp, cancelDesktopBackground, ensureDesktopProject, readDesktopTitle, setDesktopTitle, readDesktopContext, readDesktopActiveCascades, attachDesktopWatcher } from './antigravity-desktop.mjs'
 import { initClients, inventory, updates, upgrade, isUpgrading, binary, dirs } from './clients.mjs'
 import { ccSwitchSummary } from './ccswitch.mjs'
 import { listFiles, listSubdirs, previewFile, listAgentSkills, resolveLocalFilePath, getGitStatus, getFileDiff, opensAsProgram } from './workspace.mjs'
@@ -48,6 +48,153 @@ const stoppedMsgIds = new Set()
 const bgCancels = new Map()
 // Waiting interactions surfaced in the sidebar even when the room is hidden.
 const pendingInputs = createPendingInputTracker()
+// Most recent explicit access mode used per room:agent (used only within this session; defaults to 'workspace').
+const lastRoomAccess = new Map()
+const attachingCascades = new Set()
+
+function createDesktopEventSink({
+  room,
+  family,
+  agent,
+  access,
+  msgId,
+  sessionKey = agent,
+  getCascadeId,
+  setCascadeId,
+  job = null,
+  onCompleted = null
+}) {
+  const key = room + ':' + agent
+  return (type, value) => {
+    if (stoppedMsgIds.has(msgId)) return
+    // Native progress (thinking/streaming/tool-args deltas) updates liveness and the last
+    // confirmed phase, but is deliberately not rendered as a log line or step.
+    if (type === 'progress') {
+      const ts = Date.now()
+      const progress = normalizeRunProgress(value, ts)
+      if (progress) {
+        const bg = bgRunning.get(key)
+        const prev = job?.progress || (bg && bg.msgId === msgId ? bg.progress : null)
+        const progressChanged = !prev
+          || prev.phase !== progress.phase
+          || prev.label !== progress.label
+          || prev.detail !== progress.detail
+          || Boolean(prev.alert) !== Boolean(progress.alert)
+        if (job) {
+          job.lastActivityAt = ts
+          job.progress = progress
+        }
+        if (bg && bg.msgId === msgId) {
+          bg.lastActivityAt = ts
+          bg.progress = progress
+        }
+        const lastPush = job ? (job.lastProgressPushAt || 0) : (bg?.lastProgressPushAt || 0)
+        if (progressChanged || ts - lastPush >= 2000) {
+          if (job) job.lastProgressPushAt = ts
+          if (bg && bg.msgId === msgId) bg.lastProgressPushAt = ts
+          changed({ tree: true })
+        }
+      }
+      return
+    }
+    if (type !== 'context' && type !== 'title') {
+      const ts = Date.now()
+      if (job) job.lastActivityAt = ts
+      const bg = bgRunning.get(key)
+      if (bg && bg.msgId === msgId) bg.lastActivityAt = ts
+    }
+    if (type === 'title') {
+      const clean = String(value || '').trim()
+      const st = store.roomTitleState(room)
+      if (clean && st && !st.title_locked && !st.title_auto && store.autoTitleRoom(room, clean, 1)) {
+        changed({ tree: true })
+        void writeBackTitle(room, clean, { skipAgents: [agent] }).catch(() => {})
+      }
+      return
+    }
+    if (type === 'session' && agent === 'Antigravity' && setCascadeId) {
+      setCascadeId(String(value || ''))
+    }
+    if (type === 'context') {
+      contextUsage.update(room, agent, value && typeof value === 'object' ? value : {})
+      changed({ contextRoom: room })
+      return
+    }
+    if (type === 'bgTasks') {
+      const list = Array.isArray(value) ? value : []
+      if (list.length > 0) roomBgTasks.set(room, list)
+      else roomBgTasks.delete(room)
+      lastBgTasksSig = JSON.stringify([...roomBgTasks.entries()].sort((a, b) => a[0].localeCompare(b[0])))
+      changed({ tree: true })
+      return
+    }
+    if (type === 'status') {
+      const isLive = value === '执行中'
+      contextUsage.setLive(room, agent, isLive)
+      if (isLive) {
+        watchLiveSizes()
+        const nowBg = Date.now()
+        const prevBg = bgRunning.get(key)
+        bgRunning.set(key, {
+          room,
+          family,
+          access,
+          agent,
+          msgId,
+          cascadeId: getCascadeId(),
+          startedAt: prevBg?.startedAt || job?.startedAt || nowBg,
+          lastActivityAt: nowBg,
+          progress: prevBg?.progress || job?.progress
+        })
+        store.setStatus(msgId, '执行中')
+      } else {
+        if (bgRunning.get(key)?.msgId === msgId) bgRunning.delete(key)
+        store.finish(msgId, String(value || '完成'))
+        // Background desktop turns finish after run() returned; name the room once they do.
+        void autoNameRoom(room)
+        onCompleted?.()
+      }
+      changed()
+      return
+    }
+    if (type === 'log' && pendingInputs.track(room, { id: msgId, agent }, value)) changed({ tree: true })
+    store.record(msgId, room, type === 'session' ? sessionKey : agent, type, value)
+    changed(type === 'session' ? { tree: true, messageRoom: room } : { messageRoom: room })
+  }
+}
+
+async function attachLiveAntigravityRoom(roomId, cascadeId) {
+  if (!store || !roomId || !cascadeId) return false
+  const agent = 'Antigravity'
+  const key = roomId + ':' + agent
+  if (jobs.has(key) || bgRunning.has(key) || bgCancels.has(key) || attachingCascades.has(key)) return false
+  const targetMsg =
+    store.get("SELECT id, status FROM messages WHERE room=? AND author=? AND session=? ORDER BY time DESC, rowid DESC LIMIT 1", roomId, agent, cascadeId) ||
+    store.get("SELECT id, status FROM messages WHERE room=? AND author=? AND status!='已停止' ORDER BY time DESC, rowid DESC LIMIT 1", roomId, agent)
+  if (!targetMsg || stoppedMsgIds.has(targetMsg.id) || targetMsg.status === '已停止') return false
+  const family = store.get('SELECT parent_room FROM rooms WHERE id=?', roomId)?.parent_room || roomId
+  const access = lastRoomAccess.get(key) || 'workspace'
+  attachingCascades.add(key)
+  try {
+    const onFollowup = createDesktopEventSink({
+      room: roomId,
+      family,
+      agent,
+      access,
+      msgId: targetMsg.id,
+      getCascadeId: () => cascadeId,
+      onCompleted: () => {
+        setTimeout(() => { void syncRoom(roomId, { force: true }) }, 1800)
+        setTimeout(() => { void syncRoom(roomId, { force: true }) }, 6000)
+      }
+    })
+    return await attachDesktopWatcher({ cascadeId, onFollowup, accessMode: access })
+  } catch {
+    return false
+  } finally {
+    attachingCascades.delete(key)
+  }
+}
 
 function stopBackground(key) {
   const bg = bgRunning.get(key)
@@ -138,8 +285,10 @@ async function refreshAntigravityBgTasks() {
       cascadeToRooms.get(id).push(r.room)
       if (r.room === activeRoomId || roomBgTasks.has(r.room)) priorityIds.push(id)
     }
-    const byCascade = await readDesktopBackgroundTasks([...cascadeToRooms.keys()], { priorityIds }).catch(() => null)
-    if (!byCascade) return
+    const res = await readDesktopActiveCascades([...cascadeToRooms.keys()], { priorityIds }).catch(() => null)
+    if (!res) return
+    const byCascade = res.tasksByCascade || {}
+    const activeCascades = res.activeCascades || []
     const next = new Map()
     for (const [cid, tasks] of Object.entries(byCascade)) {
       if (!Array.isArray(tasks) || !tasks.length) continue
@@ -153,6 +302,11 @@ async function refreshAntigravityBgTasks() {
       roomBgTasks.clear()
       for (const [k, v] of next) roomBgTasks.set(k, v)
       changed({ tree: true })
+    }
+    for (const cid of new Set([...activeCascades, ...Object.keys(byCascade)])) {
+      for (const rid of (cascadeToRooms.get(cid) || [])) {
+        void attachLiveAntigravityRoom(rid, cid).catch(() => {})
+      }
     }
   } catch {} finally {
     bgTasksInflight = false
@@ -482,9 +636,21 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
     const pv = prefs ? (prefs[item.agent]?.provider || '') : ''
     const fast = item.agent === 'Codex' && Boolean(prefs?.[item.agent]?.fast)
     const access = job.access
+    lastRoomAccess.set(key, access)
     const canWrite = access !== 'read-only'
     contextUsage.setLive(room, item.agent, true)
     watchLiveSizes()
+    const sink = createDesktopEventSink({
+      room,
+      family,
+      agent: item.agent,
+      access,
+      msgId: item.id,
+      sessionKey: item.sessionKey,
+      getCascadeId: () => cascadeId,
+      setCascadeId: id => { cascadeId = id },
+      job
+    })
     try {
       await execute({
         ...item,
@@ -496,84 +662,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
         write: canWrite,
         access,
         signal: controller.signal,
-        emit(type, value) {
-          if (stoppedMsgIds.has(item.id)) return
-          // Native progress (thinking/streaming/tool-args deltas) updates liveness and the last
-          // confirmed phase, but is deliberately not rendered as a log line or step.
-          if (type === 'progress') {
-            const ts = Date.now()
-            const progress = normalizeRunProgress(value, ts)
-            if (progress) {
-              const prev = job.progress
-              const progressChanged = !prev
-                || prev.phase !== progress.phase
-                || prev.label !== progress.label
-                || prev.detail !== progress.detail
-                || Boolean(prev.alert) !== Boolean(progress.alert)
-              job.lastActivityAt = ts
-              job.progress = progress
-              const bg = bgRunning.get(key)
-              if (bg && bg.msgId === item.id) {
-                bg.lastActivityAt = ts
-                bg.progress = progress
-              }
-              if (progressChanged || ts - (job.lastProgressPushAt || 0) >= 2000) {
-                job.lastProgressPushAt = ts
-                changed({ tree: true })
-              }
-            }
-            return
-          }
-          if (type !== 'context' && type !== 'title') {
-            const ts = Date.now()
-            job.lastActivityAt = ts
-            const bg = bgRunning.get(key)
-            if (bg && bg.msgId === item.id) bg.lastActivityAt = ts
-          }
-          if (type === 'title') {
-            const clean = String(value || '').trim()
-            const st = store.roomTitleState(room)
-            if (clean && st && !st.title_locked && !st.title_auto && store.autoTitleRoom(room, clean, 1)) {
-              changed({ tree: true })
-              void writeBackTitle(room, clean, { skipAgents: [item.agent] }).catch(() => {})
-            }
-            return
-          }
-          if (type === 'session' && item.agent === 'Antigravity') cascadeId = String(value || '')
-          if (type === 'context') {
-            contextUsage.update(room, item.agent, value && typeof value === 'object' ? value : {})
-            changed({ contextRoom: room })
-            return
-          }
-          if (type === 'bgTasks') {
-            const list = Array.isArray(value) ? value : []
-            if (list.length > 0) roomBgTasks.set(room, list)
-            else roomBgTasks.delete(room)
-            lastBgTasksSig = JSON.stringify([...roomBgTasks.entries()].sort((a, b) => a[0].localeCompare(b[0])))
-            changed({ tree: true })
-            return
-          }
-          if (type === 'status') {
-            contextUsage.setLive(room, item.agent, value === '执行中')
-            if (value === '执行中') watchLiveSizes()
-            if (value === '执行中') {
-              const nowBg = Date.now()
-              const prevBg = bgRunning.get(key)
-              bgRunning.set(key, { room, family, access, agent: item.agent, msgId: item.id, cascadeId, startedAt: prevBg?.startedAt || job.startedAt || nowBg, lastActivityAt: nowBg, progress: job.progress })
-              store.setStatus(item.id, '执行中')
-            } else {
-              if (bgRunning.get(key)?.msgId === item.id) bgRunning.delete(key)
-              store.finish(item.id, String(value || '完成'))
-              // Background desktop turns finish after run() returned; name the room once they do.
-              void autoNameRoom(room)
-            }
-            changed()
-            return
-          }
-          if (type === 'log' && pendingInputs.track(room, item, value)) changed({ tree: true })
-          store.record(item.id, room, type === 'session' ? item.sessionKey : item.agent, type, value)
-          changed(type === 'session' ? { tree: true, messageRoom: room } : { messageRoom: room })
-        }
+        emit: sink
       })
       if (bgRunning.get(key)?.msgId !== item.id && !stoppedMsgIds.has(item.id)) {
         store.finish(item.id, '完成')

@@ -8,7 +8,8 @@ import {
   parseEffortsFromHelp
 } from '../desktop/reasoning.mjs'
 import { createStepAdapter } from '../desktop/step-tracker.mjs'
-import { buildDeepSeekArgs, formatClaudeSystemStep } from '../desktop/agents.mjs'
+import { buildDeepSeekArgs, formatClaudeSystemStep, gravityModels } from '../desktop/agents.mjs'
+import { pickDesktopModel } from '../desktop/antigravity-desktop.mjs'
 
 test('all registered agents receive unified reasoning effort levels', () => {
   for (const agent of Object.keys(names)) {
@@ -19,6 +20,65 @@ test('all registered agents receive unified reasoning effort levels', () => {
       assert.ok(EFFORT_LEVELS.includes(e), `${agent} effort ${e} must be valid`)
     }
   }
+})
+
+test('Antigravity Orchestrator models inherit reasoning efforts and attach Hydrogen planExecuteConfig', () => {
+  const parsed = gravityModels([
+    'gemini-4-neon-low\tGemini 4 Neon (Low)',
+    'gemini-4-neon-medium\tGemini 4 Neon (Medium)',
+    'gemini-4-neon-high\tGemini 4 Neon (High)',
+    'gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)',
+    'gemini-4-carbon-low\tGemini 4 Carbon (Low)',
+    'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)',
+    'gemini-4-carbon-high\tGemini 4 Carbon (High)',
+    'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)',
+    'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)',
+    'gemini-pro-orchestrator-neon\tOrchestrator (Neon)',
+    'gemini-pro-orchestrator\tOrchestrator (Carbon)',
+    'gemini-pro-orchestrator-argon\tOrchestrator (Argon)',
+    'claude-opus-5-5-low\tClaude Opus 5.5 (Low)',
+    'claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)',
+    'claude-opus-5-5-high\tClaude Opus 5.5 (High)'
+  ].join('\n'))
+
+  // Legacy static orchestrators (including removed Argon) are replaced by Plan-Execute orchestrators.
+  assert.equal(parsed.some(m => m.id === 'gemini-pro-orchestrator-argon'), false)
+  assert.equal(parsed.some(m => m.id === 'gemini-pro-orchestrator-neon'), false)
+
+  const normalized = normalizeModelEfforts('Antigravity', parsed)
+  const orchNeon = normalized.find(m => m.id === 'orchestrator:gemini-4-neon')
+  const orchCarbon = normalized.find(m => m.id === 'orchestrator:gemini-4-carbon')
+  const orchOpus = normalized.find(m => m.id === 'orchestrator:claude-opus-5-5')
+  assert.equal(orchNeon?.label, 'Orchestrator (Gemini 4 Neon)')
+  assert.deepEqual(orchNeon?.efforts, ['low', 'medium', 'high', 'xhigh'])
+  assert.deepEqual(orchCarbon?.efforts, ['low', 'medium', 'high'])
+  assert.deepEqual(orchOpus?.efforts, ['low', 'medium', 'high'])
+
+  const configs = [
+    { modelId: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M534' } },
+    { modelId: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M533' } },
+    { modelId: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M535' } },
+    { modelId: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M525' } },
+    { modelId: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High)', modelOrAlias: { model: 'MODEL_PLACEHOLDER_M402' } }
+  ]
+  const pickedNeon = pickDesktopModel(configs, { model: 'MODEL_PLACEHOLDER_M533' }, 'orchestrator:gemini-4-neon', 'medium')
+  assert.equal(pickedNeon.modelId, 'gemini-4-neon-medium')
+  assert.deepEqual(pickedNeon.modelOrAlias, { model: 'MODEL_PLACEHOLDER_M533' })
+  assert.deepEqual(pickedNeon.planExecuteConfig, { executionModel: 'MODEL_PLACEHOLDER_M525' })
+
+  const pickedOpus = pickDesktopModel(configs, { model: 'MODEL_PLACEHOLDER_M533' }, 'orchestrator:claude-opus-5-5', 'high')
+  assert.equal(pickedOpus.modelId, 'claude-opus-5-5-high')
+  assert.deepEqual(pickedOpus.planExecuteConfig, { executionModel: 'MODEL_PLACEHOLDER_M525' })
+
+  // Legacy cached Orchestrator ID maps cleanly to the new Plan-Execute orchestrator with effort.
+  const pickedLegacy = pickDesktopModel(configs, { model: 'MODEL_PLACEHOLDER_M533' }, 'gemini-pro-orchestrator-neon', 'xhigh')
+  assert.equal(pickedLegacy.modelId, 'gemini-4-neon-xhigh')
+  assert.deepEqual(pickedLegacy.planExecuteConfig, { executionModel: 'MODEL_PLACEHOLDER_M525' })
+
+  assert.throws(
+    () => pickDesktopModel(configs, { model: 'MODEL_PLACEHOLDER_M533' }, 'orchestrator:gemini-4-neon', 'ultra'),
+    /没有所选模型或思考强度/
+  )
 })
 
 test('applyReasoningEffort injects native flags and respects -- separator', () => {
@@ -332,4 +392,21 @@ test('strict harness model parsers expose configured models and return empty whe
   // CC Switch extracts models across heterogeneous providers without empty IDs
   assert.deepEqual(extractProviderModels('Hermes', { models: { 'doubao-seed-evolving': {} } })[0].id, 'doubao-seed-evolving')
   assert.deepEqual(extractProviderModels('Gemini', { env: { GEMINI_MODEL: 'gemini-4-argon-medium' } })[0].id, 'gemini-4-argon-medium')
+})
+
+test('parseStepsWithMeta extracts latest plan checklist without mixing it into ordinary tool steps', async () => {
+  const { parseStepsWithMeta } = await import('../src/steps.ts')
+  const line = o => '::step::' + JSON.stringify(o)
+  const log = [
+    line({ id: 'ag-1', kind: 'tool', title: 'run_command · npm test', status: 'done' }),
+    line({ id: 'ag-plan-steps', kind: 'plan', title: '执行计划', status: 'running', planSteps: [{ title: '第一步', status: 'in_progress' }, { title: '第二步', status: 'pending' }] }),
+    line({ id: 'ag-plan-steps', kind: 'plan', title: '5 steps', status: 'done', planSteps: [{ title: '第一步', status: 'done' }, { title: '第二步', status: 'done' }] })
+  ].join('\n')
+  const parsed = parseStepsWithMeta(log, true)
+  assert.deepEqual(parsed.steps.map(s => s.id), ['ag-1'])
+  assert.equal(parsed.planTitle, '5 steps')
+  assert.deepEqual(parsed.planSteps, [
+    { title: '第一步', status: 'done' },
+    { title: '第二步', status: 'done' }
+  ])
 })

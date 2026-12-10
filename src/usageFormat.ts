@@ -10,6 +10,8 @@ export type ContextUsage = {
   measuredAt: number | null
   /** Claude only: base64 images stored in the transcript, and those still in context since the last compaction */
   images?: { count: number; bytes: number; contextCount: number; contextBytes: number } | null
+  /** Number of context compactions performed in this native session (Codex / Claude / Antigravity). */
+  compactionCount?: number
   /** the agent is running in this room right now */
   live: boolean
 }

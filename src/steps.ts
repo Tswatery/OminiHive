@@ -36,9 +36,14 @@ export type StepVisualKind =
   | 'net'
   | 'tool'
 
+export type PlanStepItem = {
+  title: string
+  status: 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed'
+}
+
 export type StepBlock = {
   id: string
-  kind: 'tool' | 'cmd' | 'thought' | 'file' | 'info'
+  kind: 'tool' | 'cmd' | 'thought' | 'file' | 'info' | 'plan'
   title: string
   /** 'stopped' is UI-only: a step that never finished because the message was stopped/interrupted. */
   status: 'running' | 'waiting' | 'done' | 'error' | 'stopped'
@@ -50,6 +55,8 @@ export type StepBlock = {
   imagePath?: string
   /** Optional semantic visual icon hint (e.g. 'browser' for ::browser-complete or CUA steps). */
   visualKind?: StepVisualKind
+  /** Checklist items emitted by Antigravity update_steps. */
+  planSteps?: PlanStepItem[]
 }
 
 export type TimelineSegment =
@@ -61,6 +68,10 @@ export type ParsedStepsResult = {
   metaTags: string[]
   /** Detail of the "上下文" meta step (which messages were carried this turn), if any. */
   contextDetail: string
+  /** Latest structured execution plan checklist, if update_steps ran. */
+  planSteps: PlanStepItem[]
+  /** Optional title accompanying the latest plan checklist. */
+  planTitle: string
 }
 
 export function formatDuration(ms: number): string {
@@ -132,7 +143,7 @@ function upgradeLegacyToolStep(step: StepBlock): StepBlock {
 export type StepEndState = 'done' | 'error' | 'stopped'
 
 export function parseStepsWithMeta(log: string, messageEnded: boolean, endState: StepEndState = 'done'): ParsedStepsResult {
-  if (!log) return { steps: [], metaTags: [], contextDetail: '' }
+  if (!log) return { steps: [], metaTags: [], contextDetail: '', planSteps: [], planTitle: '' }
   const map = new Map<string, StepBlock>()
   const order: string[] = []
   let rawIdx = 0
@@ -146,7 +157,8 @@ export function parseStepsWithMeta(log: string, messageEnded: boolean, endState:
         detail: step.detail ?? existing.detail,
         interaction: step.interaction !== undefined ? step.interaction : (step.status === 'waiting' ? existing.interaction : null),
         offset: existing.offset ?? step.offset,
-        imagePath: step.imagePath ?? existing.imagePath
+        imagePath: step.imagePath ?? existing.imagePath,
+        planSteps: step.planSteps ?? existing.planSteps
       })
     } else {
       map.set(step.id, step)
@@ -169,7 +181,8 @@ export function parseStepsWithMeta(log: string, messageEnded: boolean, endState:
             detail: parsed.detail,
             interaction: parsed.interaction,
             offset: typeof parsed.offset === 'number' ? parsed.offset : undefined,
-            imagePath: typeof parsed.imagePath === 'string' && parsed.imagePath.trim() ? parsed.imagePath.trim() : undefined
+            imagePath: typeof parsed.imagePath === 'string' && parsed.imagePath.trim() ? parsed.imagePath.trim() : undefined,
+            planSteps: Array.isArray(parsed.planSteps) ? parsed.planSteps : undefined
           })
           continue
         }
@@ -206,12 +219,20 @@ export function parseStepsWithMeta(log: string, messageEnded: boolean, endState:
   const steps: StepBlock[] = []
   let contextDetail = ''
   let contextTag = ''
+  let planSteps: PlanStepItem[] = []
+  let planTitle = ''
 
   for (const id of order) {
     const raw = upgradeLegacyToolStep(map.get(id)!)
     const item: StepBlock = (messageEnded && (raw.status === 'running' || raw.status === 'waiting'))
       ? { ...raw, status: endState, interaction: null }
       : raw
+
+    if (item.kind === 'plan' && item.planSteps?.length) {
+      planSteps = item.planSteps
+      planTitle = item.title || '执行计划'
+      continue
+    }
 
     if (isMetaStep(item)) {
       const tag = formatMetaTag(item.title)
@@ -229,7 +250,7 @@ export function parseStepsWithMeta(log: string, messageEnded: boolean, endState:
 
   // model / effort first, the (longer) context summary last so truncation eats it, not the model
   if (contextTag) metaTags.push(contextTag)
-  return { steps, metaTags, contextDetail }
+  return { steps, metaTags, contextDetail, planSteps, planTitle }
 }
 
 /**

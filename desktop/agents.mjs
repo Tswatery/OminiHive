@@ -161,6 +161,8 @@ export function respondAgentInteraction(req){
   if(!entry)return false
   return entry.respond(req?.payload||{})
 }
+const ORCHESTRATOR_BASES = ['gemini-4-neon', 'gemini-4-carbon', 'claude-opus-5-5']
+
 export function gravityModels(text){
   const families=new Map()
   for(const line of text.trim().split(/\r?\n/)){
@@ -172,7 +174,30 @@ export function gravityModels(text){
     else entry.native=native
     families.set(id,entry)
   }
-  return [...families.values()]
+  const hasHydrogen = families.has('gemini-4-hydrogen')
+  const orchestratorItems = hasHydrogen
+    ? ORCHESTRATOR_BASES.map(baseId => families.get(baseId)).filter(base => base?.efforts?.length).map(base => ({
+      id: 'orchestrator:' + base.id,
+      label: 'Orchestrator (' + base.label + ')',
+      efforts: [...base.efforts],
+      variants: { ...base.variants },
+      orchestratorBase: base.id
+    }))
+    : []
+  const list = []
+  let insertedOrch = false
+  for (const entry of families.values()) {
+    // Antigravity 2.0 replaced legacy static orchestrator entries (including removed Argon)
+    // with Plan-Execute orchestrators that inherit full reasoning efforts from their base model.
+    if (orchestratorItems.length && /^gemini-pro-orchestrator(?:-|$)/.test(entry.id)) continue
+    list.push(entry.efforts.length ? entry : { ...entry, fixedEffort: true })
+    if (orchestratorItems.length && !insertedOrch && entry.id === 'gemini-4-hydrogen') {
+      list.push(...orchestratorItems)
+      insertedOrch = true
+    }
+  }
+  if (orchestratorItems.length && !insertedOrch) list.push(...orchestratorItems)
+  return list
 }
 
 export function parseKimiModels({ tomlTexts = [], providerJson = '' } = {}) {
@@ -1217,6 +1242,9 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
       emit('progress',{phase:'streaming',label:'网络连接已恢复'})
       emitStep({id:'codex-net-retry',kind:'info',title:'网络连接已恢复',status:'done'})
     }
+    if(codex && e.method==='thread/compacted' && !isSubThread){
+      emit('context',{compacted:true})
+    }
     if(codex && e.method==='thread/tokenUsage/updated' && !isSubThread){
       const usage=readCodexTokenUsage(p)
       if(usage)emit('context',usage)
@@ -1437,7 +1465,8 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
         const models=state.models?.availableModels||[]
         const families=gravityModels(models.map(m=>m.modelId+'\t'+m.name).join('\n'))
         const current=state.models?.currentModelId
-        const family=families.find(m=>model?m.id===model:(m.native===current||Object.values(m.variants).includes(current)))
+        const normalizedModel = model?.startsWith('orchestrator:') ? model.slice('orchestrator:'.length) : model
+        const family=families.find(m=>normalizedModel?(m.id===normalizedModel||m.id===model):(m.native===current||Object.values(m.variants).includes(current)))
         if(!family)throw Error('请重新选择 Antigravity 模型')
         if(effort&&!family.variants[effort])throw Error('当前模型不支持此强度')
         const native=effort?family.variants[effort]:family.native||(Object.values(family.variants).includes(current)?current:family.variants.medium||Object.values(family.variants)[0])

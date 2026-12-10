@@ -19,11 +19,90 @@ const activeDesktopRpcs = new Map()
 let watcherTimer = null
 
 function parseToolArgs(step) {
-  const rawArgs = step.metadata?.toolCall?.argumentsJson
+  const rawArgs = step?.metadata?.toolCall?.argumentsJson
   if (typeof rawArgs === 'string' && rawArgs.trim()) {
     try { return JSON.parse(rawArgs) } catch {}
   }
+  const gArgs = step?.generic?.args
+  if (gArgs && typeof gArgs === 'object') return gArgs
+  if (typeof gArgs === 'string' && gArgs.trim()) {
+    try { return JSON.parse(gArgs) } catch {}
+  }
   return null
+}
+
+function stepRenderTitle(step) {
+  const info = step?.generic?.result?.stepRenderInfo
+  if (!info || typeof info !== 'object') return ''
+  if (typeof info.title === 'string' && info.title.trim()) return info.title.trim()
+  const parts = []
+  if (typeof info.titlePrefix === 'string' && info.titlePrefix.trim()) parts.push(info.titlePrefix.trim())
+  if (Array.isArray(info.titleParts)) {
+    for (const p of info.titleParts) {
+      if (typeof p?.text === 'string' && p.text.trim()) parts.push(p.text.trim())
+    }
+  }
+  return parts.join(' ').trim()
+}
+
+const VALID_PLAN_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'failed'])
+const PLAN_MARK_TO_STATUS = {
+  x: 'done',
+  X: 'done',
+  '>': 'in_progress',
+  '~': 'in_progress',
+  '!': 'failed',
+  '-': 'skipped',
+  ' ': 'pending'
+}
+
+export function parseAgPlanSteps(step) {
+  if (step?.metadata?.toolCall?.name !== 'update_steps') return null
+  const parsedArgs = parseToolArgs(step)
+  const renderInfo = step?.generic?.result?.stepRenderInfo
+  let steps = []
+  if (Array.isArray(parsedArgs?.steps)) {
+    steps = parsedArgs.steps
+      .filter(item => item && typeof item.title === 'string' && item.title.trim())
+      .map(item => ({
+        title: item.title.trim(),
+        status: VALID_PLAN_STATUSES.has(item.status) ? item.status : 'pending'
+      }))
+  }
+  if (!steps.length && typeof renderInfo?.markdown === 'string') {
+    for (const line of renderInfo.markdown.split(/\r?\n/)) {
+      const m = line.match(/^\s*-\s*\[([xX>~! -])\]\s+(.+)$/)
+      if (!m) continue
+      const title = m[2].trim()
+      if (title) steps.push({ title, status: PLAN_MARK_TO_STATUS[m[1]] || 'pending' })
+    }
+  }
+  if (!steps.length) return null
+  const title = typeof renderInfo?.title === 'string' && renderInfo.title.trim() ? renderInfo.title.trim() : '执行计划'
+  return { title, steps }
+}
+
+function emitAgSpecialStep(step, emit) {
+  const plan = parseAgPlanSteps(step)
+  if (plan) {
+    const allDone = plan.steps.every(s => s.status === 'done' || s.status === 'skipped')
+    emit('log', '::step::' + JSON.stringify({
+      id: 'ag-plan-steps',
+      kind: 'plan',
+      title: plan.title,
+      status: allDone ? 'done' : 'running',
+      planSteps: plan.steps
+    }))
+    const active = plan.steps.find(s => s.status === 'in_progress')
+    if (active) emit('progress', { phase: 'tool', label: active.title })
+    return true
+  }
+  if (step?.metadata?.toolCall?.name === 'update_focus') {
+    const focus = stepRenderTitle(step) || parseToolArgs(step)?.focus || ''
+    if (focus) emit('progress', { phase: 'tool', label: String(focus).trim() })
+    return false
+  }
+  return false
 }
 
 function cleanPathLike(raw) {
@@ -39,11 +118,16 @@ function buildAgToolStep(step, idx, status) {
   const name = step.metadata?.toolCall?.name || step.type?.replace('CORTEX_STEP_TYPE_', '').toLowerCase()
   if (!name) return null
   const parsedArgs = parseToolArgs(step)
+  const renderTitle = stepRenderTitle(step)
   const hintRaw =
+    step.taskDetails?.title ||
+    parsedArgs?.toolSummary ||
+    renderTitle ||
+    step.taskDetails?.description ||
     step.runCommand?.commandLine ||
     step.viewFile?.absolutePathUri ||
     step.grepSearch?.query ||
-    parsedArgs?.CommandLine || parsedArgs?.command || parsedArgs?.Path || parsedArgs?.AbsolutePath || parsedArgs?.TargetFile || parsedArgs?.Query || ''
+    parsedArgs?.CommandLine || parsedArgs?.command || parsedArgs?.Path || parsedArgs?.AbsolutePath || parsedArgs?.TargetFile || parsedArgs?.Query || parsedArgs?.focus || ''
   const hint = cleanPathLike(hintRaw).replace(/\s+/g, ' ')
   const title = hint ? `${name} · ${hint.length > 68 ? hint.slice(0, 68) + '…' : hint}` : name
   const parts = []
@@ -70,8 +154,12 @@ export function extractBackgroundTasksFromSteps(steps = [], startOffset = 0) {
     if (!step || isTerminalStep(step)) continue
     if (step.plannerResponse || step.errorMessage || step.userInput) continue
     const parsedArgs = parseToolArgs(step)
+    const renderTitle = stepRenderTitle(step)
     const rawTitle =
+      step.taskDetails?.title ||
       parsedArgs?.toolSummary ||
+      renderTitle ||
+      step.taskDetails?.description ||
       step.runCommand?.commandLine ||
       parsedArgs?.CommandLine ||
       parsedArgs?.command ||
@@ -301,7 +389,7 @@ async function pollCallbackWatchers() {
                 .catch(() => w.autoApproved.delete(idx))
             }
           }
-          if (!step.plannerResponse && !step.errorMessage && !w.reportedRunning.has(idx)) {
+          if (!step.plannerResponse && !step.errorMessage && !w.reportedRunning.has(idx) && step.metadata?.toolCall?.name !== 'update_steps') {
             const item = buildAgToolStep(step, idx, 'running')
             if (item) {
               w.reportedRunning.add(idx)
@@ -322,7 +410,12 @@ async function pollCallbackWatchers() {
           w.onFollowup('text', '\n\n' + text)
           w.expiresAt = Date.now() + 30 * 60 * 1000
         }
+        if (step.errorMessage) {
+          const errMsg = step.errorMessage.error?.userErrorMessage || step.errorMessage.error?.shortError || 'Antigravity 执行失败'
+          w.onFollowup('log', '::step::' + JSON.stringify({ id: 'ag-err-' + idx, kind: 'info', title: '客户端提示 · ' + String(errMsg).slice(0, 160), status: 'error' }))
+        }
         if (!step.plannerResponse && !step.errorMessage) {
+          if (emitAgSpecialStep(step, w.onFollowup)) continue
           const item = buildAgToolStep(step, idx, step.error ? 'error' : 'done')
           if (item) w.onFollowup('log', '::step::' + JSON.stringify(item))
         }
@@ -355,7 +448,7 @@ async function pollCallbackWatchers() {
   }
 }
 
-export function watchDesktopCallbacks({app, cascadeId, offset, settled, onFollowup, rpc, initialRunning = false, initialBgTasks = [], stepCount = 0, accessMode = ''}) {
+export function watchDesktopCallbacks({app, cascadeId, offset, settled, reportedRunning = null, onFollowup, rpc, initialRunning = false, initialBgTasks = [], stepCount = 0, accessMode = ''}) {
   if (!cascadeId || typeof onFollowup !== 'function') return
   const now = Date.now()
   const bgList = Array.isArray(initialBgTasks) ? initialBgTasks : []
@@ -365,7 +458,7 @@ export function watchDesktopCallbacks({app, cascadeId, offset, settled, onFollow
     rpc,
     offset,
     settled: new Set(settled || []),
-    reportedRunning: new Set(),
+    reportedRunning: new Set(reportedRunning || []),
     onFollowup,
     accessMode,
     autoApproved: new Set(),
@@ -567,18 +660,43 @@ export async function ensureDesktopProject({ app = desktopApp(), cwd, projectNam
   }
 }
 
+const LEGACY_ORCHESTRATOR_MAP = {
+  'gemini-pro-orchestrator-neon': 'orchestrator:gemini-4-neon',
+  'gemini-pro-orchestrator': 'orchestrator:gemini-4-carbon'
+}
+
+export function pickDesktopModel(clientModelConfigs = [], defaultModelOrAlias = null, model = '', effort = '') {
+  const all = (clientModelConfigs || []).filter(x => !x?.disabled)
+  const family = id => id?.replace(/-(minimal|low|medium|high|xhigh|max|ultra)$/, '')
+  const def = all.find(x => JSON.stringify(x.modelOrAlias) === JSON.stringify(defaultModelOrAlias))
+  const mappedLegacy = LEGACY_ORCHESTRATOR_MAP[model]
+  const effectiveModel = mappedLegacy && all.some(x => family(x.modelId) === mappedLegacy.slice('orchestrator:'.length))
+    ? mappedLegacy
+    : model
+  const isOrchestrator = effectiveModel.startsWith('orchestrator:')
+  const base = isOrchestrator
+    ? effectiveModel.slice('orchestrator:'.length)
+    : (effectiveModel || family(def?.modelId))
+  const choices = all.filter(x => family(x.modelId) === base)
+  const exact = choices.find(x => x.modelId === base)
+  // Standalone models have no `-<effort>` variants: ignore any stale effort instead of failing.
+  const picked = effort
+    ? (choices.find(x => x.modelId === base + '-' + effort) || (choices.length === 1 && exact ? exact : null))
+    : (choices.find(x => x === def || x.modelId === base || x.modelId === base + '-medium') || choices[0])
+  if (!picked?.modelOrAlias) throw Error('Antigravity 桌面端没有所选模型或思考强度，请重新选择。')
+  if (!isOrchestrator) return picked
+  const exec = all.find(x => x.modelId === 'gemini-4-hydrogen-high') || all.find(x => family(x.modelId) === 'gemini-4-hydrogen')
+  return {
+    ...picked,
+    label: 'Orchestrator · ' + picked.label,
+    ...(exec?.modelOrAlias?.model ? { planExecuteConfig: { executionModel: exec.modelOrAlias.model } } : {})
+  }
+}
+
 async function modelFor(rpc, model, effort, signal) {
   if (!model && !effort) return
   const data = await rpc('GetCascadeModelConfigData', {}, signal)
-  const all = (data.clientModelConfigs || []).filter(x => !x.disabled)
-  const family = id => id?.replace(/-(minimal|low|medium|high|xhigh|max|ultra)$/, '')
-  const def = all.find(x => JSON.stringify(x.modelOrAlias) === JSON.stringify(data.defaultOverrideModelConfig?.modelOrAlias))
-  const base = model || family(def?.modelId)
-  const choices = all.filter(x => family(x.modelId) === base)
-  const picked = effort ? choices.find(x => x.modelId === base + '-' + effort)
-    : choices.find(x => x === def || x.modelId === base || x.modelId === base + '-medium') || choices[0]
-  if (!picked?.modelOrAlias) throw Error('Antigravity 桌面端没有所选模型或思考强度，请重新选择。')
-  return picked
+  return pickDesktopModel(data.clientModelConfigs, data.defaultOverrideModelConfig?.modelOrAlias, model, effort)
 }
 
 // Antigravity enums (exa.cortex_pb.AutoInteractionBehavior / exa.codeium_common_pb.AgentPermissionPreset).
@@ -618,8 +736,19 @@ export function autoApprovalPayload(interaction) {
 }
 
 const generatorCounts = new Map()
+const checkpointScans = new Map()
 
-/** Newest context window reading for a desktop conversation. Fetches only generator rows added since the last read, plus any trailing steps after the last generator to catch `/compact` checkpoints. */
+/** Count completed `/compact` checkpoint steps in an Antigravity trajectory slice. */
+export function countAntigravityCheckpoints(steps = []) {
+  if (!Array.isArray(steps)) return 0
+  let count = 0
+  for (const st of steps) {
+    if (st?.type === 'CORTEX_STEP_TYPE_CHECKPOINT' && st?.status === 'CORTEX_STEP_STATUS_DONE') count++
+  }
+  return count
+}
+
+/** Newest context window reading for a desktop conversation. Fetches only generator rows added since the last read, plus incremental steps to catch `/compact` checkpoints and total compaction count. */
 export async function readDesktopContext(cascadeId, rpc, signal, { knownSteps = null, knownStepOffset = null } = {}) {
   if (!cascadeId) return null
   if (!rpc) {
@@ -638,17 +767,52 @@ export async function readDesktopContext(cascadeId, rpc, signal, { knownSteps = 
   }
   generatorCounts.set(cascadeId, offset + list.length)
 
+  // Incrementally scan trajectory steps to count completed compaction checkpoints across the whole conversation.
+  const prevScan = checkpointScans.get(cascadeId) || { offset: 0, count: 0 }
+  let scanSteps = null
+  let scanOffset = prevScan.offset
+  if (Array.isArray(knownSteps) && Number.isInteger(knownStepOffset) && knownStepOffset <= prevScan.offset) {
+    scanSteps = knownSteps.slice(prevScan.offset - knownStepOffset)
+    scanOffset = prevScan.offset
+  } else {
+    try {
+      const res = await rpc('GetCascadeTrajectorySteps', {cascadeId, stepOffset: prevScan.offset, trajectoryVerbosity: 2}, sig)
+      if (Array.isArray(res?.steps)) scanSteps = res.steps
+    } catch {}
+  }
+  let compactionCount = prevScan.count
+  if (Array.isArray(scanSteps)) {
+    // Stop advancing before any in-progress checkpoint so it is counted once it finishes.
+    let advanceTo = scanSteps.length
+    for (let i = 0; i < scanSteps.length; i++) {
+      const st = scanSteps[i]
+      if (st?.type === 'CORTEX_STEP_TYPE_CHECKPOINT' && st?.status !== 'CORTEX_STEP_STATUS_DONE') {
+        advanceTo = i
+        break
+      }
+    }
+    const settledSlice = scanSteps.slice(0, advanceTo)
+    compactionCount = prevScan.count + countAntigravityCheckpoints(settledSlice)
+    checkpointScans.set(cascadeId, { offset: scanOffset + advanceTo, count: compactionCount })
+  }
+
   const maxGenStep = maxAntigravityGeneratorStep(list)
   let tailSteps = Array.isArray(knownSteps) ? knownSteps : []
   let tailOffset = Number.isInteger(knownStepOffset) ? knownStepOffset : null
-  if (!tailSteps.length && maxGenStep >= 0) {
+  if (!tailSteps.length && Array.isArray(scanSteps) && scanSteps.length && maxGenStep >= 0 && scanOffset <= maxGenStep + 1) {
+    const startIdx = Math.max(0, maxGenStep + 1 - scanOffset)
+    tailSteps = scanSteps.slice(startIdx)
+    tailOffset = scanOffset + startIdx
+  } else if (!tailSteps.length && maxGenStep >= 0) {
     tailOffset = maxGenStep + 1
     try {
       const res = await rpc('GetCascadeTrajectorySteps', {cascadeId, stepOffset: tailOffset, trajectoryVerbosity: 2}, sig)
       if (Array.isArray(res?.steps)) tailSteps = res.steps
     } catch {}
   }
-  return antigravityContextFromGenerators(list, tailSteps, { tailOffset })
+  const usage = antigravityContextFromGenerators(list, tailSteps, { tailOffset })
+  if (!usage && !compactionCount) return null
+  return { ...(usage || {}), compactionCount }
 }
 
 function emitDesktopContext(emit, rpc, cascadeId, signal, opts) {
@@ -735,7 +899,11 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
   const toolConfig = desktopToolConfig(access, cwd)
   const autoApproved = new Set()
   const messageId = randomUUID()
-  const plannerConfig = {toolConfig, ...(selected ? {requestedModel:selected.modelOrAlias} : {})}
+  const plannerConfig = {
+    toolConfig,
+    ...(selected ? {requestedModel:selected.modelOrAlias} : {}),
+    ...(selected?.planExecuteConfig ? {planExecuteConfig:selected.planExecuteConfig} : {})
+  }
   const cascadeConfig = {plannerConfig}
   const customAgentSpec = {builtinAgent:{defaultAgent:{isGoogle:false, isInteractive:true, surface:'AGENT_SURFACE_HUB'}}}
   const imageMedia = images.filter(x => x.isImage !== false && String(x.mimeType || '').startsWith('image/'))
@@ -822,7 +990,7 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
                 stepStates.set(idx, sig)
                 emit('log', '::step::' + JSON.stringify({ ...baseItem, status: 'waiting', interaction }))
               }
-            } else if (stepStates.get(idx) !== 'running') {
+            } else if (stepStates.get(idx) !== 'running' && step.metadata?.toolCall?.name !== 'update_steps') {
               const item = buildAgToolStep(step, idx, 'running')
               if (item) {
                 stepStates.set(idx, 'running')
@@ -840,11 +1008,13 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
         }
         const thinking = step.plannerResponse?.thinking
         if (typeof thinking === 'string' && thinking.trim()) {
+          lastError = ''
           emit('progress', {phase: 'thinking', label: '收到推理内容'})
           emit('log', '::step::' + JSON.stringify({ id: 'ag-think-' + idx, kind: 'thought', title: '思考过程', status: 'done', detail: thinking.trim().slice(-2000) }))
         }
         const text = step.plannerResponse?.modifiedResponse || step.plannerResponse?.response || step.notifyUser?.notificationContent
         if (text) {
+          lastError = ''
           emit('progress', {phase: 'streaming', label: '正在生成回复'})
           emit('text', (output ? '\n\n' : '') + text); output = true
         }
@@ -854,6 +1024,8 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
           emit('log', '::step::' + JSON.stringify({ id: 'ag-err-' + idx, kind: 'info', title: '客户端提示 · ' + String(lastError).slice(0, 160), status: 'error' }))
         }
         if (!step.plannerResponse && !step.errorMessage) {
+          if (!step.error) lastError = ''
+          if (emitAgSpecialStep(step, emit)) continue
           const item = buildAgToolStep(step, idx, step.error ? 'error' : 'done')
           if (item) {
             emit('progress', {phase: 'thinking', label: '正在处理工具结果'})
@@ -892,13 +1064,12 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
         output = true
       }
     }
-    if (lastError || !output) throw Error(lastError || 'Antigravity 已结束本轮，未返回正文。')
-    if (!nextUser) {
-      const initBgTasks = []
-      if (stepStates.size > 0) {
-        const tail = await rpc('GetCascadeTrajectorySteps', { cascadeId: id, stepOffset: offset, trajectoryVerbosity: 2 }).catch(() => ({ steps: [] }))
-        initBgTasks.push(...extractBackgroundTasksFromSteps(tail?.steps || [], offset))
-      }
+    const initBgTasks = []
+    if (stepStates.size > 0 || !lastError || !output) {
+      const tail = await rpc('GetCascadeTrajectorySteps', { cascadeId: id, stepOffset: offset, trajectoryVerbosity: 2 }).catch(() => ({ steps: [] }))
+      initBgTasks.push(...extractBackgroundTasksFromSteps(tail?.steps || [], offset))
+    }
+    if (!nextUser && (!lastError || initBgTasks.length > 0)) {
       watchDesktopCallbacks({
         app,
         cascadeId: id,
@@ -912,6 +1083,7 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
         accessMode: access
       })
     }
+    if (lastError || (!output && initBgTasks.length === 0)) throw Error(lastError || 'Antigravity 已结束本轮，未返回正文。')
   } finally {
     if (!callbackWatchers.has(id)) activeDesktopRpcs.delete(id)
     if (signal.aborted && sending && !nextUser) {
@@ -1034,25 +1206,26 @@ export async function listDesktopSessions(projectDir = '') {
 }
 
 /**
- * Queries Antigravity Desktop for running background tasks (non-terminal tool/command steps)
- * across the given cascadeIds, including tasks started in earlier turns or directly in the desktop app.
+ * Queries Antigravity Desktop for both background tasks (non-terminal tool/command/schedule steps)
+ * and active cascades across the given cascadeIds.
  */
-export async function readDesktopBackgroundTasks(cascadeIds = [], opts = {}) {
+export async function readDesktopActiveCascades(cascadeIds = [], opts = {}) {
   const uniqueIds = [...new Set((cascadeIds || []).filter(Boolean).map(String))]
-  if (!uniqueIds.length) return {}
+  if (!uniqueIds.length) return { tasksByCascade: {}, activeCascades: [] }
   let rpc = opts.rpc || null
   if (!rpc) {
     const app = desktopApp()
-    if (!app) return {}
+    if (!app) return { tasksByCascade: {}, activeCascades: [] }
     rpc = await findDesktop(app).catch(() => null)
-    if (!rpc) return {}
+    if (!rpc) return { tasksByCascade: {}, activeCascades: [] }
   }
   const signal = opts.signal || AbortSignal.timeout(5000)
   const meta = await rpc('GetAllCascadeTrajectories', { excludeSubtrajectories: false }, signal).catch(() => null)
   const summaries = meta?.trajectorySummaries || {}
   const now = Date.now()
   const prioritySet = new Set((opts.priorityIds || []).filter(Boolean).map(String))
-  const out = {}
+  const tasksByCascade = {}
+  const activeCascades = []
   for (const id of uniqueIds) {
     const info = summaries[id]
     if (!info) continue
@@ -1060,13 +1233,103 @@ export async function readDesktopBackgroundTasks(cascadeIds = [], opts = {}) {
     if (stepCount <= 0) continue
     const updatedAt = info.lastModifiedTime ? (Date.parse(info.lastModifiedTime) || 0) : 0
     const isActive = isDesktopCascadeActive(summaries, id)
+    if (isActive) activeCascades.push(id)
     // Skip very old inactive conversations unless explicitly prioritized (e.g. active room or previously had tasks)
     if (!isActive && !prioritySet.has(id) && updatedAt > 0 && now - updatedAt > 12 * 60 * 60 * 1000) continue
     const tailSize = 120
     const startOffset = Math.max(0, stepCount - tailSize)
     const res = await rpc('GetCascadeTrajectorySteps', { cascadeId: id, stepOffset: startOffset, trajectoryVerbosity: 2 }, signal).catch(() => null)
     const tasks = extractBackgroundTasksFromSteps(res?.steps || [], startOffset)
-    if (tasks.length > 0) out[id] = tasks
+    if (tasks.length > 0) tasksByCascade[id] = tasks
   }
-  return out
+  return { tasksByCascade, activeCascades }
+}
+
+/**
+ * Queries Antigravity Desktop for running background tasks (non-terminal tool/command steps)
+ * across the given cascadeIds, including tasks started in earlier turns or directly in the desktop app.
+ */
+export async function readDesktopBackgroundTasks(cascadeIds = [], opts = {}) {
+  const { tasksByCascade } = await readDesktopActiveCascades(cascadeIds, opts)
+  return tasksByCascade
+}
+
+/**
+ * Re-attaches a callback watcher to an already-running or background-task-holding Antigravity
+ * cascade (e.g. after OminiHive restarted or recovered from a transient mid-turn error).
+ */
+export async function attachDesktopWatcher({ app = desktopApp(), cascadeId, onFollowup, accessMode = 'workspace', rpc = null } = {}) {
+  if (!cascadeId || typeof onFollowup !== 'function') return false
+  if (callbackWatchers.has(cascadeId) || activeDesktopRpcs.has(cascadeId)) return false
+  if (!rpc) {
+    if (!app) return false
+    rpc = await findDesktop(app).catch(() => null)
+    if (!rpc) return false
+  }
+  const signal = AbortSignal.timeout(5000)
+  const meta = await rpc('GetAllCascadeTrajectories', { excludeSubtrajectories: false }, signal).catch(() => null)
+  const summaries = meta?.trajectorySummaries || {}
+  const summary = summaries[cascadeId]
+  if (!summary) return false
+  const stepCount = Number(summary.stepCount || 0)
+  const isActive = isDesktopCascadeActive(summaries, cascadeId)
+  const rawUserIdx = summary.lastUserInputStepIndex != null ? Number(summary.lastUserInputStepIndex) : NaN
+  const rawStartOffset = Number.isFinite(rawUserIdx) && rawUserIdx >= 0
+    ? rawUserIdx
+    : Math.max(0, stepCount - 120)
+  const res = await rpc('GetCascadeTrajectorySteps', { cascadeId, stepOffset: rawStartOffset, trajectoryVerbosity: 2 }, signal).catch(() => null)
+  const allSteps = Array.isArray(res?.steps) ? res.steps : []
+  let sliceFrom = 0
+  for (let i = allSteps.length - 1; i >= 0; i--) {
+    if (allSteps[i]?.userInput) { sliceFrom = i; break }
+  }
+  const startOffset = rawStartOffset + sliceFrom
+  const steps = allSteps.slice(sliceFrom)
+  const initialBgTasks = extractBackgroundTasksFromSteps(steps, startOffset)
+  if (!isActive && initialBgTasks.length === 0) return false
+
+  const settled = new Set()
+  const reportedRunning = new Set()
+  let lastPlanStep = null
+  let lastFocusStep = null
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i], idx = startOffset + i
+    if (!step) continue
+    if (isTerminalStep(step)) {
+      settled.add(idx)
+      if (!step.userInput && !step.plannerResponse && !step.errorMessage) {
+        if (parseAgPlanSteps(step)) lastPlanStep = step
+        else if (step.metadata?.toolCall?.name === 'update_focus') lastFocusStep = step
+      }
+      continue
+    }
+    if (!step.userInput && !step.plannerResponse && !step.errorMessage && step.metadata?.toolCall?.name !== 'update_steps') {
+      const item = buildAgToolStep(step, idx, 'running')
+      if (item) {
+        reportedRunning.add(idx)
+        onFollowup('log', '::step::' + JSON.stringify(item))
+      }
+    }
+  }
+  if (lastPlanStep) emitAgSpecialStep(lastPlanStep, onFollowup)
+  if (lastFocusStep) emitAgSpecialStep(lastFocusStep, onFollowup)
+  let watchOffset = startOffset
+  while (settled.has(watchOffset)) {
+    settled.delete(watchOffset)
+    watchOffset++
+  }
+  watchDesktopCallbacks({
+    app,
+    cascadeId,
+    offset: watchOffset,
+    settled,
+    reportedRunning,
+    onFollowup,
+    rpc,
+    initialRunning: isActive,
+    initialBgTasks,
+    stepCount,
+    accessMode
+  })
+  return true
 }

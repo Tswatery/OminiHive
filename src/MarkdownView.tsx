@@ -53,11 +53,6 @@ export const CodeBlock = React.memo(function CodeBlock({ lang, code }: { lang: s
   )
 })
 
-function looksLikePath(s: string) {
-  if (!s || s.length > 260 || /\s/.test(s)) return false
-  return (/^(?:\.{0,2}\/|~\/|[a-zA-Z0-9_-]+\/)/.test(s) || /\.(?:tsx?|jsx?|mjs|cjs|css|json|md|py|rs|go|sh|ya?ml|sqlite|html|png|jpe?g|webp|gif|svg|pdf|pptx?)$/i.test(s))
-}
-
 export function resolveClientAbsPath(raw: string, projectDir?: string): string {
   let p = String(raw || '').trim()
   if (!p) return ''
@@ -258,20 +253,6 @@ export const MarkdownView = React.memo(function MarkdownView({
             const match = /language-([\w-]+)/.exec(className || '')
             const isBlock = Boolean(match) || text.includes('\n')
             if (isBlock) return <CodeBlock lang={match?.[1] || ''} code={text} />
-            if (looksLikePath(text)) {
-              const absPath = resolveClientAbsPath(text, projectDir)
-              return (
-                <code
-                  {...props}
-                  className="inline-path"
-                  title={absPath}
-                  onClick={() => openOrPreview(absPath)}
-                  onContextMenu={e => onFileContextMenu?.(e, absPath, true)}
-                >
-                  {children}
-                </code>
-              )
-            }
             return <code {...props}>{children}</code>
           },
           table: ({ children }) => (

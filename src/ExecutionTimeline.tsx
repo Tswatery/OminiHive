@@ -2,7 +2,9 @@ import React, { createContext, useContext, useEffect, useState } from 'react'
 import {
   Bot,
   Check,
+  CheckCircle2,
   ChevronRight,
+  Circle,
   ExternalLink,
   FileCode2,
   FilePenLine,
@@ -10,14 +12,18 @@ import {
   Globe,
   Image as ImageIcon,
   Images,
+  ListChecks,
+  Loader2,
   MessageCircleQuestion,
+  MinusCircle,
   Monitor,
   Search,
   ShieldAlert,
   Sparkles,
   SquareTerminal,
   Wifi,
-  Wrench
+  Wrench,
+  XCircle
 } from 'lucide-react'
 import { cleanError } from './errors'
 import { LocalImageThumb, type LightboxImageItem } from './ImageLightbox'
@@ -34,6 +40,7 @@ import {
   formatDuration,
   formatStepDisplayTitle,
   summarizeStepGroup,
+  type PlanStepItem,
   type StepBlock,
   type StepInteractionOption,
   type StepVisualKind
@@ -49,6 +56,7 @@ export {
   stripCodexDirectives,
   summarizeStepGroup,
   unwrapShellCommand,
+  type PlanStepItem,
   type StepBlock,
   type StepEndState,
   type StepInteraction,
@@ -559,6 +567,73 @@ export function TurnChangedFilesBar({
             </button>
           ))}
         </div>
+      )}
+    </div>
+  )
+}
+
+function PlanStepIcon({ status }: { status: PlanStepItem['status'] }) {
+  if (status === 'done') return <CheckCircle2 size={14} className="plan-step-ico is-done" aria-hidden="true" />
+  if (status === 'in_progress') return <Loader2 size={14} className="plan-step-ico is-progress spin" aria-hidden="true" />
+  if (status === 'failed') return <XCircle size={14} className="plan-step-ico is-failed" aria-hidden="true" />
+  if (status === 'skipped') return <MinusCircle size={14} className="plan-step-ico is-skipped" aria-hidden="true" />
+  return <Circle size={14} className="plan-step-ico is-pending" aria-hidden="true" />
+}
+
+/** Antigravity-style execution plan checklist panel kept visible outside collapsed message prose. */
+export function PlanChecklistCard({
+  title,
+  steps,
+  isRunning
+}: {
+  title?: string
+  steps: PlanStepItem[]
+  isRunning: boolean
+}) {
+  const [manualOpen, setManualOpen] = useState<boolean | null>(null)
+  if (!steps.length) return null
+
+  const doneCount = steps.filter(s => s.status === 'done').length
+  const hasOpen = steps.some(s => s.status === 'in_progress' || s.status === 'pending')
+  const open = manualOpen !== null ? manualOpen : (isRunning || hasOpen)
+  const trimmedTitle = title?.trim() || ''
+  const cleanTitle = trimmedTitle && !/^\d+\s+steps?$/i.test(trimmedTitle) && !steps.some(s => s.title === trimmedTitle)
+    ? trimmedTitle
+    : '执行计划'
+
+  return (
+    <div className="plan-checklist-card" role="region" aria-label={cleanTitle}>
+      <button
+        type="button"
+        className="plan-checklist-head"
+        aria-expanded={open}
+        onClick={() => setManualOpen(!open)}
+      >
+        <ListChecks size={13.5} className="plan-checklist-ico" aria-hidden="true" />
+        <span className="plan-checklist-title">{cleanTitle}</span>
+        <span className="plan-checklist-count">{doneCount}/{steps.length}</span>
+        <ChevronRight size={12.5} className={'step-caret plan-checklist-caret' + (open ? ' open' : '')} aria-hidden="true" />
+      </button>
+      {open && (
+        <ul className="plan-checklist-list">
+          {steps.map((s, idx) => {
+            const cls = s.status === 'in_progress'
+              ? 'is-progress'
+              : s.status === 'done'
+                ? 'is-done'
+                : s.status === 'failed'
+                  ? 'is-failed'
+                  : s.status === 'skipped'
+                    ? 'is-skipped'
+                    : 'is-pending'
+            return (
+              <li key={idx + ':' + s.title} className={'plan-checklist-item ' + cls}>
+                <PlanStepIcon status={s.status} />
+                <span className="plan-checklist-text">{s.title}</span>
+              </li>
+            )
+          })}
+        </ul>
       )}
     </div>
   )

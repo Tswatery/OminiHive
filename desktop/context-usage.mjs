@@ -317,10 +317,15 @@ async function findCodexRollout(threadId) {
   return ''
 }
 
-/** Count base64 image payloads in one transcript line. `sent` is the copy in message content (what the API receives). */
+/** Count base64 image payloads and real compaction boundaries in one Claude transcript line. */
 export function scanTranscriptLine(line) {
   const out = { count: 0, bytes: 0, sentBytes: 0, compact: false }
-  if (line.includes('"compact_boundary"')) out.compact = true
+  if (line.includes('"compact_boundary"')) {
+    try {
+      const e = JSON.parse(line)
+      if (e?.type === 'system' && e.subtype === 'compact_boundary') out.compact = true
+    } catch {}
+  }
   if (!line.includes('image/')) return out
   let i = 0
   const marker = '"media_type":"image/'
@@ -350,8 +355,8 @@ export function scanTranscriptLine(line) {
 export async function scanClaudeImages(file, prev) {
   const { size } = await stat(file)
   let s = prev && size >= prev.offset
-    ? { ...prev }
-    : { offset: 0, count: 0, bytes: 0, ctxCount: 0, ctxBytes: 0 }
+    ? { compactions: 0, ...prev }
+    : { offset: 0, count: 0, bytes: 0, ctxCount: 0, ctxBytes: 0, compactions: 0 }
   if (size === s.offset) return s
   const fh = await open(file, 'r')
   try {
@@ -369,7 +374,7 @@ export async function scanClaudeImages(file, prev) {
       const text = pending.subarray(0, lastNl).toString('utf8')
       for (const line of text.split('\n')) {
         const r = scanTranscriptLine(line)
-        if (r.compact) { s.ctxCount = 0; s.ctxBytes = 0 }
+        if (r.compact) { s.ctxCount = 0; s.ctxBytes = 0; s.compactions++ }
         s.count += r.count
         s.bytes += r.bytes
         s.ctxCount += r.count
@@ -378,6 +383,53 @@ export async function scanClaudeImages(file, prev) {
       s.offset += lastNl + 1
       pending = pending.subarray(lastNl + 1)
     }
+  } finally {
+    await fh.close()
+  }
+  return s
+}
+
+/** Detect Codex rollout compaction lines without double-counting paired `compacted` + `context_compacted` entries. */
+export function scanCodexCompactionLine(line) {
+  if (!line.includes('"compacted"') && !line.includes('"context_compacted"')) return null
+  try {
+    const e = JSON.parse(line)
+    if (e?.type === 'compacted') return 'record'
+    if (e?.type === 'event_msg' && e?.payload?.type === 'context_compacted') return 'event'
+  } catch {}
+  return null
+}
+
+/** Incremental compaction counter for a Codex rollout JSONL file. */
+export async function scanCodexCompactions(file, prev) {
+  const { size } = await stat(file)
+  let s = prev && size >= prev.offset
+    ? { ...prev }
+    : { offset: 0, records: 0, events: 0, count: 0 }
+  if (size === s.offset) return s
+  const fh = await open(file, 'r')
+  try {
+    let pending = Buffer.alloc(0)
+    let pos = s.offset
+    const CHUNK = 8 * 1024 * 1024
+    while (pos < size) {
+      const buf = Buffer.alloc(Math.min(CHUNK, size - pos))
+      const { bytesRead } = await fh.read(buf, 0, buf.length, pos)
+      if (!bytesRead) break
+      pos += bytesRead
+      pending = pending.length ? Buffer.concat([pending, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead)
+      const lastNl = pending.lastIndexOf(0x0a)
+      if (lastNl === -1) continue
+      const text = pending.subarray(0, lastNl).toString('utf8')
+      for (const line of text.split('\n')) {
+        const kind = scanCodexCompactionLine(line)
+        if (kind === 'record') s.records++
+        else if (kind === 'event') s.events++
+      }
+      s.offset += lastNl + 1
+      pending = pending.subarray(lastNl + 1)
+    }
+    s.count = s.records > 0 ? s.records : s.events
   } finally {
     await fh.close()
   }
@@ -449,7 +501,7 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
     const e = entry(room, agent)
     if (patch.sessionId && e.sessionId && patch.sessionId !== e.sessionId) {
       // A different native session: the old reading measured another conversation.
-      delete e.usedTokens; delete e.windowTokens; delete e.sessionFile; delete e.model; delete e.responseModel
+      delete e.usedTokens; delete e.windowTokens; delete e.sessionFile; delete e.model; delete e.responseModel; delete e.compactionCount
     }
     if (patch.sessionId) e.sessionId = patch.sessionId
     if (patch.sessionFile) e.sessionFile = patch.sessionFile
@@ -465,6 +517,11 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
     } else if (patch.compacted) {
       delete e.usedTokens
       e.measuredAt = positive(patch.measuredAt) || Date.now()
+    }
+    if (typeof patch.compactionCount === 'number' && Number.isFinite(patch.compactionCount) && patch.compactionCount >= 0) {
+      e.compactionCount = Math.floor(patch.compactionCount)
+    } else if (patch.compacted) {
+      e.compactionCount = (Number(e.compactionCount) || 0) + 1
     }
     if (patch.compacted) e.compactedAt = Date.now()
     const lookupModel = e.model || e.responseModel
@@ -493,7 +550,7 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
 
   const imageScans = new Map()
   const scanning = new Set()
-  /** Keep Claude's image share current; scans are incremental, so a growing file costs only its new bytes. */
+  /** Keep Claude's image share and compaction count current; scans are incremental. */
   function refreshImages(file) {
     if (!file || scanning.has(file)) return
     const prev = imageScans.get(file)
@@ -502,10 +559,27 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
     if (prev?.at && Date.now() - prev.at < 2000) return
     scanning.add(file)
     void scanClaudeImages(file, prev).then(next => {
-      const changed = !prev || next.count !== prev.count || next.ctxCount !== prev.ctxCount || next.bytes !== prev.bytes
+      const changed = !prev || next.count !== prev.count || next.ctxCount !== prev.ctxCount || next.bytes !== prev.bytes || next.compactions !== prev.compactions
       imageScans.set(file, { ...next, at: Date.now() })
       if (changed) onChange?.()
     }).catch(() => {}).finally(() => scanning.delete(file))
+  }
+
+  const codexCompactionScans = new Map()
+  const scanningCodex = new Set()
+  /** Keep Codex's compaction count current via incremental rollout scanning. */
+  function refreshCodexCompactions(file) {
+    if (!file || scanningCodex.has(file)) return
+    const prev = codexCompactionScans.get(file)
+    const size = fileBytes(file)
+    if (size === null || (prev && prev.offset === size)) return
+    if (prev?.at && Date.now() - prev.at < 2000) return
+    scanningCodex.add(file)
+    void scanCodexCompactions(file, prev).then(next => {
+      const changed = !prev || next.count !== prev.count
+      codexCompactionScans.set(file, { ...next, at: Date.now() })
+      if (changed) onChange?.()
+    }).catch(() => {}).finally(() => scanningCodex.delete(file))
   }
 
   const lookups = new Map()
@@ -533,7 +607,14 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
       const windowTokens = e.windowTokens || (lookupModel && state.windows[baseModel(lookupModel)]) || claudeWindowHint(lookupModel) || null
       if (!windowTokens && agent === 'Claude' && lookupModel) learnWindow(agent, lookupModel)
       if (agent === 'Claude') refreshImages(e.sessionFile)
+      if (agent === 'Codex') refreshCodexCompactions(e.sessionFile)
       const img = agent === 'Claude' && e.sessionFile ? imageScans.get(e.sessionFile) : null
+      const codexComp = agent === 'Codex' && e.sessionFile ? codexCompactionScans.get(e.sessionFile) : null
+      const compactionCount = agent === 'Claude'
+        ? (img ? img.compactions : (Number(e.compactionCount) || 0))
+        : agent === 'Codex'
+          ? (codexComp ? codexComp.count : (Number(e.compactionCount) || 0))
+          : (Number(e.compactionCount) || 0)
       out[agent] = {
         agent,
         usedTokens: e.usedTokens || null,
@@ -544,6 +625,7 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
         // Only the model Claude was asked for; a gateway may answer with another name.
         model: e.model || '',
         images: img ? { count: img.count, bytes: img.bytes, contextCount: img.ctxCount, contextBytes: img.ctxBytes } : null,
+        compactionCount,
         measuredAt: e.measuredAt || null,
         live: live.has(room + '\u0000' + agent)
       }
@@ -601,7 +683,8 @@ export function createContextUsage({ file, readAntigravityContext, probeWindow, 
         let fileMtime = 0
         try { if (sessionFile) fileMtime = (await stat(sessionFile)).mtimeMs } catch {}
         const fileAdvanced = fileMtime > 0 && (!e?.measuredAt || fileMtime > e.measuredAt + 1000)
-        if (e?.sessionId === sessionId && !fileAdvanced && (e.usedTokens || hydrated.has(key))) continue
+        const needsAgCompactions = agent === 'Antigravity' && typeof e?.compactionCount !== 'number'
+        if (e?.sessionId === sessionId && !fileAdvanced && !needsAgCompactions && (e.usedTokens || hydrated.has(key))) continue
         if (live.has(room + '\u0000' + agent)) continue
         let usage = null
         if (agent === 'Codex') usage = sessionFile ? codexUsageFromRollout(await readTail(sessionFile)) : null

@@ -113,6 +113,13 @@ export function normalizeModelEfforts(agent, list = [], helpText = '') {
   const fallback = defaultEffortsFor(agent, helpText)
   return (Array.isArray(list) ? list : []).map(item => {
     if (!item || typeof item !== 'object') return item
+    // Standalone models with no effort variants (e.g. Antigravity Orchestrator) must stay effort-free
+    // so the UI does not fabricate unsupported tiers and the desktop RPC never rejects them.
+    const isFixed = Boolean(
+      item.fixedEffort ||
+      (item.native && item.variants && typeof item.variants === 'object' && Object.keys(item.variants).length === 0)
+    )
+    if (isFixed) return { ...item, efforts: [], fixedEffort: true }
     const existing = Array.isArray(item.efforts) ? sortEfforts(item.efforts) : []
     return {
       ...item,

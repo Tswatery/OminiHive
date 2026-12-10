@@ -4,7 +4,17 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { runDesktopTurn, respondDesktopInteraction, stopWatchingDesktopCallbacks, isDesktopCascadeActive, extractBackgroundTasksFromSteps, readDesktopBackgroundTasks } from '../desktop/antigravity-desktop.mjs'
+import {
+  runDesktopTurn,
+  respondDesktopInteraction,
+  stopWatchingDesktopCallbacks,
+  isDesktopCascadeActive,
+  extractBackgroundTasksFromSteps,
+  readDesktopBackgroundTasks,
+  readDesktopActiveCascades,
+  attachDesktopWatcher,
+  parseAgPlanSteps
+} from '../desktop/antigravity-desktop.mjs'
 
 test('waits for swarm / notFullyIdle completion and does not block on lingering RUNNING background steps', async () => {
   const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), 'oh-ag-')))
@@ -569,4 +579,215 @@ test('extractBackgroundTasksFromSteps and readDesktopBackgroundTasks return runn
   const byCascade = await readDesktopBackgroundTasks(['cas-bg'], { rpc })
   assert.equal(byCascade['cas-bg']?.length, 2)
   assert.equal(byCascade['cas-bg'][0].title, 'Run pure Qwen4 Actor on 21 games')
+})
+
+test('runDesktopTurn clears recovered transient errorMessage and keeps watcher alive when background tasks or schedule timers are pending', async () => {
+  const cwd = realpathSync(mkdtempSync(path.join(tmpdir(), 'oh-ag-retry-')))
+  const projectId = 'proj-retry'
+  const cascadeId = 'cas-retry'
+  let sentMsgId = ''
+  let resumedAfterSchedule = false
+  const texts = []
+  const logs = []
+  const statuses = []
+
+  const rpc = async (method, body) => {
+    if (method === 'ListProjects') return { projectIds: [projectId] }
+    if (method === 'ReadProjects') {
+      return {
+        projects: [{
+          id: projectId,
+          projectResources: { resources: [{ folderUri: pathToFileURL(cwd).href }] }
+        }]
+      }
+    }
+    if (method === 'StartCascade') return { cascadeId }
+    if (method === 'SendUserCascadeMessage') {
+      sentMsgId = body.clientMessageId
+      return {}
+    }
+    if (method === 'GetAllCascadeTrajectories') {
+      return {
+        trajectorySummaries: {
+          [cascadeId]: {
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            notFullyIdle: false,
+            stepCount: resumedAfterSchedule ? 6 : 4
+          }
+        }
+      }
+    }
+    if (method === 'GetCascadeTrajectorySteps') {
+      const base = [
+        { status: 'CORTEX_STEP_STATUS_DONE', userInput: { clientMessageId: sentMsgId } },
+        { status: 'CORTEX_STEP_STATUS_DONE', type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE', errorMessage: { error: { shortError: 'API error (attempt 1)' } } },
+        { status: 'CORTEX_STEP_STATUS_RUNNING', type: 'CORTEX_STEP_TYPE_GENERIC', metadata: { toolCall: { name: 'schedule' } }, taskDetails: { id: 'cas-retry/task-2', title: '等待定时巡检触发' }, generic: { args: { DurationSeconds: 60 } } },
+        { status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { response: '已提交分布式训练并挂起 60s 巡检。' } }
+      ]
+      const extra = resumedAfterSchedule ? [
+        { status: 'CORTEX_STEP_STATUS_DONE', type: 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE' },
+        { status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { response: '巡检完成，训练指标已达标。' } }
+      ] : []
+      return { steps: [...base, ...extra].slice(body.stepOffset || 0) }
+    }
+    return {}
+  }
+
+  try {
+    await runDesktopTurn({
+      cwd,
+      prompt: '运行并巡检',
+      write: true,
+      signal: AbortSignal.timeout(10000),
+      emit: (type, value) => {
+        if (type === 'text') texts.push(value)
+        if (type === 'log') logs.push(value)
+        if (type === 'status') statuses.push(value)
+      },
+      rpc
+    })
+    assert.match(texts.join(''), /已提交分布式训练/)
+    resumedAfterSchedule = true
+    await new Promise(r => setTimeout(r, 2700))
+    assert.match(texts.join(''), /巡检完成，训练指标已达标/)
+  } finally {
+    stopWatchingDesktopCallbacks(cascadeId)
+    rmSync(cwd, { recursive: true, force: true })
+  }
+
+  // Case 2: trailing unrecovered error without pending background tasks still throws.
+  const cascadeFail = 'cas-fail-tail'
+  const rpcFail = async (method, body) => {
+    if (method === 'ListProjects') return { projectIds: [projectId] }
+    if (method === 'ReadProjects') {
+      return { projects: [{ id: projectId, projectResources: { resources: [{ folderUri: pathToFileURL('/tmp').href }] } }] }
+    }
+    if (method === 'StartCascade') return { cascadeId: cascadeFail }
+    if (method === 'SendUserCascadeMessage') { sentMsgId = body.clientMessageId; return {} }
+    if (method === 'GetAllCascadeTrajectories') {
+      return { trajectorySummaries: { [cascadeFail]: { status: 'CASCADE_RUN_STATUS_IDLE', notFullyIdle: false, stepCount: 2 } } }
+    }
+    if (method === 'GetCascadeTrajectorySteps') {
+      return {
+        steps: [
+          { status: 'CORTEX_STEP_STATUS_DONE', userInput: { clientMessageId: sentMsgId } },
+          { status: 'CORTEX_STEP_STATUS_DONE', type: 'CORTEX_STEP_TYPE_ERROR_MESSAGE', errorMessage: { error: { shortError: 'fatal provider outage' } } }
+        ].slice(body.stepOffset || 0)
+      }
+    }
+    return {}
+  }
+  await assert.rejects(
+    () => runDesktopTurn({ cwd: '/tmp', prompt: 'fail', write: false, signal: AbortSignal.timeout(5000), emit: () => {}, rpc: rpcFail }),
+    /fatal provider outage/
+  )
+  stopWatchingDesktopCallbacks(cascadeFail)
+})
+
+test('parseAgPlanSteps parses update_steps markdown and args, and attachDesktopWatcher re-attaches live cascades without duplicating body text', async () => {
+  const fromMd = parseAgPlanSteps({
+    type: 'CORTEX_STEP_TYPE_GENERIC',
+    status: 'CORTEX_STEP_STATUS_DONE',
+    metadata: { toolCall: { name: 'update_steps' } },
+    generic: {
+      result: {
+        stepRenderInfo: {
+          title: '5 steps',
+          markdown: '- [x] 完成步骤一\n- [>] 正在执行步骤二\n- [ ] 待做步骤三\n- [-] 跳过步骤四\n- [!] 失败步骤五\n'
+        }
+      }
+    }
+  })
+  assert.deepEqual(fromMd, {
+    title: '5 steps',
+    steps: [
+      { title: '完成步骤一', status: 'done' },
+      { title: '正在执行步骤二', status: 'in_progress' },
+      { title: '待做步骤三', status: 'pending' },
+      { title: '跳过步骤四', status: 'skipped' },
+      { title: '失败步骤五', status: 'failed' }
+    ]
+  })
+
+  const fromArgs = parseAgPlanSteps({
+    type: 'CORTEX_STEP_TYPE_GENERIC',
+    metadata: { toolCall: { name: 'update_steps' } },
+    generic: { args: { steps: [{ title: '构建镜像', status: 'in_progress' }, { title: '部署测试', status: 'pending' }] } }
+  })
+  assert.deepEqual(fromArgs?.steps, [
+    { title: '构建镜像', status: 'in_progress' },
+    { title: '部署测试', status: 'pending' }
+  ])
+
+  const cascadeId = 'cas-reattach'
+  let finished = false
+  const events = []
+  const rpc = async (method, body) => {
+    if (method === 'GetAllCascadeTrajectories') {
+      return {
+        trajectorySummaries: {
+          [cascadeId]: {
+            status: finished ? 'CASCADE_RUN_STATUS_IDLE' : 'CASCADE_RUN_STATUS_RUNNING',
+            notFullyIdle: false,
+            lastUserInputStepIndex: 0,
+            lastModifiedTime: new Date().toISOString(),
+            stepCount: finished ? 5 : 4
+          }
+        }
+      }
+    }
+    if (method === 'GetCascadeTrajectorySteps') {
+      const steps = [
+        { status: 'CORTEX_STEP_STATUS_DONE', userInput: { items: [{ text: '开始部署' }] } },
+        { status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { response: '已开始传输镜像。' } },
+        {
+          status: 'CORTEX_STEP_STATUS_DONE',
+          type: 'CORTEX_STEP_TYPE_GENERIC',
+          metadata: { toolCall: { name: 'update_steps' } },
+          generic: {
+            result: {
+              stepRenderInfo: {
+                title: '构建并分发镜像',
+                markdown: '- [x] 构建镜像\n- [>] 分发镜像至超算\n- [ ] 部署测试\n'
+              }
+            }
+          }
+        },
+        {
+          status: finished ? 'CORTEX_STEP_STATUS_DONE' : 'CORTEX_STEP_STATUS_RUNNING',
+          type: 'CORTEX_STEP_TYPE_GENERIC',
+          metadata: { toolCall: { name: 'run_command' } },
+          taskDetails: { id: 'cas-reattach/task-3', title: '流式传输镜像至超算' }
+        },
+        ...(finished ? [{ status: 'CORTEX_STEP_STATUS_DONE', plannerResponse: { response: '全部镜像已就绪。' } }] : [])
+      ]
+      return { steps: steps.slice(body.stepOffset || 0) }
+    }
+    return {}
+  }
+
+  try {
+    const activeInfo = await readDesktopActiveCascades([cascadeId], { rpc })
+    assert.deepEqual(activeInfo.activeCascades, [cascadeId])
+    assert.equal(activeInfo.tasksByCascade[cascadeId]?.[0]?.title, '流式传输镜像至超算')
+
+    const attached = await attachDesktopWatcher({
+      cascadeId,
+      accessMode: 'workspace',
+      onFollowup: (type, value) => events.push({ type, value }),
+      rpc
+    })
+    assert.equal(attached, true)
+    assert.ok(events.some(e => e.type === 'status' && e.value === '执行中'))
+    assert.ok(events.some(e => e.type === 'log' && String(e.value).includes('"kind":"plan"') && String(e.value).includes('分发镜像至超算')))
+    // Must not replay old terminal response text on re-attach.
+    assert.equal(events.some(e => e.type === 'text' && String(e.value).includes('已开始传输镜像')), false)
+
+    finished = true
+    await new Promise(r => setTimeout(r, 2700))
+    assert.ok(events.some(e => e.type === 'text' && String(e.value).includes('全部镜像已就绪')))
+    assert.ok(events.some(e => e.type === 'status' && e.value === '完成'))
+  } finally {
+    stopWatchingDesktopCallbacks(cascadeId)
+  }
 })

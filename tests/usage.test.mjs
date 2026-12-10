@@ -600,3 +600,98 @@ test('baga client reuses session cookie, re-logins on 401, and syncs config cach
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('claude transcript scan counts compact_boundary system lines without false positives', async () => {
+  const { scanClaudeImages, scanTranscriptLine } = await import('../desktop/context-usage.mjs')
+  const { mkdtempSync, writeFileSync, appendFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = (await import('node:path')).default
+
+  // Mentioning "compact_boundary" in normal assistant prose must not count as a compaction.
+  assert.equal(scanTranscriptLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'saw compact_boundary in logs' }] } })).compact, false)
+  assert.equal(scanTranscriptLine(JSON.stringify({ type: 'system', subtype: 'compact_boundary' })).compact, true)
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'omh-claude-cmp-'))
+  try {
+    const file = path.join(dir, 'session.jsonl')
+    writeFileSync(file, [
+      JSON.stringify({ type: 'user', message: { content: 'mention compact_boundary' } }),
+      JSON.stringify({ type: 'system', subtype: 'compact_boundary', timestamp: '2026-12-01T00:00:00Z' })
+    ].join('\n') + '\n')
+    const first = await scanClaudeImages(file)
+    assert.equal(first.compactions, 1)
+
+    appendFileSync(file, JSON.stringify({ type: 'system', subtype: 'compact_boundary', timestamp: '2026-12-01T01:00:00Z' }) + '\n')
+    const second = await scanClaudeImages(file, first)
+    assert.equal(second.compactions, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('codex rollout compaction scan deduplicates paired compacted + context_compacted entries', async () => {
+  const { scanCodexCompactions, scanCodexCompactionLine } = await import('../desktop/context-usage.mjs')
+  const { mkdtempSync, writeFileSync, appendFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = (await import('node:path')).default
+
+  assert.equal(scanCodexCompactionLine(JSON.stringify({ type: 'compacted', payload: { message: '' } })), 'record')
+  assert.equal(scanCodexCompactionLine(JSON.stringify({ type: 'event_msg', payload: { type: 'context_compacted' } })), 'event')
+  assert.equal(scanCodexCompactionLine(JSON.stringify({ type: 'response_item', payload: { content: 'context_compacted' } })), null)
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'omh-codex-cmp-'))
+  try {
+    // Older rollout format emits both a compacted record and a context_compacted event per compaction.
+    const paired = path.join(dir, 'paired.jsonl')
+    writeFileSync(paired, [
+      JSON.stringify({ type: 'compacted', payload: { message: '' } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'context_compacted' } })
+    ].join('\n') + '\n')
+    const a = await scanCodexCompactions(paired)
+    assert.equal(a.count, 1)
+
+    appendFileSync(paired, JSON.stringify({ type: 'compacted', payload: { message: '' } }) + '\n')
+    const b = await scanCodexCompactions(paired, a)
+    assert.equal(b.count, 2)
+
+    // Event-only fallback still counts accurately.
+    const eventOnly = path.join(dir, 'event-only.jsonl')
+    writeFileSync(eventOnly, [
+      JSON.stringify({ type: 'event_msg', payload: { type: 'context_compacted' } }),
+      JSON.stringify({ type: 'event_msg', payload: { type: 'context_compacted' } })
+    ].join('\n') + '\n')
+    const c = await scanCodexCompactions(eventOnly)
+    assert.equal(c.count, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('antigravity checkpoint counter only counts completed checkpoints', async () => {
+  const { countAntigravityCheckpoints } = await import('../desktop/antigravity-desktop.mjs')
+  const steps = [
+    { type: 'CORTEX_STEP_TYPE_USER_INPUT', status: 'CORTEX_STEP_STATUS_DONE' },
+    { type: 'CORTEX_STEP_TYPE_CHECKPOINT', status: 'CORTEX_STEP_STATUS_RUNNING' },
+    { type: 'CORTEX_STEP_TYPE_CHECKPOINT', status: 'CORTEX_STEP_STATUS_DONE' },
+    { type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', status: 'CORTEX_STEP_STATUS_DONE' },
+    { type: 'CORTEX_STEP_TYPE_CHECKPOINT', status: 'CORTEX_STEP_STATUS_DONE' }
+  ]
+  assert.equal(countAntigravityCheckpoints(steps), 2)
+  assert.equal(countAntigravityCheckpoints([]), 0)
+})
+
+test('context store exposes compactionCount, increments on live compaction, and resets on session switch', () => {
+  const store = createContextUsage({})
+  store.update('r', 'Codex', { sessionId: 's1', usedTokens: 100000, windowTokens: 200000 })
+  assert.equal(store.snapshot('r').Codex.compactionCount, 0)
+  store.update('r', 'Codex', { compacted: true })
+  assert.equal(store.snapshot('r').Codex.compactionCount, 1)
+  store.update('r', 'Codex', { compacted: true })
+  assert.equal(store.snapshot('r').Codex.compactionCount, 2)
+  // Explicit authoritative count overrides incremental estimate.
+  store.update('r', 'Antigravity', { sessionId: 'c1', usedTokens: 50000, windowTokens: 512000, compactionCount: 3 })
+  assert.equal(store.snapshot('r').Antigravity.compactionCount, 3)
+  // Switching session resets compactionCount.
+  store.update('r', 'Codex', { sessionId: 's2' })
+  assert.equal(store.snapshot('r').Codex.compactionCount, 0)
+})

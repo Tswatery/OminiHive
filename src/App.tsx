@@ -23,7 +23,7 @@ import { FilePreviewPanel } from './FilePreviewPanel'
 import { ImageLightbox, copyImageToClipboard, loadLocalImage, type LightboxImageItem } from './ImageLightbox'
 import { ImportSessionModal, type ExternalSessionItem } from './ImportSessionModal'
 import { OverlayScrollbar, ScrollArea } from './OverlayScrollbar'
-import { ExecutionTimeline, InlineStepGroup, TurnChangedFilesBar, ProjectDirContext, buildTimelineSegments, formatDuration, parseStepsWithMeta, stripCodexDirectives } from './ExecutionTimeline'
+import { ExecutionTimeline, InlineStepGroup, PlanChecklistCard, TurnChangedFilesBar, ProjectDirContext, buildTimelineSegments, formatDuration, parseStepsWithMeta, stripCodexDirectives } from './ExecutionTimeline'
 import { DiscussionTabs } from './DiscussionTabs'
 import { ChatHeader } from './ChatHeader'
 import { Tip } from './Tip'
@@ -680,10 +680,12 @@ const AgentMessage = React.memo(function AgentMessage({
   const syncOnlyLabel = !isRunning && m.log && /^同步自\s+.+\s+客户端$/.test(m.log.trim())
     ? m.log.trim().replace(/\s*客户端$/, '')
     : ''
-  const parsed = syncOnlyLabel ? { steps: [], metaTags: [], contextDetail: '' } : parseStepsWithMeta(m.log, !isRunning, m.status === '失败' ? 'error' : isStopped ? 'stopped' : 'done')
+  const parsed = syncOnlyLabel ? { steps: [], metaTags: [], contextDetail: '', planSteps: [], planTitle: '' } : parseStepsWithMeta(m.log, !isRunning, m.status === '失败' ? 'error' : isStopped ? 'stopped' : 'done')
   const steps = parsed.steps
   const metaTags = parsed.metaTags
   const contextDetail = parsed.contextDetail
+  const planSteps = parsed.planSteps
+  const planTitle = parsed.planTitle
   const cleanBody = stripCodexDirectives(m.body)
   const timelineSegments = syncOnlyLabel ? null : buildTimelineSegments(m.body, steps)
   const [ctxOpen, setCtxOpen] = useState(false)
@@ -877,6 +879,8 @@ const AgentMessage = React.memo(function AgentMessage({
             )}
           </>
         )}
+
+        <PlanChecklistCard title={planTitle} steps={planSteps} isRunning={isRunning} />
 
         {isRunning && cleanBody.trim() && (
           <div className="msg-running-foot" role="status" aria-live="polite">
@@ -3096,9 +3100,18 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         />
 
         {parentRoom && <DiscussionTabs tabs={tabs} selected={room} agents={enabledPool}
-          hiddenUnread={(tree?.rooms || []).filter(r => r.parent_room === parentId && r.dm_agent && closedTabs.includes(r.id) && r.id !== room && (unreadDoneRooms[r.id]?.length || needsInputByRoom.has(r.id))).map(r => r.dm_agent!)}
+          closedDirects={(tree?.rooms || [])
+            .filter(r => r.parent_room === parentId && r.dm_agent && closedTabs.includes(r.id) && r.id !== room)
+            .sort((a, b) => (b.last_time || 0) - (a.last_time || 0))
+            .map(r => ({
+              id: r.id,
+              agent: r.dm_agent!,
+              unread: Boolean(unreadDoneRooms[r.id]?.length || needsInputByRoom.has(r.id)),
+              running: Boolean(tree?.running?.some(j => j.room === r.id))
+            }))}
           picker={dmPicker} onPicker={open => { if (!open) pendingQuote.current = ''; setDmPicker(open) }}
           onSelect={setRoom} onOpen={a => void openDirect(a)}
+          onReopen={id => { setClosedTabs(prev => prev.filter(t => t !== id)); setRoom(id) }}
           onClose={id => { setClosedTabs(prev => [...prev.filter(t => t !== id), id]); if (room === id) setRoom(parentId) }}
           status={id => needsInputByRoom.has(id) ? '需要输入' : tree?.running?.some(j => j.room === id) ? '执行中' : unreadDoneRooms[id]?.length ? '有新回复' : justDoneRooms[id]?.length ? '已完成' : ''}
         />}
