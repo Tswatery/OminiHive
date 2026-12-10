@@ -1,7 +1,7 @@
 {
   "name": "ominihive",
   "productName": "OminiHive",
-  "version": "0.4.0-beta.1",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "main": "desktop/main.mjs",
