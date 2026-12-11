@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { Button, Dialog, Flex, IconButton, Popover, Select, Switch, Text } from '@radix-ui/themes'
-import { AlertCircle, Check, ChevronDown, Download, RefreshCw, RotateCcw, Settings2, Waypoints, X, Zap } from 'lucide-react'
+import { AlertCircle, Check, ChevronDown, Download, Gauge, RefreshCw, RotateCcw, Settings2, Waypoints, X, Zap } from 'lucide-react'
 import type { Option } from './Controls'
 import { ModelIcon } from './ModelIcon'
 import { AgentIcon } from './AgentIcon'
@@ -8,7 +8,7 @@ import { agentLabel } from './agentMeta'
 import { ScrollArea } from './OverlayScrollbar'
 import { Tip } from './Tip'
 import { cleanError } from './errors'
-import type { ProviderQuota } from './usageFormat'
+import { QUOTA_PROVIDER_LABELS, QUOTA_PROVIDERS, type ProviderQuota, type QuotaProvider } from './usageFormat'
 
 export type ModelOption = Option & { efforts: string[]; defaultEffort?: string; isDefault?: boolean }
 export type ClientInfo = {
@@ -406,7 +406,8 @@ export function Settings({
   missingCount, ccSwitch, enabledAgents, onToggleAgent, providers, onProviderChange,
   appVersion, appUpdate, checkingUpdate, onCheckUpdate, onShowUpdate,
   typography, onChangeTypography,
-  busySendMode = 'queue', onChangeBusySendMode
+  busySendMode = 'queue', onChangeBusySendMode,
+  quotaEnabled, hiddenQuotaProviders, onToggleQuotaProvider
 }: {
   missingCount?: number
   ccSwitch?: CCSwitchSummary
@@ -423,6 +424,9 @@ export function Settings({
   onChangeTypography?: (next: TypographyPrefs) => void
   busySendMode?: 'queue' | 'interrupt'
   onChangeBusySendMode?: (mode: 'queue' | 'interrupt') => void
+  quotaEnabled?: Partial<Record<QuotaProvider, boolean>>
+  hiddenQuotaProviders?: Partial<Record<QuotaProvider, boolean>>
+  onToggleQuotaProvider?: (provider: QuotaProvider, visible: boolean) => void
 }) {
   const [tab, setTab] = useState<'apps' | 'routes' | 'general'>('apps')
   const [rows, setRows] = useState<ClientInfo[]>([])
@@ -500,10 +504,12 @@ export function Settings({
       await window.hive.volcLogin()
       const next = await window.hive.agentQuota(true, 'Volcengine')
       setVolcQuota(next)
-      window.dispatchEvent(new Event('ominihive:quota-refresh'))
       if (next.state === 'ready') {
+        if (hiddenQuotaProviders?.Volcengine) onToggleQuotaProvider?.('Volcengine', true)
+        window.dispatchEvent(new Event('ominihive:quota-refresh'))
         setVolcMsg({ text: '已连接，底部状态栏会显示 Coding Plan 额度。' })
       } else {
+        window.dispatchEvent(new Event('ominihive:quota-refresh'))
         setVolcMsg({ text: next.state === 'login' ? '浏览器授权未完成，请重试。' : (next.message || '登录未完成，请重试。'), error: true })
       }
     } catch (e) {
@@ -513,17 +519,23 @@ export function Settings({
     }
   }
 
+  const volcHidden = Boolean(hiddenQuotaProviders?.Volcengine)
   const volcStatusLabel = volcBusy
     ? '等待授权…'
-    : !volcQuota
-      ? '检测中…'
-      : volcQuota.state === 'ready'
-        ? '已连接'
-        : volcQuota.state === 'login'
-          ? '需重新登录'
-          : volcQuota.state === 'unavailable'
-            ? '未连接'
-            : '暂不可用'
+    : volcHidden
+      ? '已隐藏'
+      : !volcQuota
+        ? '检测中…'
+        : volcQuota.state === 'ready'
+          ? '已连接'
+          : volcQuota.state === 'login'
+            ? '需重新登录'
+            : volcQuota.state === 'unavailable'
+              ? '未连接'
+              : '暂不可用'
+
+  const quotaCandidates = quotaEnabled ? QUOTA_PROVIDERS.filter(p => quotaEnabled[p]) : []
+  const shownQuotaCount = quotaCandidates.filter(p => !hiddenQuotaProviders?.[p]).length
 
   async function install(row: ClientInfo) {
     try { await window.hive.upgrade(row.agent) }
@@ -531,7 +543,7 @@ export function Settings({
   }
 
   return (
-    <Dialog.Root onOpenChange={open => { if (open && !busy) { void refresh(false); void loadVolc() } }}>
+    <Dialog.Root onOpenChange={open => { if (open && !busy) { void refresh(false); if (!volcHidden) void loadVolc() } }}>
       <Dialog.Trigger>
         <button type="button" className="settings-btn">
           <Settings2 size={15} />
@@ -746,6 +758,41 @@ export function Settings({
                 )}
               </p>
             </div>
+            {onToggleQuotaProvider && quotaCandidates.length > 0 && (
+              <div className="proxy-config-card">
+                <div className="proxy-config-head">
+                  <div className="proxy-config-title">
+                    <Gauge size={14} />
+                    <strong>状态栏额度显示</strong>
+                    <span className="proxy-effective-badge">
+                      {shownQuotaCount === 0 ? '全部已隐藏' : `显示 ${shownQuotaCount}/${quotaCandidates.length}`}
+                    </span>
+                  </div>
+                </div>
+                <div className="quota-pref-grid">
+                  {quotaCandidates.map(p => {
+                    const visible = !hiddenQuotaProviders?.[p]
+                    return (
+                      <label key={p} className={'quota-pref-item' + (visible ? '' : ' off')}>
+                        <span className="quota-pref-label">
+                          <AgentGlyph name={p} size={14} />
+                          <span>{QUOTA_PROVIDER_LABELS[p]}</span>
+                        </span>
+                        <Switch
+                          size="1"
+                          checked={visible}
+                          aria-label={`显示 ${QUOTA_PROVIDER_LABELS[p]} 额度`}
+                          onCheckedChange={checked => onToggleQuotaProvider(p, checked)}
+                        />
+                      </label>
+                    )
+                  })}
+                </div>
+                <p className="proxy-config-note">
+                  关闭后将不在底部状态栏和额度面板中显示，并停止后台轮询；也可在左下角「额度监控」面板中随时切换。
+                </p>
+              </div>
+            )}
             <div className="proxy-config-card">
               <div className="proxy-config-head">
                 <div className="proxy-config-title">
@@ -758,7 +805,7 @@ export function Settings({
                 </Button>
               </div>
               <p className="proxy-config-note">
-                只有已登录且开通 Coding Plan 的火山账号才会在底部状态栏显示额度；未连接时不显示。
+                只有已登录且开通 Coding Plan 的火山账号才会在底部状态栏显示额度；可在上方随时隐藏或恢复显示。
                 {volcMsg && (
                   <span className={volcMsg.error ? 'proxy-msg error' : 'proxy-msg ok'}> · {volcMsg.text}</span>
                 )}

@@ -695,3 +695,35 @@ test('context store exposes compactionCount, increments on live compaction, and 
   store.update('r', 'Codex', { sessionId: 's2' })
   assert.equal(store.snapshot('r').Codex.compactionCount, 0)
 })
+
+test('quota provider visibility helpers parse, toggle, and filter safely', async () => {
+  const {
+    parseHiddenQuotaProviders,
+    setQuotaProviderVisible,
+    filterActiveQuotaProviders
+  } = await import('../src/usageFormat.ts')
+
+  assert.deepEqual(parseHiddenQuotaProviders(null), {})
+  assert.deepEqual(parseHiddenQuotaProviders('not-json'), {})
+  assert.deepEqual(parseHiddenQuotaProviders('{"Volcengine":true,"Codex":false,"Unknown":true}'), { Volcengine: true })
+  assert.deepEqual(parseHiddenQuotaProviders('["Volcengine","Claude","Bogus"]'), { Volcengine: true, Claude: true })
+
+  let hidden = {}
+  hidden = setQuotaProviderVisible(hidden, 'Volcengine', false)
+  assert.deepEqual(hidden, { Volcengine: true })
+  hidden = setQuotaProviderVisible(hidden, 'Codex', false)
+  assert.deepEqual(hidden, { Volcengine: true, Codex: true })
+  hidden = setQuotaProviderVisible(hidden, 'Codex', true)
+  assert.deepEqual(hidden, { Volcengine: true })
+
+  const enabled = { Codex: true, Claude: true, Antigravity: true, Volcengine: true }
+  assert.deepEqual(filterActiveQuotaProviders(enabled, hidden), ['Codex', 'Claude', 'Antigravity'])
+  assert.deepEqual(
+    filterActiveQuotaProviders(enabled, { Codex: true, Claude: true, Antigravity: true, Volcengine: true }),
+    []
+  )
+  assert.deepEqual(
+    filterActiveQuotaProviders({ Codex: false, Claude: true, Antigravity: true, Volcengine: true }, { Volcengine: true }),
+    ['Claude', 'Antigravity']
+  )
+})

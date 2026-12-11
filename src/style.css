@@ -173,9 +173,9 @@ aside {
   display: flex;
   flex-direction: column;
   background: var(--bg-sidebar);
-  padding: 40px 10px 12px;
+  padding: 0 10px 12px;
   user-select: none;
-  -webkit-app-region: drag;
+  -webkit-app-region: no-drag;
 }
 
 aside button, aside input, aside nav {
@@ -186,7 +186,14 @@ aside button, aside input, aside nav {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 6px 14px;
+  margin: 0 -10px;
+  padding: 40px 16px 14px;
+  -webkit-app-region: drag;
+}
+
+.sidebar-top button,
+.sidebar-top input {
+  -webkit-app-region: no-drag;
 }
 
 .brand {
@@ -302,7 +309,7 @@ aside nav {
   border-radius: 8px;
   min-height: 31px;
   padding-right: 4px;
-  transition: background 0.12s ease;
+  contain: layout style;
 }
 
 .navrow:hover {
@@ -361,12 +368,13 @@ aside nav {
   align-items: center;
   gap: 2px;
   opacity: 0;
-  transition: opacity 0.12s ease;
+  pointer-events: none;
 }
 
 .navrow:hover .row-actions,
 .navrow:focus-within .row-actions {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .row-action {
@@ -6298,6 +6306,184 @@ progress.quota-mini-progress::-moz-progress-bar {
   font-size: 10.5px;
   color: var(--text-muted);
 }
+.qp-foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.qp-hidden-btn {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.qp-hidden-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.quota-bar-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 0 2px;
+}
+
+.qp-filter-btn {
+  position: relative;
+}
+.qp-filter-btn.active {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.qp-filter-btn.has-hidden::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.qp-filter-bar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-subtle) 65%, transparent);
+}
+.qp-filter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.qp-filter-reset {
+  font-size: 11px;
+  color: var(--accent);
+  background: transparent;
+  padding: 0 2px;
+}
+.qp-filter-reset:hover {
+  text-decoration: underline;
+}
+.qp-filter-chips {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.qp-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 520;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.qp-filter-chip > span {
+  flex: 1;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qp-filter-chip:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.qp-filter-chip.on {
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+  border-style: solid;
+  border-color: var(--border-strong);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+.qp-filter-state {
+  flex: none;
+  opacity: 0.72;
+}
+.qp-filter-chip.on .qp-filter-state {
+  color: var(--accent);
+  opacity: 0.9;
+}
+
+.qp-card-hide {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border-radius: 5px;
+  color: var(--text-muted);
+  background: transparent;
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.qp-card:hover .qp-card-hide,
+.qp-card:focus-within .qp-card-hide,
+.qp-card-hide:focus-visible {
+  opacity: 1;
+}
+.qp-card-hide:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.qp-all-hidden {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.quota-pref-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.quota-pref-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  cursor: pointer;
+  transition: opacity 0.14s ease, border-color 0.14s ease;
+}
+.quota-pref-item:hover {
+  border-color: var(--border-strong);
+}
+.quota-pref-item.off {
+  opacity: 0.65;
+}
+.quota-pref-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 540;
+  color: var(--text-primary);
+  min-width: 0;
+}
 
 /* Composer toolbar stays on one row: the model chip yields space instead of the right group wrapping. */
 .toolbar { flex-wrap: nowrap; }
@@ -7129,8 +7315,10 @@ progress.quota-mini-progress::-moz-progress-bar {
   font-variant-numeric: tabular-nums;
 }
 
-.navrow.roomrow:hover .room-age {
-  display: none;
+.navrow.roomrow:hover .room-age,
+.navrow.roomrow:focus-within .room-age {
+  opacity: 0;
+  visibility: hidden;
 }
 
 /* === Composer Toolbar De-Bordered Ghost Polish === */
@@ -7534,7 +7722,7 @@ html, body, #root {
 }
 
 aside {
-  padding: 36px 10px 10px;
+  padding: 0 10px 10px;
   background: transparent;
 }
 
@@ -7556,7 +7744,8 @@ main {
 
 /* === 2. Elevated Card Selection in Sidebar === */
 .sidebar-top {
-  padding: 0 6px 10px;
+  margin: 0 -10px;
+  padding: 36px 16px 10px;
 }
 
 .brand {
@@ -9233,6 +9422,10 @@ main {
 }
 
 :root[data-platform="win32"] .shell > aside:first-child:not(.preview-drawer):not(.board-panel):not(.file-drawer) {
+  padding-top: 0;
+}
+
+:root[data-platform="win32"] .sidebar-top {
   padding-top: 12px;
 }
 

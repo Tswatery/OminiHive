@@ -26,8 +26,18 @@ export type QuotaBucket = {
   /** Passive window whose previous period already reset; awaits next call to start a new window. */
   resetPassed?: boolean
 }
+export type QuotaProvider = 'Codex' | 'Claude' | 'Antigravity' | 'Volcengine'
+export const QUOTA_PROVIDERS: readonly QuotaProvider[] = ['Codex', 'Claude', 'Antigravity', 'Volcengine']
+export const QUOTA_PROVIDER_LABELS: Record<QuotaProvider, string> = {
+  Codex: 'Codex',
+  Claude: 'Claude',
+  Antigravity: 'Antigravity',
+  Volcengine: '火山方舟'
+}
+export const QUOTA_HIDDEN_STORAGE_KEY = 'ominihive:quota-hidden'
+
 export type ProviderQuota = {
-  provider: 'Codex' | 'Claude' | 'Antigravity' | 'Volcengine'
+  provider: QuotaProvider
   state: 'ready' | 'login' | 'unavailable' | 'error'
   message?: string
   plan?: string
@@ -38,6 +48,55 @@ export type ProviderQuota = {
   resetCredits?: number
   stale?: boolean
   updatedAt: number
+}
+
+const VALID_QUOTA_PROVIDERS = new Set<string>(QUOTA_PROVIDERS)
+
+/** Parse persisted hidden quota providers from localStorage JSON (object map or string array). */
+export function parseHiddenQuotaProviders(raw: string | null | undefined): Partial<Record<QuotaProvider, boolean>> {
+  if (!raw) return {}
+  try {
+    const parsed = JSON.parse(raw)
+    const out: Partial<Record<QuotaProvider, boolean>> = {}
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        if (typeof item === 'string' && VALID_QUOTA_PROVIDERS.has(item)) {
+          out[item as QuotaProvider] = true
+        }
+      }
+      return out
+    }
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (v === true && VALID_QUOTA_PROVIDERS.has(k)) {
+          out[k as QuotaProvider] = true
+        }
+      }
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+/** Return an updated hidden-provider map with `provider` shown (`visible = true`) or hidden (`visible = false`). */
+export function setQuotaProviderVisible(
+  hidden: Partial<Record<QuotaProvider, boolean>>,
+  provider: QuotaProvider,
+  visible: boolean
+): Partial<Record<QuotaProvider, boolean>> {
+  const next: Partial<Record<QuotaProvider, boolean>> = { ...hidden }
+  if (visible) delete next[provider]
+  else next[provider] = true
+  return next
+}
+
+/** Enabled quota providers that are not explicitly hidden by the user. */
+export function filterActiveQuotaProviders(
+  enabled: Partial<Record<QuotaProvider, boolean>>,
+  hidden: Partial<Record<QuotaProvider, boolean>>
+): QuotaProvider[] {
+  return QUOTA_PROVIDERS.filter(p => Boolean(enabled[p]) && !hidden[p])
 }
 
 /** Past this share of the window, compaction or truncation is close. */

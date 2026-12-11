@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react'
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Folder, FolderPlus, FolderOpen, MessageSquare, Plus, Square, Search, Pin,
@@ -29,7 +29,14 @@ import { ChatHeader } from './ChatHeader'
 import { Tip } from './Tip'
 import { AgentQuota } from './AgentQuota'
 import { ContextInline } from './ContextMeter'
-import type { ContextUsage, ProviderQuota } from './usageFormat'
+import {
+  parseHiddenQuotaProviders,
+  QUOTA_HIDDEN_STORAGE_KEY,
+  setQuotaProviderVisible,
+  type ContextUsage,
+  type ProviderQuota,
+  type QuotaProvider
+} from './usageFormat'
 import { ComposerToolbar, type AccessMode } from './ComposerToolbar'
 import { findResumableTargets, resolveComposerButtonMode, shouldStopOnEscape } from './composerAction'
 import { collectPendingInteractions } from './steps'
@@ -1089,6 +1096,22 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   useEffect(() => {
     try { localStorage.setItem('ominihive:busy-send-mode', busySendMode) } catch {}
   }, [busySendMode])
+  const [hiddenQuotaProviders, setHiddenQuotaProviders] = useState<Partial<Record<QuotaProvider, boolean>>>(() => {
+    try { return parseHiddenQuotaProviders(localStorage.getItem(QUOTA_HIDDEN_STORAGE_KEY)) } catch { return {} }
+  })
+  useEffect(() => {
+    try { localStorage.setItem(QUOTA_HIDDEN_STORAGE_KEY, JSON.stringify(hiddenQuotaProviders)) } catch {}
+  }, [hiddenQuotaProviders])
+  const toggleQuotaProvider = useCallback((provider: QuotaProvider, visible: boolean) => {
+    setHiddenQuotaProviders(prev => setQuotaProviderVisible(prev, provider, visible))
+  }, [])
+  const showAllQuotaProviders = useCallback(() => setHiddenQuotaProviders({}), [])
+  const quotaEnabled: Partial<Record<QuotaProvider, boolean>> = {
+    Codex: enabledAgents.Codex !== false && !!tree?.agents?.Codex,
+    Claude: true,
+    Antigravity: enabledAgents.Antigravity !== false && !!tree?.agents?.Antigravity,
+    Volcengine: true
+  }
 
   useEffect(() => {
     applyTypography(typography)
@@ -3044,6 +3067,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
               onChangeTypography={setTypography}
               busySendMode={busySendMode}
               onChangeBusySendMode={setBusySendMode}
+              quotaEnabled={quotaEnabled}
+              hiddenQuotaProviders={hiddenQuotaProviders}
+              onToggleQuotaProvider={toggleQuotaProvider}
             />
             <Tip side="top" content={dark ? '切换到浅色模式' : '切换到深色模式'}>
               <button
@@ -4022,12 +4048,10 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
       <div className="bottom-statusbar-left">
         <AgentQuota
           variant="statusbar"
-          enabled={{
-            Codex: enabledAgents.Codex !== false && !!tree?.agents?.Codex,
-            Claude: true,
-            Antigravity: enabledAgents.Antigravity !== false && !!tree?.agents?.Antigravity,
-            Volcengine: true
-          }}
+          enabled={quotaEnabled}
+          hidden={hiddenQuotaProviders}
+          onToggleProvider={toggleQuotaProvider}
+          onShowAllProviders={showAllQuotaProviders}
         />
       </div>
       <div className="bottom-statusbar-right">
