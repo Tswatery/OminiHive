@@ -409,4 +409,23 @@ test('parseStepsWithMeta extracts latest plan checklist without mixing it into o
     { title: '第一步', status: 'done' },
     { title: '第二步', status: 'done' }
   ])
+
+  // Lingering in_progress plan items settle once the message has ended.
+  const staleLog = line({
+    id: 'ag-plan-steps',
+    kind: 'plan',
+    title: '2 steps in progress',
+    status: 'running',
+    planSteps: [
+      { title: '检查状态', status: 'done' },
+      { title: '更新安装包', status: 'in_progress' },
+      { title: '待办', status: 'pending' }
+    ]
+  })
+  assert.deepEqual(parseStepsWithMeta(staleLog, false).planSteps.map(s => s.status), ['done', 'in_progress', 'pending'])
+  assert.deepEqual(parseStepsWithMeta(staleLog, true, 'done').planSteps.map(s => s.status), ['done', 'done', 'pending'])
+  assert.deepEqual(parseStepsWithMeta(staleLog, true, 'error').planSteps.map(s => s.status), ['done', 'failed', 'pending'])
+  assert.deepEqual(parseStepsWithMeta(staleLog, true, 'stopped').planSteps.map(s => s.status), ['done', 'pending', 'pending'])
+  // Turn ended but background tasks are still working the plan: keep the step in progress.
+  assert.deepEqual(parseStepsWithMeta(staleLog, true, 'done', false).planSteps.map(s => s.status), ['done', 'in_progress', 'pending'])
 })

@@ -1,4 +1,4 @@
-import { runAccess, checkSiblingWrite } from './run-access.mjs'
+import { runAccess } from './run-access.mjs'
 import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, nativeTheme, net, protocol, session, shell } from 'electron'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -17,7 +17,7 @@ import { createCatalog } from './catalog.mjs'
 import { readSharedChat } from './shared-chat.mjs'
 import { Store, routeTargets } from './store.mjs'
 import { execute, availability, respondAgentInteraction, killAllAgentProcesses, syncCodexProject, setCodexThreadName } from './agents.mjs'
-import { respondDesktopInteraction, focusDesktopApp, cancelDesktopBackground, ensureDesktopProject, readDesktopTitle, setDesktopTitle, readDesktopContext, readDesktopActiveCascades, attachDesktopWatcher } from './antigravity-desktop.mjs'
+import { respondDesktopInteraction, focusDesktopApp, cancelDesktopBackground, ensureDesktopProject, readDesktopTitle, setDesktopTitle, readDesktopContext, readDesktopActiveCascades, attachDesktopWatcher, desktopApp, readDesktopAccount, antigravityAccountKey } from './antigravity-desktop.mjs'
 import { initClients, inventory, updates, upgrade, isUpgrading, binary, dirs } from './clients.mjs'
 import { ccSwitchSummary } from './ccswitch.mjs'
 import { listFiles, listSubdirs, previewFile, listAgentSkills, resolveLocalFilePath, getGitStatus, getFileDiff, opensAsProgram } from './workspace.mjs'
@@ -263,11 +263,25 @@ function allRunning() {
   return [...map.values()]
 }
 
+/** Session key for the desktop app's signed-in account; the first account seen keeps the legacy key. */
+async function antigravityDesktopSessionKey() {
+  const email = await readDesktopAccount()
+  if (!email) return 'Antigravity'
+  const file = path.join(app.getPath('userData'), 'antigravity-account.json')
+  let home = ''
+  try { home = String(JSON.parse(readFileSync(file, 'utf8'))?.home || '') } catch {}
+  if (!home) {
+    home = email
+    try { writeFileSync(file, JSON.stringify({ home })) } catch {}
+  }
+  return antigravityAccountKey(email, home)
+}
+
 async function refreshAntigravityBgTasks() {
   if (!store || bgTasksInflight) return
   bgTasksInflight = true
   try {
-    const rows = store.all("SELECT room, native FROM sessions WHERE agent='Antigravity' AND native!=''")
+    const rows = store.all("SELECT room, native FROM sessions WHERE (agent='Antigravity' OR agent LIKE 'Antigravity:acct:%') AND native!=''")
     if (!rows.length) {
       if (roomBgTasks.size > 0) {
         roomBgTasks.clear()
@@ -551,7 +565,6 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
   const accessByAgent = new Map()
   for (const agent of agents) {
     const access = runAccess(direct, options?.directAccess, prefs?.[agent], allowWrite)
-    checkSiblingWrite({ family, room, agent, access }, [...jobs.values(), ...bgRunning.values(), ...bgCancels.values()])
     accessByAgent.set(agent, access)
     const key = room + ':' + agent
     if (jobs.has(key)) throw Error(agent + ' 正在当前讨论中执行，请稍候或先停止')
@@ -607,6 +620,8 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
           }
         }
       } catch {}
+    } else if (agent === 'Antigravity' && desktopApp()) {
+      sessionKeys.Antigravity = await antigravityDesktopSessionKey()
     }
     if (prefs?.[agent]?.fresh) freshAgents.add(agent)
   }

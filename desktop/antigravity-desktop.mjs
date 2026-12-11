@@ -312,6 +312,28 @@ export async function respondDesktopInteraction({ cascadeId, trajectoryId, stepI
   return true
 }
 
+/** Email of the Google account the desktop app is signed into; '' when the app can't tell us. */
+export async function readDesktopAccount(app = desktopApp()) {
+  if (!app) return ''
+  try {
+    const rpc = await connect(app, AbortSignal.timeout(10000))
+    const res = await rpc('GetUserStatus', {})
+    return String(res?.userStatus?.email || '').trim().toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Native cascades belong to the account that created them, so each signed-in account gets its own
+ * session key. The first account ever seen keeps the legacy `Antigravity` key so existing rooms
+ * resume where they were; any other account starts (or resumes) `Antigravity:acct:<email>`.
+ */
+export function antigravityAccountKey(email, home) {
+  if (!email || !home || email === home) return 'Antigravity'
+  return 'Antigravity:acct:' + email
+}
+
 export async function focusDesktopApp() {
   const app = desktopApp()
   if (!app) return false
@@ -440,7 +462,11 @@ async function pollCallbackWatchers() {
         w.onFollowup('status', nextActive ? '执行中' : '完成')
       }
       if (hitNewUser) callbackWatchers.delete(cascadeId)
-    } catch {}
+    } catch {
+      // The desktop app restarts its language server on a new port (it posts "server restart"
+      // notices); a cached RPC would then fail every poll forever. Look the server up again next time.
+      w.rpc = null
+    }
   }
   if (callbackWatchers.size === 0 && watcherTimer) {
     clearInterval(watcherTimer)

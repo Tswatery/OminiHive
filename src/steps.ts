@@ -142,7 +142,11 @@ function upgradeLegacyToolStep(step: StepBlock): StepBlock {
 /** How unfinished (running / waiting) steps should be shown once the message has ended. */
 export type StepEndState = 'done' | 'error' | 'stopped'
 
-export function parseStepsWithMeta(log: string, messageEnded: boolean, endState: StepEndState = 'done'): ParsedStepsResult {
+/**
+ * `planSettled` defaults to `messageEnded`. Antigravity can end a turn while its background tasks keep
+ * working through the plan, so callers pass `false` there to keep in-progress plan steps live.
+ */
+export function parseStepsWithMeta(log: string, messageEnded: boolean, endState: StepEndState = 'done', planSettled = messageEnded): ParsedStepsResult {
   if (!log) return { steps: [], metaTags: [], contextDetail: '', planSteps: [], planTitle: '' }
   const map = new Map<string, StepBlock>()
   const order: string[] = []
@@ -229,7 +233,11 @@ export function parseStepsWithMeta(log: string, messageEnded: boolean, endState:
       : raw
 
     if (item.kind === 'plan' && item.planSteps?.length) {
-      planSteps = item.planSteps
+      planSteps = planSettled
+        ? item.planSteps.map(ps => ps.status === 'in_progress'
+            ? { ...ps, status: endState === 'error' ? 'failed' : endState === 'stopped' ? 'pending' : 'done' }
+            : ps)
+        : item.planSteps
       planTitle = item.title || '执行计划'
       continue
     }

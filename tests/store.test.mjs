@@ -1,5 +1,5 @@
 import {test} from 'node:test'
-import {runAccess,checkSiblingWrite} from '../desktop/run-access.mjs'
+import {runAccess} from '../desktop/run-access.mjs'
 import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
 import {mkdtempSync,mkdirSync,rmSync,existsSync,readFileSync,realpathSync,statSync,writeFileSync,chmodSync,readdirSync} from 'node:fs'
@@ -877,16 +877,9 @@ test('持续私聊独立路由、上下文、原生会话和归档，随主讨�
   }
 })
 
-test('私聊写入互斥按主讨论和 Agent 判断，两个方向允许同时只读讨论', () => {
-  const main = { family: 'root', room: 'root', agent: 'Claude', access: runAccess(false, null, { access: 'workspace' }, false) }
-  const dm = { family: 'root', room: 'dm', agent: 'Claude', access: runAccess(true, 'full', {}, false) }
-  for (const [a, b] of [[main, dm], [dm, main]]) {
-    assert.throws(() => checkSiblingWrite(a, [b]), /可写任务/)
-    checkSiblingWrite({ ...a, access: 'read-only' }, [b])
-    checkSiblingWrite(a, [{ ...b, access: 'read-only' }])
-    checkSiblingWrite(a, [{ ...b, family: 'other' }])
-    checkSiblingWrite(a, [{ ...b, agent: 'Codex' }])
-  }
+test('私聊与主讨论各自按配置的权限模式解析', () => {
+  assert.equal(runAccess(false, null, { access: 'workspace' }, false), 'workspace')
+  assert.equal(runAccess(true, 'full', {}, false), 'full')
   assert.equal(runAccess(true, undefined, { access: 'full' }, true), 'read-only')
 })
 

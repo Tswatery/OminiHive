@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
+  antigravityAccountKey,
   runDesktopTurn,
   respondDesktopInteraction,
   stopWatchingDesktopCallbacks,
@@ -790,4 +791,11 @@ test('parseAgPlanSteps parses update_steps markdown and args, and attachDesktopW
   } finally {
     stopWatchingDesktopCallbacks(cascadeId)
   }
+})
+
+test('antigravityAccountKey keeps the legacy key for the first account and splits the others', () => {
+  assert.equal(antigravityAccountKey('a@gmail.com', 'a@gmail.com'), 'Antigravity')
+  assert.equal(antigravityAccountKey('b@gmail.com', 'a@gmail.com'), 'Antigravity:acct:b@gmail.com')
+  assert.equal(antigravityAccountKey('', 'a@gmail.com'), 'Antigravity')
+  assert.equal(antigravityAccountKey('b@gmail.com', ''), 'Antigravity')
 })

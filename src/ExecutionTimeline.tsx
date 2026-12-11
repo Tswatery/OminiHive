@@ -572,9 +572,9 @@ export function TurnChangedFilesBar({
   )
 }
 
-function PlanStepIcon({ status }: { status: PlanStepItem['status'] }) {
+function PlanStepIcon({ status, animate = true }: { status: PlanStepItem['status']; animate?: boolean }) {
   if (status === 'done') return <CheckCircle2 size={14} className="plan-step-ico is-done" aria-hidden="true" />
-  if (status === 'in_progress') return <Loader2 size={14} className="plan-step-ico is-progress spin" aria-hidden="true" />
+  if (status === 'in_progress') return <Loader2 size={14} className={'plan-step-ico is-progress' + (animate ? ' spin' : '')} aria-hidden="true" />
   if (status === 'failed') return <XCircle size={14} className="plan-step-ico is-failed" aria-hidden="true" />
   if (status === 'skipped') return <MinusCircle size={14} className="plan-step-ico is-skipped" aria-hidden="true" />
   return <Circle size={14} className="plan-step-ico is-pending" aria-hidden="true" />
@@ -597,7 +597,7 @@ export function PlanChecklistCard({
   const hasOpen = steps.some(s => s.status === 'in_progress' || s.status === 'pending')
   const open = manualOpen !== null ? manualOpen : (isRunning || hasOpen)
   const trimmedTitle = title?.trim() || ''
-  const cleanTitle = trimmedTitle && !/^\d+\s+steps?$/i.test(trimmedTitle) && !steps.some(s => s.title === trimmedTitle)
+  const cleanTitle = trimmedTitle && !/^\d+\s+steps?(?:\s+in\s+progress)?$/i.test(trimmedTitle) && !steps.some(s => s.title === trimmedTitle)
     ? trimmedTitle
     : '执行计划'
 
@@ -628,7 +628,7 @@ export function PlanChecklistCard({
                     : 'is-pending'
             return (
               <li key={idx + ':' + s.title} className={'plan-checklist-item ' + cls}>
-                <PlanStepIcon status={s.status} />
+                <PlanStepIcon status={s.status} animate={isRunning} />
                 <span className="plan-checklist-text">{s.title}</span>
               </li>
             )

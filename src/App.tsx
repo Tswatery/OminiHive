@@ -677,10 +677,12 @@ const AgentMessage = React.memo(function AgentMessage({
   const isStopped = m.status === '中断' || m.status === '已停止'
   const isFailed = m.status === '失败' || isStopped
   const isIncomplete = isFailed || (!isRunning && !m.body.trim())
+  // Background Antigravity tasks keep working through the plan after the turn itself has ended.
+  const planLive = isRunning || (bgTasks?.length ?? 0) > 0
   const syncOnlyLabel = !isRunning && m.log && /^同步自\s+.+\s+客户端$/.test(m.log.trim())
     ? m.log.trim().replace(/\s*客户端$/, '')
     : ''
-  const parsed = syncOnlyLabel ? { steps: [], metaTags: [], contextDetail: '', planSteps: [], planTitle: '' } : parseStepsWithMeta(m.log, !isRunning, m.status === '失败' ? 'error' : isStopped ? 'stopped' : 'done')
+  const parsed = syncOnlyLabel ? { steps: [], metaTags: [], contextDetail: '', planSteps: [], planTitle: '' } : parseStepsWithMeta(m.log, !isRunning, m.status === '失败' ? 'error' : isStopped ? 'stopped' : 'done', !planLive)
   const steps = parsed.steps
   const metaTags = parsed.metaTags
   const contextDetail = parsed.contextDetail
@@ -880,7 +882,7 @@ const AgentMessage = React.memo(function AgentMessage({
           </>
         )}
 
-        <PlanChecklistCard title={planTitle} steps={planSteps} isRunning={isRunning} />
+        <PlanChecklistCard title={planTitle} steps={planSteps} isRunning={planLive} />
 
         {isRunning && cleanBody.trim() && (
           <div className="msg-running-foot" role="status" aria-live="polite">
