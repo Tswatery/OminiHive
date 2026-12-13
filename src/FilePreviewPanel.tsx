@@ -75,6 +75,10 @@ export function FilePreviewPanel({
   const draftInputRef = useRef<HTMLTextAreaElement>(null)
   const previewBodyRef = useRef<HTMLDivElement>(null)
 
+  const linkedLineRef = useRef<HTMLDivElement>(null)
+  const range = preview?.kind === 'text' ? preview.range : undefined
+  const centerLinkedLine = () => linkedLineRef.current?.scrollIntoView({ block: 'center', inline: 'nearest' })
+
   // Git diff state for text/code previews
   const [viewMode, setViewMode] = useState<'source' | 'diff'>('source')
   const [diffData, setDiffData] = useState<{ hasDiff: boolean; isUntracked: boolean; parsed: ParsedDiff } | null>(null)
@@ -85,6 +89,15 @@ export function FilePreviewPanel({
     () => (preview?.kind === 'text' ? preview.content.replace(/\r\n/g, '\n').split('\n') : []),
     [preview?.kind, preview?.kind === 'text' ? preview.content : '']
   )
+
+  // Each IPC response is a fresh object, including repeat clicks on the same link.
+  React.useLayoutEffect(() => {
+    if (range) setViewMode('source')
+  }, [range])
+
+  React.useLayoutEffect(() => {
+    if (range && !loading && viewMode === 'source') centerLinkedLine()
+  }, [range, loading, viewMode])
 
   useEffect(() => {
     setImgDims(null)
@@ -374,13 +387,21 @@ export function FilePreviewPanel({
                 {diffData.parsed.removed > 0 && <em className="diff-stat-del">-{diffData.parsed.removed}</em>}
               </button>
             </div>
-          ) : (
+          ) : range ? null : (
             <span className="preview-note-hint">
               <MessageSquarePlus size={12} />
               <span>点行号加批注（Shift 选多行）</span>
             </span>
           )}
-          {diffData?.hasDiff && (
+          {range && viewMode === 'source' ? (
+            range.startLine > textLines.length ? (
+              <span className="preview-note-hint">第 {range.startLine} 行超出预览范围</span>
+            ) : (
+              <button type="button" className="preview-range" onClick={centerLinkedLine} title="重新定位到引用行">
+                第 {range.startLine}{range.endLine > range.startLine ? '–' + range.endLine : ''} 行
+              </button>
+            )
+          ) : diffData?.hasDiff && (
             <span className="preview-note-hint">点行号加批注</span>
           )}
         </div>
@@ -553,7 +574,11 @@ export function FilePreviewPanel({
                   const showDraftHere = Boolean(draftRange && draftRange.endLine === lineNo)
                   return (
                     <React.Fragment key={lineNo}>
-                      <div className={'preview-code-row' + (inDraft ? ' selected' : '') + (hasNote ? ' noted' : '')}>
+                      <div
+                        ref={range?.startLine === lineNo ? linkedLineRef : undefined}
+                        className={'preview-code-row' + (inDraft ? ' selected' : '') + (hasNote ? ' noted' : '') +
+                          (range && lineNo >= range.startLine && lineNo <= range.endLine ? ' linked' : '')}
+                      >
                         <button
                           type="button"
                           className="preview-line-no"

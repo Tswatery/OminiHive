@@ -45,42 +45,73 @@ function safeResolve(rootDir, targetPath = '') {
   return { root, resolved, rel }
 }
 
-export function resolveLocalFilePath(rootDir, rawPath = '') {
+const LINE_SUFFIX = /(?:#L?(\d+)(?:-L?(\d+))?|:(\d+)(?::\d+)?)$/i
+
+function parseLineRange(match) {
+  if (!match) return undefined
+  const startLine = Number(match[1] || match[3])
+  const endLine = Number(match[2] || startLine)
+  if (!Number.isSafeInteger(startLine) || startLine < 1 || !Number.isSafeInteger(endLine)) return undefined
+  return { startLine, endLine: Math.max(startLine, endLine) }
+}
+
+function resolveLocalTarget(rootDir, rawPath = '') {
   let target = String(rawPath || '').trim()
-  if (!target) return ''
-  if (/^file:\/\//i.test(target)) {
+  if (!target) return { resolved: '', range: undefined }
+  let urlHash = ''
+  const isFileUrl = /^file:\/\//i.test(target)
+  if (isFileUrl) {
     try {
-      target = fileURLToPath(target)
+      const u = new URL(target)
+      urlHash = u.hash || ''
+      target = fileURLToPath(u)
     } catch {
-      target = decodeURIComponent(target.replace(/^file:\/\//i, ''))
+      target = target.replace(/^file:\/\//i, '')
+      try { target = decodeURIComponent(target) } catch { /* literal percent sign */ }
     }
-  } else if (/%[0-9A-Fa-f]{2}/.test(target)) {
-    try {
-      const decoded = decodeURIComponent(target)
-      if (!existsSync(target) && existsSync(decoded)) target = decoded
-    } catch {}
   }
-  if (target === '~' || target.startsWith('~/')) {
-    target = path.join(homedir(), target.slice(2))
+  const normalizeTarget = p => {
+    let out = p
+    if (process.platform === 'win32') out = out.replace(/^[/\\]([a-z]:[/\\])/i, '$1')
+    if (out === '~' || out.startsWith('~/')) out = path.join(homedir(), out.slice(2))
+    return out
   }
   const resolveBase = p => (path.isAbsolute(p) ? path.resolve(p) : (rootDir ? path.resolve(rootDir, p) : path.resolve(p)))
-  let resolved = resolveBase(target)
-  if (!existsSync(resolved)) {
-    // Strip optional `#L10-L20` or `:10:5` line suffixes when the raw path itself does not exist
-    const stripped = target.replace(/(?:#L?\d+(?:-L?\d+)?|:\d+(?::\d+)?)$/i, '')
-    if (stripped && stripped !== target) {
-      const candidate = resolveBase(stripped)
-      if (existsSync(candidate)) resolved = candidate
-    }
+  target = normalizeTarget(target)
+  // Renderer absolute paths and fileURLToPath results are already decoded.
+  if (!isFileUrl && !path.isAbsolute(target) && /%[0-9A-Fa-f]{2}/.test(target) && !existsSync(resolveBase(target))) {
+    try {
+      target = normalizeTarget(decodeURIComponent(target))
+    } catch {}
   }
-  if (!existsSync(resolved) && rootDir) {
+  const resolved = resolveBase(target)
+  if (existsSync(resolved)) {
+    return { resolved, range: urlHash ? parseLineRange(urlHash.match(LINE_SUFFIX)) : undefined }
+  }
+  // Strip optional `#L10-L20` or `:10:5` line suffixes when the raw path itself does not exist
+  const match = target.match(LINE_SUFFIX)
+  const stripped = match ? target.slice(0, -match[0].length) : ''
+  const range = parseLineRange(match)
+  if (stripped) {
+    const candidate = resolveBase(stripped)
+    if (existsSync(candidate)) return { resolved: candidate, range }
+  }
+  if (rootDir) {
     // Agents often `cd` into a sub-workspace and then print paths relative to it
     // (e.g. `交付/报告.pptx` living under `<project>/1218工作区/交付/`). Look one or two
     // levels below the project root before giving up.
-    const found = findInSubdirs(rootDir, resolved) || findInSubdirs(rootDir, resolveBase(target.replace(/(?:#L?\d+(?:-L?\d+)?|:\d+(?::\d+)?)$/i, '')))
-    if (found) resolved = found
+    const foundLiteral = findInSubdirs(rootDir, resolved)
+    if (foundLiteral) return { resolved: foundLiteral, range: urlHash ? parseLineRange(urlHash.match(LINE_SUFFIX)) : undefined }
+    if (stripped) {
+      const foundStripped = findInSubdirs(rootDir, resolveBase(stripped))
+      if (foundStripped) return { resolved: foundStripped, range }
+    }
   }
-  return resolved
+  return { resolved, range: undefined }
+}
+
+export function resolveLocalFilePath(rootDir, rawPath = '') {
+  return resolveLocalTarget(rootDir, rawPath).resolved
 }
 
 const SUBDIR_SEARCH_DEPTH = 2
@@ -274,10 +305,10 @@ function readHead(file, maxBytes) {
 }
 
 export async function previewFile(rootDir, filePath, opts = {}) {
-  const resolved = resolveLocalFilePath(rootDir, filePath)
+  const { resolved, range } = resolveLocalTarget(rootDir, filePath)
   if (!resolved || !existsSync(resolved)) throw Error('文件不存在：' + (resolved || filePath))
   const st = statSync(resolved)
-  if (st.isDirectory()) throw Error('不支持直接预览文件夹')
+  if (st.isDirectory()) return { kind: 'directory', path: resolved }
   // FIFOs, sockets and device files would block the main process on read.
   if (!st.isFile()) throw Error('不是普通文件，无法预览')
   if (isSensitivePath(resolved)) throw Error('出于安全考虑，不预览凭据或系统目录中的文件')
@@ -336,7 +367,8 @@ export async function previewFile(rootDir, filePath, opts = {}) {
     const slice = readHead(resolved, TEXT_PREVIEW_BYTES)
     if (!slice.includes(0)) {
       return {
-        kind: ext === '.md' || ext === '.mdx' ? 'markdown' : 'text',
+        kind: !range && (ext === '.md' || ext === '.mdx') ? 'markdown' : 'text',
+        ...(range && { range }),
         name,
         path: resolved,
         ext,

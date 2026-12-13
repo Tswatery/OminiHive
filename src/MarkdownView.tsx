@@ -10,6 +10,7 @@ import { preprocessMathDelimiters } from './markdownMath'
 import { remarkHtmlBr } from './remarkHtmlBr'
 import { writeClipboardText } from './clipboard'
 import { looksLikeProseBlock } from './codeText'
+import { isLocalFileHref, normalizeLineHref, resolveClientAbsPath } from './filePresentation'
 
 const TOKEN_RE = /(\/\/.*$|#.*$|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|return|if|else|for|while|switch|case|break|continue|import|export|from|default|async|await|try|catch|finally|throw|new|class|extends|implements|interface|type|enum|def|elif|pass|with|as|in|not|and|or|is|None|True|False|true|false|null|undefined|pub|fn|struct|impl|use|mod|match|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|JOIN|ON|ORDER|BY|LIMIT|PRAGMA)\b|\b\d+(?:\.\d+)?\b)/gm
 
@@ -53,37 +54,6 @@ export const CodeBlock = React.memo(function CodeBlock({ lang, code }: { lang: s
   )
 })
 
-export function resolveClientAbsPath(raw: string, projectDir?: string): string {
-  let p = String(raw || '').trim()
-  if (!p) return ''
-  if (/^file:\/\//i.test(p)) {
-    p = p.replace(/^file:\/\//i, '')
-    if (/^localhost\//i.test(p)) p = p.slice('localhost'.length)
-  }
-  try {
-    if (/%[0-9A-Fa-f]{2}/.test(p)) p = decodeURIComponent(p)
-  } catch {}
-  if (p.startsWith('/') || p.startsWith('~/') || p === '~') return p
-  if (!projectDir) return p
-  const base = projectDir.replace(/\/+$/, '')
-  const segments = (base + '/' + p).split('/')
-  const out: string[] = []
-  for (const seg of segments) {
-    if (!seg || seg === '.') continue
-    if (seg === '..') out.pop()
-    else out.push(seg)
-  }
-  return '/' + out.join('/')
-}
-
-function isLocalFileHref(href?: string): boolean {
-  if (!href) return false
-  if (/^(?:https?:|mailto:|tel:|#)/i.test(href)) return false
-  if (/^file:\/\//i.test(href)) return true
-  if (href.startsWith('/') || href.startsWith('~/') || href.startsWith('./') || href.startsWith('../')) return true
-  return /\.[a-zA-Z0-9]{1,8}(?:[#?:].*)?$/.test(href)
-}
-
 function preprocessCitations(md: string): string {
   let out = md.replace(/:codex-file-citation\{([^}]+)\}/g, (_full, attrs) => {
     const pathMatch = attrs.match(/path="([^"]+)"/) || attrs.match(/path='([^']+)'/)
@@ -121,7 +91,7 @@ function preprocessCitations(md: string): string {
 const REMARK_PLUGINS: React.ComponentProps<typeof Markdown>['remarkPlugins'] = [gfm, remarkMath, remarkHtmlBr]
 const REHYPE_PLUGINS: React.ComponentProps<typeof Markdown>['rehypePlugins'] = [[rehypeKatex, { throwOnError: false, strict: false }]]
 const urlTransform = (url: string) =>
-  (url.startsWith('omini-cite://') || url.startsWith('omini-mem://') || /^file:\/\//i.test(url)) ? url : defaultUrlTransform(url)
+  (url.startsWith('omini-cite://') || url.startsWith('omini-mem://') || /^(?:file:\/\/|[a-z]:(?:[\\/]|%5c))/i.test(url)) ? url : defaultUrlTransform(normalizeLineHref(url))
 
 export const MarkdownView = React.memo(function MarkdownView({
   content,
@@ -178,8 +148,10 @@ export const MarkdownView = React.memo(function MarkdownView({
           },
           a: ({ href, children }) => {
             if (href?.startsWith('omini-cite://')) {
-              const targetPath = decodeURIComponent(href.slice('omini-cite://'.length))
-              const absPath = resolveClientAbsPath(targetPath, projectDir)
+              const encoded = href.slice('omini-cite://'.length)
+              let targetPath = encoded
+              try { targetPath = decodeURIComponent(encoded) } catch { /* preserve malformed escapes */ }
+              const absPath = resolveClientAbsPath(targetPath, projectDir, { decode: false })
               return (
                 <button
                   type="button"
@@ -201,7 +173,7 @@ export const MarkdownView = React.memo(function MarkdownView({
                 targetPath = parsed.path || ''
                 note = parsed.note || ''
               } catch {}
-              const absPath = resolveClientAbsPath(targetPath, projectDir)
+              const absPath = resolveClientAbsPath(targetPath, projectDir, { decode: false })
               return (
                 <button
                   type="button"

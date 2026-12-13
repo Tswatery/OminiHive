@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process'
-import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { access, copyFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import {
   IS_WIN, candidateExecutablePaths, resolveSpawnSpec, extractNodeScriptFromCmdShim,
-  joinPathEnv, userAppDataDir
+  joinPathEnv, userAppDataDir, execFileResolved
 } from './platform.mjs'
 
 export const privateDir = path.join(userAppDataDir(), 'cli')
@@ -70,6 +71,70 @@ export const managedPi = path.join(privateDir, 'pi' + binSuffix)
 export const managedDeepSeek = path.join(privateDir, 'dsh' + binSuffix)
 export const managedMiniMax = path.join(privateDir, 'mcode' + binSuffix)
 export const managedOhMyPi = path.join(privateDir, 'omp' + binSuffix)
+export const userOmp = path.join(process.env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'omp', 'omp.exe')
+
+export const version = s => String(s || '').match(/\d+\.\d+\.\d+(?:-[\w.-]+)?/)?.[0]
+
+export function compareVersion(a, b) {
+  const [core, pre] = a.split('-'), [other, suffix] = b.split('-')
+  for (let i = 0; i < 3; i++) {
+    const diff = Number(core.split('.')[i]) - Number(other.split('.')[i])
+    if (diff) return diff
+  }
+  if (!pre || !suffix) return Number(!pre) - Number(!suffix)
+  return pre.localeCompare(suffix, 'en', { numeric: true })
+}
+
+export async function probeCli(file, env, expected = '') {
+  const { stdout, stderr } = await execFileResolved(file, ['--version'], { timeout: 10000, windowsHide: true, env })
+  const current = version(stdout) || version(stderr)
+  if (!current) throw Error('无法识别 CLI 版本')
+  if (expected && compareVersion(current, expected) < 0) throw Error('需要版本至少为 ' + expected + '，实际检测到 ' + current)
+  return current
+}
+
+// The official installer owns architecture selection, signature verification and user PATH.
+// Keep a backup since it replaces the shared executable before our version check.
+export async function installWindowsOmp(options, onProgress, target, run = runInstallProcess) {
+  const stage = '正在运行 OhMyPi 官方安装脚本…'
+  onProgress?.({ stage, line: '', percent: null })
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    "$PSDefaultParameterValues['Invoke-WebRequest:UseBasicParsing'] = $true",
+    "$installer = Invoke-RestMethod -UseBasicParsing -Uri 'https://omp.sh/install.ps1' -TimeoutSec 60",
+    '& ([scriptblock]::Create($installer)) -Binary' + (target ? ' -Ref $env:OMINIHIVE_OMP_REF' : '')
+  ].join('; ')
+  const env = {
+    ...options.env,
+    PI_INSTALL_DIR: path.dirname(userOmp),
+    ...(target ? { OMINIHIVE_OMP_REF: 'v' + target } : {})
+  }
+  const backup = userOmp + '.' + randomUUID() + '.bak'
+  let saved = false
+  try {
+    await copyFile(userOmp, backup, constants.COPYFILE_EXCL)
+    saved = true
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err
+  }
+  try {
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+    const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', script],
+      { ...options, env, timeout: 1200000 }, onProgress, stage)
+    await probeCli(userOmp, env, target)
+  } catch (err) {
+    if (saved) {
+      try { await rename(backup, userOmp) }
+      catch { throw Error('OMP 更新失败，旧版备份保留在 ' + backup + '。' + err.message) }
+    } else {
+      await rm(userOmp, { force: true, maxRetries: 4 }).catch(() => {})
+    }
+    throw err
+  }
+  if (saved) await rm(backup, { force: true, maxRetries: 4 }).catch(() => {})
+}
 
 const NPM_SPECS = {
   Codex: { pkg: '@openai/codex', bin: 'codex', dest: managedCodex },
@@ -248,7 +313,9 @@ async function installNpmPackage(agent, target, options, onProgress) {
   const stage = await mkdtemp(path.join(privateDir, agent.toLowerCase() + '-install-'))
   try {
     // Isolate npm from broken ~/.npmrc or D:\Program Files\nodejs\etc\npmrc while preserving proxy rules.
-    const isolatedNpmrc = path.join(stage, '.ominihive-npmrc')
+    const isolatedNpmrc = path.join(stage, '.ominihive-user.npmrc')
+    const globalNpmrc = path.join(stage, '.ominihive-global.npmrc')
+    await writeFile(globalNpmrc, '', 'utf8')
     let userNpmrcRaw = ''
     try { userNpmrcRaw = await readFile(path.join(homedir(), '.npmrc'), 'utf8') } catch {}
     await writeFile(isolatedNpmrc, buildIsolatedNpmrcContent(userNpmrcRaw), 'utf8')
@@ -259,7 +326,7 @@ async function installNpmPackage(agent, target, options, onProgress) {
       logsDir: managedNpmLogs,
       prefix: stage,
       userconfig: isolatedNpmrc,
-      globalconfig: isolatedNpmrc
+      globalconfig: globalNpmrc
     })
     const runOptions = { ...options, env: npmEnv }
     const pkgRef = target ? `${spec.pkg}@${target}` : `${spec.pkg}@latest`
@@ -271,7 +338,7 @@ async function installNpmPackage(agent, target, options, onProgress) {
       '--cache', managedNpmCache,
       '--logs-dir', managedNpmLogs,
       '--userconfig', isolatedNpmrc,
-      '--globalconfig', isolatedNpmrc,
+      '--globalconfig', globalNpmrc,
       '--global=false',
       '--no-save', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org', pkgRef
     ], { ...runOptions, cwd: stage }, onProgress, stageLabel)
@@ -281,7 +348,9 @@ async function installNpmPackage(agent, target, options, onProgress) {
       const binCmd = path.join(stage, 'node_modules', '.bin', spec.bin + '.cmd')
       await access(binCmd, constants.R_OK)
       const wrapper = `@ECHO OFF\r\nCALL "${binCmd}" %*\r\n`
-      await writeFile(spec.dest, wrapper, 'utf8')
+      const link = path.join(stage, spec.bin + '.cmd')
+      await writeFile(link, wrapper, 'utf8')
+      await rename(link, spec.dest)
     } else {
       const binary = path.join(stage, 'node_modules', '.bin', spec.bin)
       await access(binary, constants.X_OK)
@@ -290,7 +359,8 @@ async function installNpmPackage(agent, target, options, onProgress) {
       await rename(link, spec.dest)
     }
   } catch (e) {
-    await rm(stage, { recursive: true, force: true })
+    // Windows may briefly hold npm's working directory after timeout. Preserve the real error.
+    await rm(stage, { recursive: true, force: true, maxRetries: 4 }).catch(() => {})
     throw e
   }
 }
@@ -298,12 +368,13 @@ async function installNpmPackage(agent, target, options, onProgress) {
 export async function installClient(agent, executable, target, dirs, onProgress = null) {
   if (target && !/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(target)) throw Error('无效的发布版本')
   const options = {
-    timeout: 300000,
+    timeout: 600000,
     maxBuffer: 4 * 1024 * 1024,
     cwd: homedir(),
     env: { ...process.env, PATH: joinPathEnv(dirs), CI: '1', NO_COLOR: '1' }
   }
   if (IS_WIN) {
+    if (agent === 'OhMyPi') return installWindowsOmp(options, onProgress, target)
     if (NPM_SPECS[agent]) return installNpmPackage(agent, target, options, onProgress)
     if (agent === 'Claude') {
       if (executable) {

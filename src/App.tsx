@@ -123,7 +123,7 @@ declare global {
       boardRemoveItem(roomId: string, itemId: string): Promise<RoomBoard>
       boardDistill(roomId: string, opts?: { agent?: string; model?: string; modelLabel?: string }): Promise<{ board: RoomBoard; engine: string; model?: string; distilledBy?: string; addedCount: number }>
       roomFacts(roomId: string): Promise<RoomFacts>
-      previewFile(roomId: string, filePath: string): Promise<PreviewResult>
+      previewFile(roomId: string, filePath: string): Promise<PreviewResult | { kind: 'directory'; path: string }>
       agentSkills(roomId?: string): Promise<Record<Agent, SkillEntry[]>>
       updates(): Promise<ClientInfo[]>
       upgrade(agent: string): Promise<void>
@@ -2655,18 +2655,31 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     if (!targetPath) return
     // Only the latest request may update the panel (a slow large file must not replace a newer one).
     const seq = ++previewSeqRef.current
-    setPreviewOpen(true)
-    setPreviewLoading(true)
-    setPreviewErr('')
+    // Folder links should leave any existing preview (including scroll position) alone.
+    const pending = window.setTimeout(() => {
+      if (seq !== previewSeqRef.current) return
+      setPreviewOpen(true)
+      setPreviewLoading(true)
+      setPreviewErr('')
+    }, 180)
     try {
       const res = await api.previewFile(room, targetPath)
       if (seq !== previewSeqRef.current) return
+      if (res.kind === 'directory') {
+        if (!previewData) setPreviewOpen(false)
+        void openFromMenu(res.path, false)
+        return
+      }
+      setPreviewOpen(true)
+      setPreviewErr('')
       setPreviewData(res)
     } catch (e) {
       if (seq !== previewSeqRef.current) return
+      setPreviewOpen(true)
       setPreviewData(null)
       setPreviewErr(cleanError(e))
     } finally {
+      window.clearTimeout(pending)
       if (seq === previewSeqRef.current) setPreviewLoading(false)
     }
   }
@@ -3838,7 +3851,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
           roomId={room}
           projectDir={project?.dir}
           targetLabel={isAllMode ? '全部 Agent' : activeTargets.join('、')}
-          onClose={() => { setPreviewOpen(false); setPreviewData(null); setPreviewErr('') }}
+          onClose={() => { previewSeqRef.current++; setPreviewOpen(false); setPreviewLoading(false); setPreviewData(null); setPreviewErr('') }}
           onPreviewFile={messageHandlers.onPreviewFile}
           onOpenLightbox={messageHandlers.onOpenLightbox}
           onFileContextMenu={messageHandlers.onFileContextMenu}
