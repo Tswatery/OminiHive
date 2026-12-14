@@ -170,7 +170,12 @@ export function claudeSessionFile(cwd, sessionId) {
 
 export function antigravitySessionFile(cascadeId) {
   if (!cascadeId) return ''
-  return path.join(homedir(), '.gemini', 'antigravity', 'conversations', cascadeId + '.db')
+  const desktopFile = path.join(homedir(), '.gemini', 'antigravity', 'conversations', cascadeId + '.db')
+  if (existsSync(desktopFile)) return desktopFile
+  const cliHome = process.env.ANTIGRAVITY_CLI_HOME || path.join(homedir(), '.gemini', 'antigravity-cli')
+  const cliFile = path.join(cliHome, 'conversations', cascadeId + '.db')
+  if (existsSync(cliFile)) return cliFile
+  return desktopFile
 }
 
 async function readTail(file, bytes = 512 * 1024) {

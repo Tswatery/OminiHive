@@ -3,6 +3,7 @@ import { readFile, stat as statAsync } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import { listDesktopSessions, readDesktopHistory, readDesktopTitle } from './antigravity-desktop.mjs'
 import { PROMPT_TASK_MARKER, PROMPT_TASK_OPEN, PROMPT_TASK_CLOSE, SILENT_RESUME_PROMPT, summarizeTitle } from './store.mjs'
 import { looksLikeSmartTitle } from './auto-title.mjs'
@@ -295,9 +296,390 @@ function readClaudeTitle(sessionId, cwd) {
   return custom || ai || summary
 }
 
+export function stripWindowsNamespace(s) {
+  return String(s || '').replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\(?=[a-z]:\\)/i, '')
+}
+
 function safeRealpath(p) {
   if (!p) return ''
-  try { return realpathSync(p) } catch { return p }
+  // Strip Windows extended-length prefix before realpathSync (Node throws EISDIR on \\?\D:\...).
+  const clean = process.platform === 'win32' ? stripWindowsNamespace(p) : p
+  try { return realpathSync(clean) } catch { return clean }
+}
+
+function normalizeFsPath(p) {
+  if (!p) return ''
+  let s = safeRealpath(p).trim()
+  if (!s) return ''
+  while (s.length > 1 && /[\\/]$/.test(s) && !/^[a-zA-Z]:[\\/]$/.test(s)) {
+    s = s.slice(0, -1)
+  }
+  return process.platform === 'win32' ? s.toLowerCase() : s
+}
+
+function sameFsPath(a, b) {
+  const na = normalizeFsPath(a)
+  const nb = normalizeFsPath(b)
+  return Boolean(na && nb && na === nb)
+}
+
+function antigravityCliHome() {
+  return process.env.ANTIGRAVITY_CLI_HOME || path.join(homedir(), '.gemini', 'antigravity-cli')
+}
+
+export const LOCAL_AG_CLI = 'Antigravity:local-cli'
+
+function hasDesktopAntigravitySession(conversationId) {
+  if (!conversationId) return false
+  return existsSync(path.join(homedir(), '.gemini', 'antigravity', 'conversations', String(conversationId) + '.db'))
+}
+
+function isLocalAgCli(binding) {
+  if (binding?.agent === LOCAL_AG_CLI) return true
+  return Boolean(
+    binding?.agent === 'Antigravity' &&
+    findAntigravityCliTranscript(binding.native) &&
+    !hasDesktopAntigravitySession(binding.native)
+  )
+}
+
+export async function antigravityRoute(bindings, provider, desktopKey) {
+  // Explicit providers must never receive the native session of another account.
+  const imported = bindings.find(b => b.agent === LOCAL_AG_CLI) || bindings.find(isLocalAgCli)
+  if (provider) {
+    const key = 'Antigravity:cli:' + provider
+    return { key, cli: true, handoff: Boolean(imported && !bindings.some(b => b.agent === key)) }
+  }
+  // Older imports used the plain key. Keep their session_seen receipts intact.
+  if (imported) return { key: imported.agent, cli: true }
+  return { key: await desktopKey(), cli: false }
+}
+
+function cliTranscriptPaths(conversationId) {
+  if (!conversationId || /[\\/]/.test(conversationId) || ['.', '..'].includes(conversationId)) return []
+  const logsDir = path.join(antigravityCliHome(), 'brain', String(conversationId), '.system_generated', 'logs')
+  return ['transcript_full.jsonl', 'transcript.jsonl'].map(name => path.join(logsDir, name))
+}
+
+export function findAntigravityCliTranscript(conversationId) {
+  return cliTranscriptPaths(conversationId).find(file => existsSync(file)) || null
+}
+
+async function readCliTurns(id) {
+  for (const file of cliTranscriptPaths(id)) {
+    const turns = await cachedParseAsync(file, parseAntigravityCliTranscriptAsync)
+    if (turns.some(t => t.role !== 'user' || (normalizeText(t.text) && !isSilentResumeText(t.text)))) return turns
+  }
+  return []
+}
+
+function extractAntigravityUserText(raw) {
+  let s = String(raw || '').trim()
+  if (!s) return ''
+  const reqOpen = '<USER_REQUEST>'
+  const reqClose = '</USER_REQUEST>'
+  const openIdx = s.indexOf(reqOpen)
+  if (openIdx !== -1) {
+    let inner = s.slice(openIdx + reqOpen.length)
+    const closeIdx = inner.lastIndexOf(reqClose)
+    if (closeIdx !== -1) inner = inner.slice(0, closeIdx)
+    s = inner.trim()
+  } else {
+    s = s
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+      .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, '')
+      .trim()
+  }
+  const taskOpen = s.lastIndexOf(PROMPT_TASK_OPEN)
+  if (taskOpen !== -1) {
+    let inner = s.slice(taskOpen + PROMPT_TASK_OPEN.length)
+    const taskClose = inner.indexOf(PROMPT_TASK_CLOSE)
+    if (taskClose !== -1) inner = inner.slice(0, taskClose)
+    s = inner.trim()
+  }
+  return s.trim()
+}
+
+function processAntigravityCliLine(line, turns) {
+  if (!line.trim()) return
+  if (!line.includes('"USER_INPUT"') && !line.includes('"PLANNER_RESPONSE"')) return
+  let rec
+  try { rec = JSON.parse(line) } catch { return }
+  const ts = rec.created_at ? (Date.parse(rec.created_at) || Date.now()) : Date.now()
+  if (rec.type === 'USER_INPUT') {
+    if (rec.status === 'ERROR') return
+    const text = extractAntigravityUserText(rec.content)
+    if (text) turns.push({ role: 'user', text, time: ts })
+  } else if (rec.type === 'PLANNER_RESPONSE') {
+    if (rec.status === 'ERROR') return
+    const text = typeof rec.content === 'string' ? rec.content.trim() : ''
+    if (text) turns.push({ role: 'assistant', text, time: ts })
+  }
+}
+
+export async function parseAntigravityCliTranscriptAsync(filePath) {
+  let raw = ''
+  try { raw = await readFile(filePath, 'utf8') } catch { return [] }
+  const turns = []
+  const lines = raw.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    processAntigravityCliLine(lines[i], turns)
+    if (i > 0 && (i & 255) === 0) await yieldTick()
+  }
+  return mergeConsecutiveAssistantTurns(turns)
+}
+
+function uriToFsPath(uri) {
+  const s = String(uri || '').trim()
+  if (!s) return ''
+  if (s.startsWith('file:')) {
+    try { return fileURLToPath(s) } catch { return s.replace(/^file:\/+/, '') }
+  }
+  return s
+}
+
+function parseAntigravityWorkspaceUris(raw) {
+  if (!raw) return []
+  let list = []
+  try {
+    const parsed = JSON.parse(String(raw))
+    if (Array.isArray(parsed)) list = parsed
+  } catch {
+    if (typeof raw === 'string' && raw.trim()) list = [raw.trim()]
+  }
+  return list.map(uriToFsPath).filter(Boolean)
+}
+
+function parseAntigravityTimeMs(raw, fallbackFile = '') {
+  const s = String(raw || '').trim()
+  if (s && !s.startsWith('0001-01-01')) {
+    const ms = Date.parse(s)
+    if (Number.isFinite(ms) && ms > 0) return ms
+  }
+  if (fallbackFile) {
+    try { return statSync(fallbackFile).mtimeMs || 0 } catch {}
+  }
+  return 0
+}
+
+function extractMatchSnippet(rawText, query, radius = 36) {
+  const text = String(rawText || '').replace(/\s+/g, ' ').trim()
+  const q = String(query || '').trim()
+  if (!text || !q) return ''
+  const idx = text.toLowerCase().indexOf(q.toLowerCase())
+  if (idx < 0) return ''
+  const start = Math.max(0, idx - radius)
+  const end = Math.min(text.length, idx + q.length + radius)
+  let snippet = text.slice(start, end).trim()
+  if (start > 0) snippet = '…' + snippet
+  if (end < text.length) snippet = snippet + '…'
+  return snippet
+}
+
+export function readAntigravityCliTitle(conversationId) {
+  if (!conversationId) return ''
+  const dbPath = path.join(antigravityCliHome(), 'conversation_summaries.db')
+  if (!existsSync(dbPath)) return ''
+  let db
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    // Title sync runs on the main thread. A later sync can retry a busy DB.
+    db.exec('PRAGMA busy_timeout = 0')
+    const row = db.prepare('SELECT title FROM conversation_summaries WHERE conversation_id=?').get(String(conversationId))
+    return typeof row?.title === 'string' ? row.title.trim() : ''
+  } catch {
+    return ''
+  } finally {
+    try { db?.close() } catch {}
+  }
+}
+
+function buildAntigravityCliItem(row, projectDir, transcriptPath, matchSnippet = '') {
+  const workspaces = parseAntigravityWorkspaceUris(row.workspace_uris)
+  const matchedWs = projectDir ? workspaces.find(ws => sameFsPath(projectDir, ws)) : ''
+  const cwd = safeRealpath(matchedWs || workspaces[0] || '')
+  const rawTitle = String(row.title || '').trim()
+  const cleanTitle = rawTitle || summarizeTitle(normalizeText(row.preview || '') || 'Antigravity 会话')
+  const updatedAt = parseAntigravityTimeMs(row.last_modified_time, transcriptPath)
+  const item = {
+    agent: 'Antigravity',
+    nativeId: String(row.conversation_id),
+    source: 'cli',
+    title: cleanTitle.slice(0, 60),
+    cwd,
+    updatedAt,
+    sameProject: Boolean(matchedWs)
+  }
+  if (matchSnippet) item.matchSnippet = matchSnippet
+  return item
+}
+
+function readAntigravityCliSummaryRows(db, limit = 80) {
+  const columns = new Set(db.prepare('PRAGMA table_info(conversation_summaries)').all().map(r => r.name))
+  const optional = key => columns.has(key) ? key : "''"
+  const depthFilter = columns.has('nesting_depth') ? 'AND COALESCE(nesting_depth, 0) = 0' : ''
+  const parentFilter = columns.has('parent_conversation_id') ? "AND COALESCE(parent_conversation_id, '') = ''" : ''
+  const limitSql = Number.isInteger(limit) && limit > 0 ? `LIMIT ${limit}` : ''
+  return db.prepare(
+    `SELECT conversation_id, ${optional('title')} AS title, ${optional('preview')} AS preview,
+            ${optional('workspace_uris')} AS workspace_uris, ${optional('last_modified_time')} AS last_modified_time,
+            COALESCE(step_count, 0) AS step_count
+     FROM conversation_summaries
+     WHERE COALESCE(step_count, 0) > 0 ${parentFilter} ${depthFilter}
+     ORDER BY last_modified_time DESC ${limitSql}`
+  ).all()
+}
+
+export function listAntigravityCliSessions(projectDir = '', waitForLock = false) {
+  const dbPath = path.join(antigravityCliHome(), 'conversation_summaries.db')
+  if (!existsSync(dbPath)) return []
+  let db
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    if (waitForLock) db.exec('PRAGMA busy_timeout = 1000')
+    const rows = readAntigravityCliSummaryRows(db, 0)
+    const out = []
+    for (const row of rows) {
+      if (!row?.conversation_id) continue
+      const transcriptPath = findAntigravityCliTranscript(row.conversation_id)
+      if (!transcriptPath) continue
+      out.push(buildAntigravityCliItem(row, projectDir, transcriptPath))
+      if (out.length >= 80) break
+    }
+    return out
+  } catch {
+    return []
+  } finally {
+    try { db?.close() } catch {}
+  }
+}
+
+function mergeAntigravitySessions(desktopList = [], cliList = []) {
+  const byId = new Map()
+  for (const item of desktopList) {
+    if (item?.nativeId) byId.set(item.nativeId, item)
+  }
+  for (const item of cliList) {
+    if (!item?.nativeId) continue
+    const prev = byId.get(item.nativeId)
+    if (!prev) {
+      byId.set(item.nativeId, item)
+    } else if (!prev.sameProject && item.sameProject) {
+      byId.set(item.nativeId, item)
+    }
+  }
+  return [...byId.values()].sort((a, b) => (Number(b.sameProject) - Number(a.sameProject)) || (b.updatedAt - a.updatedAt))
+}
+
+export async function searchAntigravitySessions(projectDir = '', query = '', searchCli = searchCliHistory) {
+  return (await searchAntigravityWithStatus(projectDir, query, searchCli)).rows
+}
+
+export async function searchAntigravityWithStatus(projectDir = '', query = '', searchCli = searchCliHistory, listDesktop = listDesktopSessions) {
+  const term = String(query || '').trim()
+  const lowerTerm = term.toLowerCase()
+  const [desktop, cli] = await Promise.allSettled([
+    Promise.resolve().then(() => listDesktop(projectDir)),
+    Promise.resolve().then(() => searchCli(projectDir, term))
+  ])
+  const desktopHits = desktop.status === 'fulfilled'
+    ? desktop.value.filter(it => !term ||
+      String(it.title || '').toLowerCase().includes(lowerTerm) ||
+      String(it.cwd || '').toLowerCase().includes(lowerTerm)
+    ) : []
+  const failed = []
+  if (desktop.status === 'rejected') failed.push('桌面端')
+  if (cli.status === 'rejected') failed.push('CLI')
+  return {
+    rows: mergeAntigravitySessions(desktopHits, cli.status === 'fulfilled' ? cli.value : []),
+    error: failed.length ? `Antigravity ${failed.join('、')} 搜索失败，请刷新重试。` : ''
+  }
+}
+
+export async function searchCliHistory(projectDir, term) {
+  if (!term) return listAntigravityCliSessions(projectDir, true)
+  const lowerTerm = term.toLowerCase()
+  const cliHits = []
+  const dbPath = path.join(antigravityCliHome(), 'conversation_summaries.db')
+  if (existsSync(dbPath)) {
+    let db
+    let allRows = []
+    const indexedSteps = new Map()
+    const ftsMatchSnippet = new Map()
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true })
+      db.exec('PRAGMA busy_timeout = 1000')
+      allRows = readAntigravityCliSummaryRows(db, 0)
+      const hasFts = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations_fts'").get())
+      if (hasFts) {
+        const ftsCols = new Set(db.prepare('PRAGMA table_info(conversations_fts)').all().map(r => r.name))
+        const stepExpr = ftsCols.has('step_count') ? 'MAX(COALESCE(step_count, 0))' : '0'
+        for (const r of db.prepare(`SELECT conversation_id, ${stepExpr} AS steps FROM conversations_fts GROUP BY conversation_id`).all()) {
+          if (r?.conversation_id) indexedSteps.set(String(r.conversation_id), Number(r.steps) || 0)
+        }
+        const searchFields = ['title', 'workspace', 'project', 'user_body', 'agent_body'].filter(c => ftsCols.has(c))
+        if (searchFields.length) {
+          // unicode61 MATCH cannot preserve arbitrary substrings (including CJK).
+          // Stream matching chunks in the worker rather than materializing every body.
+          const where = searchFields.map(f => `instr(lower(${f}), lower(?)) > 0`).join(' OR ')
+          const selectCols = ['conversation_id', ...(['user_body', 'agent_body', 'title'].filter(c => ftsCols.has(c)))]
+          const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM conversations_fts WHERE ${where}`).iterate(...Array(searchFields.length).fill(term))
+          for (const r of rows) {
+            const cid = String(r?.conversation_id || '')
+            if (!cid) continue
+            const existing = ftsMatchSnippet.get(cid)
+            if (existing) continue
+            const snippet =
+              extractMatchSnippet(r.user_body, term) ||
+              extractMatchSnippet(r.agent_body, term) ||
+              ''
+            ftsMatchSnippet.set(cid, snippet)
+          }
+        }
+      }
+    } finally {
+      try { db?.close() } catch {}
+    }
+
+    for (const row of allRows) {
+      const cid = String(row?.conversation_id || '')
+      if (!cid) continue
+      const transcriptPath = findAntigravityCliTranscript(cid)
+      if (!transcriptPath) continue
+
+      const item = buildAntigravityCliItem(row, projectDir, transcriptPath)
+      const metaMatched =
+        String(row.title || '').toLowerCase().includes(lowerTerm) ||
+        item.cwd.toLowerCase().includes(lowerTerm) ||
+        String(row.preview || '').toLowerCase().includes(lowerTerm) ||
+        String(row.workspace_uris || '').toLowerCase().includes(lowerTerm)
+
+      if (ftsMatchSnippet.has(cid) || metaMatched) {
+        const snippet = ftsMatchSnippet.get(cid) || (!item.title.toLowerCase().includes(lowerTerm) &&
+          (extractMatchSnippet(row.title, term) || extractMatchSnippet(normalizeText(row.preview || ''), term)))
+        if (snippet) item.matchSnippet = snippet
+        cliHits.push(item)
+        continue
+      }
+
+      const ftsSteps = indexedSteps.get(cid)
+      const ftsStale = ftsSteps === undefined || (Number(row.step_count) || 0) > ftsSteps
+      if (ftsStale) {
+        const turns = await readCliTurns(cid)
+        let hitSnippet = ''
+        for (const t of turns) {
+          hitSnippet = extractMatchSnippet(t.text, term)
+          if (hitSnippet) break
+        }
+        if (hitSnippet) {
+          item.matchSnippet = hitSnippet
+          cliHits.push(item)
+        }
+      }
+    }
+  }
+
+  return cliHits
 }
 
 export function listCodexSessions(projectDir = '', query = '') {
@@ -335,7 +717,7 @@ export function listCodexSessions(projectDir = '', query = '') {
         archived: Boolean(r.archived),
         cwd: normCwd || r.cwd || '',
         updatedAt,
-        sameProject: Boolean(normTarget && normCwd && normTarget === normCwd)
+        sameProject: sameFsPath(normTarget, normCwd)
       })
     }
     return out
@@ -383,23 +765,26 @@ function listClaudeSessions(projectDir = '') {
   }
 }
 
-export async function listExternalSessions(projectDir = '') {
-  const [agList, codexList, claudeList] = await Promise.all([
+export async function listExternalSessions(projectDir = '', listCli = listAntigravityCliSessions) {
+  const [agDesktopList, agCliList, codexList, claudeList] = await Promise.all([
     listDesktopSessions(projectDir).catch(() => []),
+    Promise.resolve().then(() => listCli(projectDir, '')).catch(() => []),
     Promise.resolve(listCodexSessions(projectDir)),
     Promise.resolve(listClaudeSessions(projectDir))
   ])
+  const agList = mergeAntigravitySessions(agDesktopList, agCliList)
   const all = [...codexList, ...agList, ...claudeList]
   return all.sort((a, b) => (Number(b.sameProject) - Number(a.sameProject)) || (b.updatedAt - a.updatedAt))
 }
 
-export async function loadExternalSessionTurns(agent, nativeId, cwd = '') {
+export async function loadExternalSessionTurns(agent, nativeId, cwd = '', source = '') {
   let turns = []
   if (agent === 'Codex') {
     const rollout = findCodexRollout(nativeId)
     if (rollout) turns = await parseCodexRolloutAsync(rollout)
   } else if (agent === 'Antigravity') {
-    turns = (await readDesktopHistory(nativeId).catch(() => null)) || []
+    const cli = source === 'cli' || (!source && isLocalAgCli({ agent, native: nativeId }))
+    turns = cli ? await readCliTurns(nativeId) : (await readDesktopHistory(nativeId).catch(() => null)) || []
   } else if (agent === 'Claude') {
     const transcript = findClaudeTranscript(nativeId, cwd)
     if (transcript) turns = await parseClaudeTranscriptAsync(transcript)
@@ -521,12 +906,13 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
   for (const row of sessions) {
     const agent = String(row.agent || '').split(':')[0]
     const nativeId = row.native
+    const cli = isLocalAgCli(row) || row.agent.startsWith('Antigravity:cli:')
     if (!agent || !nativeId || busyAgents.has(agent)) continue
 
     // Auto-sync concise title generated by native Antigravity/Codex/Claude clients when room title is not yet named
     if (!titleResolved) {
       let extTitle = ''
-      if (agent === 'Antigravity') extTitle = await readAgTitle(nativeId).catch(() => '')
+      if (agent === 'Antigravity') extTitle = cli ? readAntigravityCliTitle(nativeId) : await readAgTitle(nativeId).catch(() => '')
       else if (agent === 'Codex') extTitle = readCodex(nativeId)
       else if (agent === 'Claude') extTitle = readClaude(nativeId, cwd)
       // Titles that merely echo the first message (older OminiHive builds wrote those) aren't smart titles.
@@ -548,7 +934,7 @@ export async function syncRoomExternal(store, roomId, busyAgents = new Set(), de
       const transcript = findClaudeTranscript(nativeId, cwd)
       if (transcript) turns = await cachedParseAsync(transcript, parseClaudeTranscriptAsync)
     } else if (agent === 'Antigravity') {
-      turns = await readAgHistory(nativeId).catch(() => null)
+      turns = cli ? await readCliTurns(nativeId) : await readAgHistory(nativeId).catch(() => null)
     }
     if (!turns || !turns.length) continue
 

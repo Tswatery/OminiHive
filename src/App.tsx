@@ -104,6 +104,7 @@ declare global {
       renameRoom(id: string, title: string): Promise<void>
       externalSessions(projectId: string): Promise<ExternalSessionItem[]>
       searchCodexSessions(projectId: string, query: string): Promise<ExternalSessionItem[]>
+      searchAntigravitySessions(projectId: string, query: string): Promise<{ rows: ExternalSessionItem[]; error: string }>
       importSharedChat(projectId: string, url: string): Promise<string>
       importSession(projectId: string, item: ExternalSessionItem): Promise<string>
       volcQuota(): Promise<QuotaResult>

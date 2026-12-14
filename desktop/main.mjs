@@ -22,7 +22,8 @@ import { initClients, inventory, updates, upgrade, isUpgrading, binary, dirs } f
 import { ccSwitchSummary } from './ccswitch.mjs'
 import { listFiles, listSubdirs, previewFile, listAgentSkills, resolveLocalFilePath, getGitStatus, getFileDiff, opensAsProgram } from './workspace.mjs'
 import { checkAppUpdate } from './app-update.mjs'
-import { syncRoomExternal, listCodexSessions, listExternalSessions, loadExternalSessionTurns, findClaudeTranscript } from './sync.mjs'
+import { createHistorySearch } from './history-search.mjs'
+import { antigravityRoute, LOCAL_AG_CLI, syncRoomExternal, listCodexSessions, searchAntigravityWithStatus, listExternalSessions, loadExternalSessionTurns, findClaudeTranscript } from './sync.mjs'
 import { generateTitleWithCodex, looksLikeSmartTitle, appendClaudeTitle } from './auto-title.mjs'
 import { distillRoomBoard } from './board-distill.mjs'
 import { formatWorkspaceFactsBlock } from './context-facts.mjs'
@@ -593,6 +594,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
   }
   changed()
   let runs
+  let agRoute
   let savedImages
   try {
     const contextMode = options?.contextMode === 'isolated' ? 'isolated' : 'shared'
@@ -615,8 +617,12 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
   const freshAgents = new Set()
   for (const agent of agents) {
     const pv = prefs?.[agent]?.provider || ''
-    if (pv) {
-      sessionKeys[agent] = agent === 'Antigravity' ? 'Antigravity:cli:' + pv : `${agent}:p:${pv}`
+    if (agent === 'Antigravity') {
+      agRoute = await antigravityRoute(store.listSessions(room), pv,
+        () => desktopApp() ? antigravityDesktopSessionKey() : 'Antigravity')
+      sessionKeys[agent] = agRoute.key
+    } else if (pv) {
+      sessionKeys[agent] = agent + ':p:' + pv
     } else if (agent === 'Claude') {
       try {
         const cfgFile = path.join(homedir(), '.claude', 'settings.json')
@@ -629,8 +635,6 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
           }
         }
       } catch {}
-    } else if (agent === 'Antigravity' && desktopApp()) {
-      sessionKeys.Antigravity = await antigravityDesktopSessionKey()
     }
     if (prefs?.[agent]?.fresh) freshAgents.add(agent)
   }
@@ -683,6 +687,7 @@ async function runAgents({ room, text, agents, targetAgents, allowWrite, modelOr
         effort: ef,
         fast,
         providerId: pv,
+        agRoute: item.agent === 'Antigravity' ? agRoute : undefined,
         write: canWrite,
         access,
         signal: controller.signal,
@@ -876,13 +881,20 @@ else app.whenReady().then(async () => {
     const st = store.roomTitleState(id)
     if (st?.title) void writeBackTitle(id, st.title, { custom: true })
   })
+  // Listing and typing must not supersede each other's worker requests.
+  const listCli = createHistorySearch()
   handle('externalSessions', async projectId => {
     const proj = store.get('SELECT dir FROM projects WHERE id=?', projectId)
-    return listExternalSessions(proj?.dir || '')
+    return listExternalSessions(proj?.dir || '', listCli)
   })
   handle('searchCodexSessions', (projectId, query) => {
     const project = store.get('SELECT dir FROM projects WHERE id=?', projectId)
     return listCodexSessions(project?.dir || '', query)
+  })
+  const searchCli = createHistorySearch()
+  handle('searchAntigravitySessions', async (projectId, query) => {
+    const project = store.get('SELECT dir FROM projects WHERE id=?', projectId)
+    return searchAntigravityWithStatus(project?.dir || '', query, searchCli)
   })
   handle('importSharedChat', async (projectId, url) => {
     const chat = await readSharedChat(url, (endpoint, options) => net.fetch(endpoint, options))
@@ -896,11 +908,13 @@ else app.whenReady().then(async () => {
     const agent = String(item?.agent || '')
     const nativeId = String(item?.nativeId || '')
     if (!agent || !nativeId) throw Error('无效的会话参数')
-    const turns = await loadExternalSessionTurns(agent, nativeId, proj.dir)
-    if (agent === 'Codex' && !turns.length) throw Error('本机会话索引中有此记录，但未读到可导入的消息。')
+    const cli = agent === 'Antigravity' && item?.source === 'cli'
+    const turns = await loadExternalSessionTurns(agent, nativeId, proj.dir, cli ? 'cli' : 'desktop')
+    if ((agent === 'Codex' || agent === 'Antigravity') && !turns.length) throw Error('本机会话索引中有此记录，但未读到可导入的消息。')
     const roomId = store.importRoom(projectId, {
       agent,
       nativeId,
+      sessionKey: cli ? LOCAL_AG_CLI : agent,
       title: item?.title || `导入自 ${agent}`,
       turns
     })

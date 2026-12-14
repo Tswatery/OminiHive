@@ -14,6 +14,8 @@ export type ExternalSessionItem = {
   updatedAt: number
   archived?: boolean
   sameProject: boolean
+  source?: 'cli'
+  matchSnippet?: string
 }
 
 function relativeTime(ms: number) {
@@ -59,9 +61,11 @@ export function ImportSessionModal({
   const [shareUrl, setShareUrl] = useState('')
   const shareMode = agentFilter === 'share'
   const [searchResult, setSearchResult] = useState<{ key: string; rows: ExternalSessionItem[]; error?: string } | null>(null)
+  const [agSearchResult, setAgSearchResult] = useState<{ key: string; rows: ExternalSessionItem[]; error?: string } | null>(null)
   const [refreshVersion, setRefreshVersion] = useState(0)
   const term = query.trim()
   const searchCodex = open && !shareMode && Boolean(term) && (agentFilter === 'all' || agentFilter === 'Codex')
+  const searchAg = open && !shareMode && Boolean(term) && (agentFilter === 'all' || agentFilter === 'Antigravity')
   const searchKey = JSON.stringify([projectId, term, refreshVersion])
 
   useEffect(() => {
@@ -77,6 +81,20 @@ export function ImportSessionModal({
     }, 180)
     return () => { active = false; clearTimeout(timer) }
   }, [searchCodex, projectId, term, searchKey])
+
+  useEffect(() => {
+    if (!searchAg) return
+    let active = true
+    const timer = setTimeout(async () => {
+      try {
+        const { rows, error } = await window.hive.searchAntigravitySessions(projectId, term)
+        if (active) setAgSearchResult({ key: searchKey, rows, error })
+      } catch (e) {
+        if (active) setAgSearchResult({ key: searchKey, rows: [], error: cleanError(e) })
+      }
+    }, 180)
+    return () => { active = false; clearTimeout(timer) }
+  }, [searchAg, projectId, term, searchKey])
 
   async function refresh() {
     if (!projectId) return
@@ -108,13 +126,18 @@ export function ImportSessionModal({
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase()
-    const rows = searchCodex ? [...(searchResult?.key === searchKey ? searchResult.rows : []), ...items.filter(it => it.agent !== 'Codex')] : items
+    const base = items.filter(it => !(searchCodex && it.agent === 'Codex') && !(searchAg && it.agent === 'Antigravity'))
+    const codexRows = searchCodex && searchResult?.key === searchKey ? searchResult.rows : []
+    const agRows = searchAg && agSearchResult?.key === searchKey ? agSearchResult.rows : []
+    const rows = (searchCodex || searchAg)
+      ? [...codexRows, ...agRows, ...base].sort((a, b) => (Number(b.sameProject) - Number(a.sameProject)) || (b.updatedAt - a.updatedAt))
+      : items
     return rows.filter(it => {
       if (agentFilter !== 'all' && it.agent !== agentFilter) return false
-      if (q && it.agent !== 'Codex' && !it.title.toLowerCase().includes(q) && !it.cwd.toLowerCase().includes(q)) return false
+      if (q && it.agent !== 'Codex' && it.agent !== 'Antigravity' && !it.title.toLowerCase().includes(q) && !it.cwd.toLowerCase().includes(q)) return false
       return true
     })
-  }, [items, agentFilter, query, searchCodex, searchKey, searchResult])
+  }, [items, agentFilter, query, searchCodex, searchAg, searchKey, searchResult, agSearchResult])
 
   async function handleImport(item: ExternalSessionItem) {
     if (importingId) return
@@ -149,6 +172,11 @@ export function ImportSessionModal({
 
   const sameCount = matches.filter(x => x.sameProject).length
   const filtered = onlySameProject ? matches.filter(it => it.sameProject) : matches
+  const searching = (searchCodex && searchResult?.key !== searchKey) || (searchAg && agSearchResult?.key !== searchKey)
+  const searchErrors = [
+    searchCodex && searchResult?.key === searchKey ? searchResult.error : '',
+    searchAg && agSearchResult?.key === searchKey ? agSearchResult.error : ''
+  ].filter(Boolean)
 
   return (
     <Dialog.Root open={open} onOpenChange={next => { if (!importingId) onOpenChange(next) }}>
@@ -210,17 +238,25 @@ export function ImportSessionModal({
           <Search size={14} />
           <input
             type="text"
-            placeholder="搜索会话标题或目录…"
+            placeholder={agentFilter === 'Codex' ? '搜索标题、首条消息、项目或目录…'
+              : agentFilter === 'Claude' ? '搜索标题或目录…'
+              : '搜索标题、目录或 Antigravity CLI 正文…'}
             value={query}
             onChange={e => setQuery(e.target.value)}
           />
         </div>
 
-        {searchCodex && searchResult?.key === searchKey && searchResult.error && <div className="import-error">{searchResult.error}</div>}
+        {searchErrors.length > 0 && <div className="import-error">{searchErrors.join('；')}</div>}
 
 
         <ScrollArea className="import-list" variant="input" insetTop={4} insetBottom={4}>
-          {searchCodex && searchResult?.key !== searchKey ? <div className="import-empty">正在搜索全部本机 Codex 会话…</div> : loading && items.length === 0 ? (
+          {searching ? <div className="import-empty">
+            {agentFilter === 'Codex'
+              ? '正在搜索全部本机 Codex 会话…'
+              : agentFilter === 'Antigravity'
+                ? '正在搜索全部本机 Antigravity 会话…'
+                : '正在搜索全部本机历史会话…'}
+          </div> : loading && items.length === 0 ? (
             <div className="import-empty">正在读取本机 Codex / Antigravity / Claude 会话…</div>
           ) : filtered.length === 0 ? (
             <div className="import-empty">
@@ -240,8 +276,13 @@ export function ImportSessionModal({
                       {item.archived && <em className="import-badge">已归档</em>}
                       {item.sameProject && <em className="import-badge">本项目</em>}
                     </div>
+                    {item.matchSnippet && (
+                      <div className="import-row-snippet" title={item.matchSnippet}>
+                        {item.matchSnippet}
+                      </div>
+                    )}
                     <div className="import-row-meta">
-                      <span>{item.agent}</span>
+                      <span>{item.agent}{item.source === 'cli' ? ' CLI' : ''}</span>
                       {item.cwd && (
                         <span className="import-row-dir" title={item.cwd}>
                           <Folder size={11} />
