@@ -24,7 +24,7 @@ export type GitStatusResult = {
 export type PreviewResult =
   | { kind: 'image'; name: string; path: string; size: number; dataUrl: string }
   | { kind: 'pdf'; name: string; path: string; size: number; dataUrl: string }
-  | { kind: 'markdown' | 'text'; name: string; path: string; ext: string; size: number; truncated?: boolean; content: string }
+  | { kind: 'markdown' | 'text'; name: string; path: string; ext: string; size: number; truncated?: boolean; content: string; range?: { startLine: number; endLine: number } }
   | { kind: 'binary'; name: string; path: string; size: number; note?: string }
 
 function GitStatusBadge({ code }: { code?: 'M' | 'A' | 'D' | 'R' | 'U' }) {

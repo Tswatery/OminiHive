@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import path from 'node:path'
 import {
   managedCodex, managedGemini, managedOpenCode, managedQwen, managedOpenClaw,
-  managedPi, managedDeepSeek, managedMiniMax, managedOhMyPi, installClient
+  managedPi, managedDeepSeek, managedMiniMax, managedOhMyPi, userOmp, installClient, compareVersion, version
 } from './upgrade.mjs'
 import {
   IS_MAC, IS_WIN, buildSearchDirs, candidateExecutablePaths,
@@ -41,7 +41,7 @@ export const installHints = {
   Pi: '通过 npm 安装',
   MiniMax: IS_WIN ? '通过 npm (@minimax-ai/code / mcode) 安装' : '安装时运行官方安装脚本，失败时改用 npm',
   DeepSeek: '通过 npm (@deepseek-ai/dsh) 安装',
-  OhMyPi: IS_WIN ? '通过 npm (@oh-my-pi/pi-coding-agent / omp) 安装' : '安装时运行 omp 官方安装脚本，失败时改用 npm',
+  OhMyPi: IS_WIN ? '通过官方脚本 (omp.sh) 安装' : '安装时运行 omp 官方安装脚本，失败时改用 npm',
   WorkBuddy: '自动复用本机 WorkBuddy.app 内置 CLI 或独立 codebuddy CLI'
 }
 
@@ -64,21 +64,14 @@ const releases = {
   OpenClaw: 'https://registry.npmjs.org/openclaw/latest',
   Pi: 'https://registry.npmjs.org/@mariozechner/pi-coding-agent/latest',
   DeepSeek: 'https://registry.npmjs.org/@deepseek-ai/dsh/latest',
-  OhMyPi: 'https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/latest'
+  OhMyPi: IS_WIN
+    ? 'https://build.stencil.so/api/products/omp/latest/' + (process.arch === 'arm64' ? 'windows-arm64' : 'windows-x86_64') + '?channel=stable'
+    : 'https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/latest'
 }
 
 let installed = {}, initial, checking, last = []
-const version = s => s.match(/\d+\.\d+\.\d+(?:-[\w.-]+)?/)?.[0]
 
-function compare(a, b) {
-  const [core, pre] = a.split('-'), [other, suffix] = b.split('-')
-  for (let i = 0; i < 3; i++) {
-    const diff = Number(core.split('.')[i]) - Number(other.split('.')[i])
-    if (diff) return diff
-  }
-  if (!pre || !suffix) return Number(!pre) - Number(!suffix)
-  return pre.localeCompare(suffix, 'en', { numeric: true })
-}
+const compare = compareVersion
 
 async function discover(agent) {
   const candidates = dirs.flatMap(dir => candidateExecutablePaths(dir, names[agent]))
@@ -101,6 +94,10 @@ async function discover(agent) {
   if (agent === 'DeepSeek') candidates.unshift(managedDeepSeek)
   if (agent === 'MiniMax') candidates.unshift(managedMiniMax)
   if (agent === 'OhMyPi') candidates.unshift(managedOhMyPi)
+  if (agent === 'OhMyPi' && IS_WIN) {
+    // Also discover the standalone executable installed by earlier Windows builds.
+    candidates.unshift(userOmp, path.join(path.dirname(managedOhMyPi), 'omp.exe'))
+  }
 
   const seen = new Set()
   const rows = await Promise.all(candidates.map(async file => {
@@ -182,9 +179,9 @@ export async function updates() {
         })
         if (!res.ok) throw Error(`HTTP ${res.status}`)
         const stdout = await res.text()
-        const raw = row.agent === 'Claude'
-          ? stdout
-          : JSON.parse(stdout)[row.agent === 'Codex' ? 'tag_name' : 'version']
+        const data = row.agent === 'Claude' ? null : JSON.parse(stdout)
+        const raw = row.agent === 'Claude' ? stdout : row.agent === 'Codex' ? data.tag_name
+          : row.agent === 'OhMyPi' && IS_WIN ? data?.build?.version : data.version
         const latest = version(raw)
         if (!latest) throw Error()
         const current = row.candidates[0]?.version

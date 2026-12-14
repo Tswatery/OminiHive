@@ -1,5 +1,7 @@
 // Renderer-side pure logic. Node 22.6+ strips TS types natively, so these .ts modules import directly.
 import test from 'node:test'
+import { isLocalFileHref, normalizeLineHref, resolveClientAbsPath } from '../src/filePresentation.ts'
+import { defaultUrlTransform } from 'react-markdown'
 import assert from 'node:assert/strict'
 import { parseStepsWithMeta, buildTimelineSegments, summarizeStepGroup, fenceSafeCut, extractStepImages } from '../src/steps.ts'
 import { cleanError } from '../src/errors.ts'
@@ -708,4 +710,35 @@ test('Codex ::browser-complete directives fold into browser steps without splitt
   // Directives inside fenced code blocks must stay untouched
   const withFence = '示例：\n```\n::browser-complete{title="保留代码块"}\n```\n::browser-complete{title="应被移除"}'
   assert.equal(stripCodexDirectives(withFence), '示例：\n```\n::browser-complete{title="保留代码块"}\n```')
+})
+
+test('Markdown paths preserve drive, file URL, UNC share and POSIX root without double decoding', () => {
+  const base = 'D:\\Projects\\OminiHive'
+  assert.equal(resolveClientAbsPath('./desktop/upgrade.mjs#L251', base), 'D:/Projects/OminiHive/desktop/upgrade.mjs#L251')
+  for (const p of ['E:\\中文 文件\\a.ts', 'file:///E:/中文%20文件/a.ts', '/E:/中文 文件/a.ts', 'E:/中文 文件/a.ts']) {
+    assert.equal(resolveClientAbsPath(p, base), 'E:/中文 文件/a.ts')
+  }
+  assert.equal(resolveClientAbsPath('..\\..\\..\\a.ts', base), 'D:/a.ts')
+  assert.equal(resolveClientAbsPath('../a', '\\\\host\\share\\repo'), '//host/share/a')
+  assert.equal(resolveClientAbsPath('../a', '/Users/test/repo'), '/Users/test/a')
+  assert.equal(resolveClientAbsPath('file:///Users/lin/a.ts', base), '/Users/lin/a.ts')
+  assert.equal(resolveClientAbsPath('foo%20bar.ts', base, { decode: false }), 'D:/Projects/OminiHive/foo%20bar.ts')
+  assert.equal(resolveClientAbsPath('file:///D:/foo%20bar.ts', base, { decode: false }), 'D:/foo bar.ts')
+
+  for (const local of [
+    'D:/Projects/OminiHive', 'D:\\Projects\\OminiHive', 'D:%5CProjects%5COminiHive',
+    'D:/Projects/OminiHive/Makefile', '\\\\host\\share\\repo',
+    './src', '../desktop', '/Users/lin/code', '~/docs', 'desktop/upgrade.mjs#L88', 'file:///D:/a',
+    'README', 'Makefile', 'src/components', 'src\\components', 'src/Makefile:12',
+    'upgrade.mjs:251', 'Dockerfile:5:2', '%5C%5Chost%5Cshare%5Crepo'
+  ]) {
+    assert.equal(isLocalFileHref(local), true, local)
+  }
+  for (const nonLocal of ['https://example.com/a.ts', 'mailto:a@b.com', '#heading', 'plain-word', '',
+    'javascript:alert(1)', 'data:text/plain,hello', 'tel:123', '//example.org/docs', 'custom://docs/file.ts']) {
+    assert.equal(isLocalFileHref(nonLocal), false, nonLocal)
+  }
+  assert.equal(defaultUrlTransform(normalizeLineHref('upgrade.mjs:251')), './upgrade.mjs:251')
+  assert.equal(defaultUrlTransform(normalizeLineHref('Makefile:12:5')), './Makefile:12:5')
+  assert.equal(defaultUrlTransform(normalizeLineHref('javascript:123')), '')
 })

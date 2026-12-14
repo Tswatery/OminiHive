@@ -1,9 +1,11 @@
 import { test } from 'node:test'
+import { resolveClientAbsPath } from '../src/filePresentation.ts'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, symlinkSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir, homedir } from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { previewFile, opensAsProgram, isSensitivePath, resolveLocalFilePath, listAgentSkills } from '../desktop/workspace.mjs'
 
 test('预览拒绝命名管道和设备文件，不会卡住主进程', { skip: process.platform === 'win32' }, async () => {
@@ -67,7 +69,7 @@ test('listAgentSkills 扫描 ~/.agents/skills、软链接和项目级 .agents/sk
     mkdirSync(path.join(fakeProj, '.agents', 'skills', 'proj-only'), { recursive: true })
     mkdirSync(externalSkill, { recursive: true })
     writeFileSync(path.join(externalSkill, 'SKILL.md'), '---\nname: cua-driver\ndescription: Drive GUI apps\n---\n')
-    symlinkSync(externalSkill, path.join(fakeHome, '.agents', 'skills', 'cua-driver'), 'dir')
+    symlinkSync(externalSkill, path.join(fakeHome, '.agents', 'skills', 'cua-driver'), process.platform === 'win32' ? 'junction' : 'dir')
     writeFileSync(path.join(fakeHome, '.gemini', 'config', 'skills', 'paper-writer', 'SKILL.md'), '---\nname: paper-writer\ndescription: Write papers\n---\n')
     writeFileSync(path.join(fakeProj, '.agents', 'skills', 'proj-only', 'SKILL.md'), '---\nname: proj-only\ndescription: Local skill\n---\n')
 
@@ -79,4 +81,53 @@ test('listAgentSkills 扫描 ~/.agents/skills、软链接和项目级 .agents/sk
     }
     assert.ok(skills.Antigravity.some(s => s.name === 'paper-writer' && s.source === 'Antigravity 配置'))
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test('Markdown link opens the real file via the desktop preview resolver', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'hive-mdlink-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(path.join(root, 'desktop'), { recursive: true })
+  const file = path.join(root, 'desktop', 'upgrade.mjs')
+  writeFileSync(file, 'line1\nline2\nline3')
+  const link = resolveClientAbsPath('./desktop/upgrade.mjs#L2', root)
+  const result = await previewFile(root, link)
+  assert.equal(result.path, file)
+  assert.deepEqual(result.range, { startLine: 2, endLine: 2 })
+  if (process.platform === 'win32') assert.equal((await previewFile(root, '/' + link)).path, file)
+})
+
+test('folder links, line ranges, encoded hashes and literal filenames stay distinct', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'preview-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  assert.deepEqual(await previewFile(dir, './'), { kind: 'directory', path: dir })
+  const demo = path.join(dir, 'demo.md')
+  writeFileSync(demo, 'a\nb\nc')
+  assert.equal((await previewFile(dir, 'demo.md')).kind, 'markdown')
+  const result = await previewFile(dir, 'demo.md#L2-L3')
+  assert.equal(result.kind, 'text')
+  assert.deepEqual(result.range, { startLine: 2, endLine: 3 })
+  assert.deepEqual((await previewFile(dir, 'demo.md%23L2-L3')).range, { startLine: 2, endLine: 3 })
+  assert.deepEqual((await previewFile(dir, pathToFileURL(demo).href + '#L2-L3')).range, { startLine: 2, endLine: 3 })
+  assert.deepEqual((await previewFile(dir, 'demo.md:2:5')).range, { startLine: 2, endLine: 2 })
+  assert.equal((await previewFile(dir, 'demo.md#L0')).range, undefined)
+  writeFileSync(path.join(dir, 'demo.md#L2'), 'literal')
+  const literal = await previewFile(dir, 'demo.md#L2')
+  assert.equal(literal.content, 'literal')
+  assert.equal(literal.range, undefined)
+})
+
+test('renderer and desktop decode a Markdown path only once, including encoded separators', async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'link-encoding-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(path.join(root, 'src'))
+  writeFileSync(path.join(root, 'src', 'demo.md'), 'nested')
+  const literal = path.join(root, 'src%2Fdemo.md')
+  const link = resolveClientAbsPath('./src%252Fdemo.md', root)
+  for (const input of [link, pathToFileURL(literal).href, 'src%252Fdemo.md']) {
+    assert.equal(resolveLocalFilePath(root, input), literal)
+  }
+  writeFileSync(literal, 'literal')
+  const result = await previewFile(root, link + '#L1')
+  assert.equal(result.content, 'literal')
+  assert.equal(result.range.startLine, 1)
 })

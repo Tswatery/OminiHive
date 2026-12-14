@@ -6937,6 +6937,29 @@ progress.quota-mini-progress::-moz-progress-bar {
   background: var(--write-soft);
 }
 
+.preview-code-row.linked {
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+.preview-code-row.linked:not(.selected):not(.noted) {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.preview-code-row.linked .preview-line-no,
+.preview-range {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.preview-range {
+  background: var(--accent-soft);
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 .preview-line-no {
   position: relative;
   flex: none;

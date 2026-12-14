@@ -93,3 +93,50 @@ export function shortenPathsInText(text: string, projectDir?: string): string {
   if (proj && proj.length > 1) out = out.split(proj + '/').join('')
   return out.replace(/(^|[\s"'(=:])\/Users\/[^/\s"']+\//g, '$1~/')
 }
+
+const PROJECT_FILE = /^(?:README|Makefile|Dockerfile|LICENSE|CHANGELOG|CONTRIBUTING|NOTICE|COPYING|Gemfile|Procfile)$/i
+
+// A bare "file.ts:20" looks like a URL scheme to Markdown. Make the path explicit
+// before its URL filter runs, without allowing arbitrary protocols.
+export function normalizeLineHref(href: string): string {
+  const match = /^([^:/\\?#]+):\d+(?::\d+)?$/.exec(href)
+  return match && (PROJECT_FILE.test(match[1]) || /\.[a-z0-9]{1,12}$/i.test(match[1]))
+    ? './' + href : href
+}
+
+export function isLocalFileHref(href?: string): boolean {
+  if (!href) return false
+  if (/^(?:file:\/\/|[a-z]:(?:[\\/]|%5c)|\\\\|%5c%5c)/i.test(href)) return true
+  const local = normalizeLineHref(href)
+  if (/^(?:[a-z][a-z0-9+.-]*:|#|\?|\/\/)/i.test(local)) return false
+  const file = local.split(/[?#]/, 1)[0]
+  return /[\\/]|%5c/i.test(file) || PROJECT_FILE.test(file) || /\.[a-z0-9]{1,12}(?::\d+(?::\d+)?)?$/i.test(file)
+}
+
+// Keep Windows drives and UNC shares intact when resolving Markdown links in the renderer.
+export function resolveClientAbsPath(raw: string, projectDir = '', opts?: { decode?: boolean }): string {
+  let p = raw.trim()
+  if (!p) return ''
+  const isFileUrl = /^file:\/\//i.test(p)
+  if (isFileUrl) {
+    p = p.slice(7).replace(/^localhost\//i, '/')
+    if (!/^(?:\/|[a-z]:)/i.test(p)) p = '//' + p
+  }
+  // Without a project root a relative reference stays encoded for the desktop resolver.
+  if (isFileUrl || (opts?.decode !== false && (projectDir || /^(?:\/|[a-z]:|\\\\|~\/|%5c%5c)/i.test(p)))) {
+    try { p = decodeURIComponent(p) } catch { /* literal percent sign */ }
+  }
+  const base = projectDir.replace(/\\/g, '/')
+  if (/^(?:\/?[a-z]:[\\/]|\\\\)/i.test(p) || /^(?:[a-z]:\/|\/\/)/i.test(base)) {
+    p = p.replace(/\\/g, '/').replace(/^\/([a-z]:\/)/i, '$1')
+  }
+  if (/^(?:\/|[a-z]:\/|~(?:\/|$))/i.test(p) || !base) return p
+  const root = base.match(/^(?:[a-z]:\/|\/\/[^/]+\/[^/]+\/?|\/)/i)?.[0] || ''
+  const out: string[] = []
+  for (const seg of (base.slice(root.length) + '/' + p).split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') out.pop()
+    else out.push(seg)
+  }
+  return (root && !root.endsWith('/') ? root + '/' : root) + out.join('/')
+}
