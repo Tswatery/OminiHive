@@ -1,12 +1,47 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { createCatalog, configContentFingerprint } from '../desktop/catalog.mjs'
+import { harnessConfigFiles, parseOmpModels } from '../desktop/harness-models.mjs'
 
 const model = { id: 'gpt-x', label: 'GPT X', isDefault: true, efforts: ['low', 'high'] }
+
+test('OMP registry writes during discovery do not invalidate its own result, but later changes do', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'hive-omp-registry-'))
+  try {
+    const files = harnessConfigFiles('OhMyPi').map(file => path.basename(file))
+    assert.deepEqual(files, ['config.yml', 'models.yml'])
+    const db = path.join(dir, 'models.db-wal')
+    const stamp = () => JSON.stringify(configContentFingerprint('OhMyPi', db))
+    let calls = 0, config = 'initial'
+    const load = async () => {
+      writeFileSync(db, Buffer.alloc(++calls))
+      if (calls === 3) config = 'edited while loading'
+      return parseOmpModels(JSON.stringify({ models: [
+        { id: 'fixed', thinking: [] }, { id: 'unspecified' }, { id: 'disabled', thinking: ['off'] }
+      ] }))
+    }
+    const catalog = createCatalog(dir, load, () => config, stamp)
+    const rows = await catalog.get('OhMyPi')
+    assert.deepEqual(rows[0].efforts, [])
+    assert.ok(rows[1].efforts.length)
+    assert.deepEqual(rows[2].efforts, [])
+    assert.deepEqual(await catalog.get('OhMyPi'), rows)
+    assert.equal(calls, 1)
+    const reopened = createCatalog(dir, load, () => config, stamp)
+    assert.deepEqual(reopened.peek('OhMyPi').list, rows)
+    writeFileSync(db, 'external registry update')
+    assert.deepEqual(reopened.peek('OhMyPi').list, [])
+    await reopened.get('OhMyPi')
+    assert.equal(calls, 2)
+    await assert.rejects(reopened.get('OhMyPi', { force: true }), /配置已变化/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('catalog keeps the last known models when a probe fails instead of reporting none', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'hive-catalog-'))
@@ -55,4 +90,32 @@ test('configContentFingerprint ignores Codex token refreshes and project trust c
   const cfgChanged = 'model = "gpt-6"\n[projects."/a"]\ntrust_level = "trusted"\n'
   assert.deepEqual(configContentFingerprint('Codex', '/tmp/config.toml', cfg1), configContentFingerprint('Codex', '/tmp/config.toml', cfg2))
   assert.notDeepEqual(configContentFingerprint('Codex', '/tmp/config.toml', cfg1), configContentFingerprint('Codex', '/tmp/config.toml', cfgChanged))
+})
+
+test('catalog supports custom ttlMs and stat-based fingerprinting for sqlite .db files', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'hive-catalog-ttl-'))
+  try {
+    const dbFile = path.join(dir, 'models.db')
+    writeFileSync(dbFile, Buffer.from([1, 2, 3, 4]))
+    const fp1 = configContentFingerprint('OhMyPi', dbFile)
+    assert.equal(fp1?.[0], 'stat')
+    writeFileSync(dbFile, Buffer.from([1, 2, 3, 4, 5, 6]))
+    const fp2 = configContentFingerprint('OhMyPi', dbFile)
+    assert.notDeepEqual(fp1, fp2)
+
+    let calls = 0
+    const catalog = createCatalog(dir, async () => {
+      calls++
+      return [model]
+    }, () => 'same')
+    await catalog.get('OhMyPi', { ttlMs: 60_000 })
+    await catalog.get('OhMyPi', { ttlMs: 60_000 })
+    assert.equal(calls, 1)
+
+    await new Promise(r => setTimeout(r, 25))
+    await catalog.get('OhMyPi', { ttlMs: 10 })
+    assert.equal(calls, 2)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync, renameSync, statSync, realpathSync } from 'node:fs'
 import path from 'node:path'
+import { homedir } from 'node:os'
 import { binary, names } from './clients.mjs'
 import { modelList } from './agents.mjs'
 import { normalizeModelEfforts } from './reasoning.mjs'
@@ -29,11 +30,19 @@ function exeStamp(file) {
  * does not invalidate the cached model list.
  */
 export function configContentFingerprint(agent, filePath, rawContent = null) {
+  const base = path.basename(String(filePath || '')).toLowerCase()
+  if (rawContent == null && /\.db(?:-wal)?$/i.test(base)) {
+    try {
+      const st = statSync(filePath)
+      return ['stat', st.size, st.mtimeMs]
+    } catch {
+      return null
+    }
+  }
   let raw = rawContent
   if (raw == null) {
     try { raw = readFileSync(filePath, 'utf8') } catch { return null }
   }
-  const base = path.basename(String(filePath || '')).toLowerCase()
   if (agent === 'Codex' && base === 'auth.json') {
     try {
       const obj = JSON.parse(raw)
@@ -67,6 +76,14 @@ function fingerprint(agent) {
   return JSON.stringify([exeStamp(exe), ...configs.map(f => configContentFingerprint(agent, f))])
 }
 
+// OMP writes its own registry during discovery. Only the executable and YAML
+// must stay unchanged during a probe. Compare registry stamps between probes.
+function registryStamp(agent) {
+  if (agent !== 'OhMyPi') return undefined
+  return JSON.stringify(['models.db', 'models.db-wal'].map(name =>
+    configContentFingerprint(agent, path.join(homedir(), '.omp', 'agent', name))))
+}
+
 function sanitizeRealModels(agent, rawList) {
   if (!Array.isArray(rawList)) return []
   // Strict policy: drop any empty-id "follow default" placeholder; keep only concrete configured models.
@@ -74,7 +91,7 @@ function sanitizeRealModels(agent, rawList) {
   return normalizeModelEfforts(agent, real)
 }
 
-export function createCatalog(dir, load = modelList, fingerprintOf = fingerprint) {
+export function createCatalog(dir, load = modelList, fingerprintOf = fingerprint, stampOf = registryStamp) {
   const entries = new Map()
   const pending = new Map()
   const file = path.join(dir, 'model-lists-v3.json')
@@ -89,7 +106,7 @@ export function createCatalog(dir, load = modelList, fingerprintOf = fingerprint
   function peek(agent) {
     try {
       const entry = entries.get(agent)
-      if (entry?.list?.length && entry?.key === fingerprintOf(agent)) {
+      if (entry?.list?.length && entry.key === fingerprintOf(agent) && entry.registry === stampOf(agent)) {
         return { list: entry.list, reference: false }
       }
     } catch {}
@@ -100,14 +117,16 @@ export function createCatalog(dir, load = modelList, fingerprintOf = fingerprint
     let key
     try { key = fingerprintOf(agent) } catch { return Promise.resolve([]) }
     const entry = entries.get(agent)
-    const fresh = !opts?.force && entry?.key === key && entry.list?.length > 0 && (Date.now() - entry.time < TTL_MS)
+    const ttl = Number(opts?.ttlMs) > 0 ? Number(opts.ttlMs) : (agent === 'OhMyPi' ? 60_000 : TTL_MS)
+    const fresh = !opts?.force && entry?.key === key && entry.list?.length > 0 &&
+      Date.now() - entry.time < ttl && entry.registry === stampOf(agent)
     if (fresh) return Promise.resolve(entry.list)
     const running = pending.get(agent)
     if (running?.key === key) return running.promise
     const promise = Promise.resolve().then(() => load(agent, dir)).then(raw => {
       const list = sanitizeRealModels(agent, raw)
       if (fingerprintOf(agent) !== key) throw Error('CLI 配置已变化，请重试')
-      entries.set(agent, { key, list, time: Date.now() })
+      entries.set(agent, { key, registry: stampOf(agent), list, time: Date.now() })
       try {
         writeFileSync(file + '.tmp', JSON.stringify(Object.fromEntries(entries)), { mode: 0o600 })
         renameSync(file + '.tmp', file)

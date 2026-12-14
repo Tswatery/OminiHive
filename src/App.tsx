@@ -2320,7 +2320,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     return tree && !tree.agents[a]
       ? `${a} 尚未安装 CLI，不可用`
       : a === 'OhMyPi'
-        ? 'OhMyPi 尚未配置可用模型，请先运行 omp 或在 ~/.omp/agent/models.yml 中配置'
+        ? '未读取到 OhMyPi 模型，请在终端用 omp models 检查可用模型'
         : `${a} 尚未配置可用模型，请先完成配置后再使用`
   }
 
@@ -3133,6 +3133,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             <Settings
               missingCount={missingCount}
               ccSwitch={ccSwitch}
+              ompModels={catalog.OhMyPi || []}
+              ompLoading={Boolean(loadingModels.OhMyPi)}
+              onLoadOmp={() => void loadModels('OhMyPi')}
               enabledAgents={enabledAgents}
               onToggleAgent={(ag, enabled) => setEnabledAgents(prev => ({ ...prev, [ag]: enabled }))}
               providers={providers}
