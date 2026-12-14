@@ -597,7 +597,7 @@ export function resolveCodexFastTier(catalogData, modelId) {
   return matched?.id || 'priority'
 }
 
-export async function execute({agent,cwd,projectName='',prompt,historyPrompt,resume=false,title,titleLocked=false,images=[],session,write=false,access='',signal,emit,model='',effort='',fast=false,providerId='',catalogOnly=false}) {
+export async function execute({agent,agRoute,cwd,projectName='',prompt,historyPrompt,resume=false,title,titleLocked=false,images=[],session,write=false,access='',signal,emit,model='',effort='',fast=false,providerId='',catalogOnly=false}) {
   const accessMode = (access === 'read-only' || access === 'workspace' || access === 'full') ? access : (write ? 'workspace' : 'read-only')
   write = accessMode !== 'read-only'
   await initClients()
@@ -607,11 +607,16 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
   signal.throwIfAborted()
   const provider=providerId?resolveProviderConfig(agent,providerId):null
   if (providerId && !provider) throw Error('渠道配置已变化，请重新选择。')
-  const gravityApp = agent === 'Antigravity' && !provider && desktopApp()
+  const gravityApp = agent === 'Antigravity' && !agRoute?.cli && !provider && desktopApp()
   if (gravityApp) {
     return runDesktopTurn({app:gravityApp,cwd,projectName,prompt,historyPrompt,title,titleLocked,session,images,write,accessMode,model,effort,signal,emit})
   }
-  if (agent === 'Antigravity') emit('log', provider ? '当前渠道使用独立 CLI 会话。' : '未安装 Antigravity 桌面端，使用本机 CLI 会话。')
+  if (agent === 'Antigravity') {
+    const message = agRoute?.handoff ? '当前渠道将新建独立 CLI 会话，原终端会话保留。'
+      : provider ? '当前渠道使用独立 CLI 会话。'
+      : session ? '正在继续本机 CLI 会话。' : '使用本机 CLI 会话。'
+    emit('log', message)
+  }
   const env={...process.env, PATH:joinPathEnv(dirs)}
   for(const k of Object.keys(env)) if(k.startsWith('CODEX_') || k==='CLAUDECODE') {
     if (k!=='CODEX_HOME' && k!=='CODEX_SQLITE_HOME') delete env[k]

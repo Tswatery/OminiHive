@@ -472,7 +472,7 @@ export class Store {
     return this.get('SELECT r.title, COALESCE(r.title_locked,0) AS title_locked, COALESCE(r.title_auto,0) AS title_auto, p.dir, p.name FROM rooms r JOIN projects p ON p.id=r.project WHERE r.id=?', id) || null
   }
 
-  importRoom(projectId, { agent, nativeId, title, shared = false, turns = [] }) {
+  importRoom(projectId, { agent, nativeId, sessionKey = agent, title, shared = false, turns = [] }) {
     const proj = this.get('SELECT id, dir FROM projects WHERE id=?', projectId)
     if (!proj) throw Error('未找到对应项目')
     const roomId = randomUUID()
@@ -506,10 +506,10 @@ export class Store {
         this.run(
           `INSERT INTO sessions(room,agent,native,last_seen_rowid) VALUES(?,?,?,0)
            ON CONFLICT(room,agent) DO UPDATE SET native=excluded.native`,
-          roomId, agent, nativeId
+          roomId, sessionKey, nativeId
         )
         const stmt = this.db.prepare('INSERT OR IGNORE INTO session_seen(room,agent,native,msg_id) VALUES(?,?,?,?)')
-        for (const mid of insertedIds) stmt.run(roomId, agent, nativeId, mid)
+        for (const mid of insertedIds) stmt.run(roomId, sessionKey, nativeId, mid)
       }
       this.db.exec('COMMIT')
     } catch (e) { this.db.exec('ROLLBACK'); throw e }

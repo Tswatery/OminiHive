@@ -1,7 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
 const api = {}
 for (const key of [
-  'tree', 'messages', 'messagesDelta', 'syncRoom', 'add', 'room', 'directRoom', 'refreshDirectBackground', 'renameProject', 'reorderProjects', 'listSubdirs', 'setRoomSubdir', 'renameRoom', 'externalSessions', 'searchCodexSessions', 'importSharedChat', 'importSession',
+  'tree', 'messages', 'messagesDelta', 'syncRoom', 'add', 'room', 'directRoom', 'refreshDirectBackground', 'renameProject', 'reorderProjects', 'listSubdirs', 'setRoomSubdir', 'renameRoom', 'externalSessions', 'searchCodexSessions', 'searchAntigravitySessions', 'importSharedChat', 'importSession',
   'send', 'resume', 'stop', 'remove',
   'cachedModels', 'models', 'clients', 'ccSwitch', 'updates', 'upgrade', 'appVersion', 'checkAppUpdate', 'downloadAppUpdate', 'installAppUpdate', 'appUpdateState', 'openExternal', 'openPath', 'revealPath', 'resolvePath', 'copyImage', 'copyText',
   'volcQuota', 'volcLogin', 'agentQuota', 'agentQuotaCached', 'getClaudeQuotaConfig', 'setClaudeQuotaConfig', 'clearClaudeQuotaConfig', 'contextUsage', 'files', 'gitStatus', 'fileDiff', 'previewFile', 'agentSkills',
