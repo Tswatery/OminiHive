@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { names } from '../desktop/clients.mjs'
 import {
   EFFORT_LEVELS,
@@ -8,7 +11,8 @@ import {
   parseEffortsFromHelp
 } from '../desktop/reasoning.mjs'
 import { createStepAdapter } from '../desktop/step-tracker.mjs'
-import { buildDeepSeekArgs, formatClaudeSystemStep, gravityModels } from '../desktop/agents.mjs'
+import { buildDeepSeekArgs, formatClaudeSystemStep, gravityModels, loadOmpModels } from '../desktop/agents.mjs'
+import { parseOmpModels } from '../desktop/harness-models.mjs'
 import { pickDesktopModel } from '../desktop/antigravity-desktop.mjs'
 
 test('all registered agents receive unified reasoning effort levels', () => {
@@ -275,9 +279,6 @@ test('resolveCodexFastTier picks the Fast serviceTier id from model catalog and 
 })
 
 test('antigravityEnv injects custom and system proxy variables and supports off mode', async () => {
-  const { mkdtempSync, rmSync } = await import('node:fs')
-  const { tmpdir } = await import('node:os')
-  const path = (await import('node:path')).default
   const { initProxyConfig, setProxyConfig, antigravityEnv } = await import('../desktop/antigravity-env.mjs')
 
   const dir = mkdtempSync(path.join(tmpdir(), 'ominihive-proxy-test-'))
@@ -392,6 +393,47 @@ test('strict harness model parsers expose configured models and return empty whe
   // CC Switch extracts models across heterogeneous providers without empty IDs
   assert.deepEqual(extractProviderModels('Hermes', { models: { 'doubao-seed-evolving': {} } })[0].id, 'doubao-seed-evolving')
   assert.deepEqual(extractProviderModels('Gemini', { env: { GEMINI_MODEL: 'gemini-4-argon-medium' } })[0].id, 'gemini-4-argon-medium')
+})
+
+test('OMP uses provider-qualified chat selectors, defaults first model when unset, and handles thinking edges', () => {
+  const selector = 'xiaomi-token-plan-cn/mimo-v2.6-flash'
+  const flash = { selector, id: 'mimo-v2.6-flash', name: 'MiMo-V2.6-Flash', thinking: ['off', 'low', 'high'] }
+  const models = [
+    flash,
+    flash,
+    null,
+    { kind: 'embedding', id: 'embed' },
+    { provider: 'other', id: flash.id, thinking: [] }
+  ]
+  const list = parseOmpModels(JSON.stringify({ models }), selector)
+  assert.deepEqual(list.map(m => m.id), [selector, 'other/mimo-v2.6-flash'])
+  assert.equal(list[0].label, flash.name)
+  assert.deepEqual(list[0].efforts, ['off', 'low', 'high'])
+  assert.deepEqual(list[1].efforts, [])
+  assert.deepEqual(list.map(m => m.isDefault), [true, false])
+
+  const fallbackDefault = parseOmpModels(JSON.stringify({ models }), '')
+  assert.deepEqual(fallbackDefault.map(m => m.isDefault), [true, false])
+})
+
+test('OMP falls back to YAML when native discovery fails, returns malformed JSON or has no models', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'hive-omp-'))
+  try {
+    writeFileSync(path.join(dir, 'config.yml'), 'modelRoles:\n  default: local/b\n')
+    writeFileSync(path.join(dir, 'models.yml'), 'providers:\n  local:\n    models:\n      - id: a\n      - id: b\n')
+    for (const stdout of [null, 'broken', '{"models":[]}']) {
+      let called = false
+      const models = await loadOmpModels('omp', dir, async () => {
+        called = true
+        if (!stdout) throw Error('unsupported command')
+        return { stdout }
+      })
+      assert.ok(called)
+      assert.deepEqual(models.map(m => [m.id, m.isDefault]), [['local/a', false], ['local/b', true]])
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('parseStepsWithMeta extracts latest plan checklist without mixing it into ordinary tool steps', async () => {

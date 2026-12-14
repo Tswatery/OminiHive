@@ -338,6 +338,30 @@ export function parseMiniMaxConfiguredModels({ jsonText = '', envText = '', proc
   return finalizeModelList(items, explicit || 'MiniMax-M4')
 }
 
+export function parseOmpModels(raw, defaultSpec = '') {
+  const { models } = JSON.parse(raw)
+  if (!Array.isArray(models)) throw Error('Invalid OMP model list')
+  const seen = new Set()
+  const result = []
+  for (const m of models) {
+    if (typeof m?.id !== 'string' || !m.id.trim() || (m.kind && m.kind !== 'chat')) continue
+    const id = m.selector || (m.provider ? m.provider + '/' + m.id : m.id)
+    if (typeof id !== 'string' || seen.has(id)) continue
+    seen.add(id)
+    const thinking = Array.isArray(m.thinking)
+      ? m.thinking.filter(x => typeof x === 'string' && x.trim() && x !== 'off')
+      : []
+    result.push({
+      id, label: m.name || m.id,
+      efforts: thinking.length ? ['off', ...thinking] : [],
+      fixedEffort: m.reasoning === false || (Array.isArray(m.thinking) && thinking.length === 0),
+      isDefault: defaultSpec === id || defaultSpec === m.id
+    })
+  }
+  if (result.length && !result.some(m => m.isDefault)) result[0].isDefault = true
+  return result
+}
+
 export function harnessConfigFiles(agent) {
   const h = homedir()
   switch (agent) {
@@ -372,7 +396,10 @@ export function harnessConfigFiles(agent) {
     case 'DeepSeek':
       return [path.join(h, '.dsh/profiles/headless/cordis.patch.yml'), path.join(h, '.dsh/profiles/web/cordis.patch.yml'), path.join(h, '.dsh/profiles/desktop/cordis.patch.yml')]
     case 'OhMyPi':
-      return [path.join(h, '.omp/agent/config.yml'), path.join(h, '.omp/agent/models.yml')]
+      return [
+        path.join(h, '.omp/agent/config.yml'),
+        path.join(h, '.omp/agent/models.yml')
+      ]
     case 'WorkBuddy':
       return [path.join(h, '.workbuddy/settings.json')]
     default:

@@ -305,7 +305,7 @@ export function ModelEffortPicker({
                   : (!installed
                       ? '请先在左下角「设置与 CLI」中安装该客户端。'
                       : agent === 'OhMyPi'
-                          ? '请先运行一次 omp 完成初始化，或在 ~/.omp/agent/models.yml 中配置模型后重试。'
+                          ? '请在终端用 omp models 检查可用模型，登录后重新打开列表。'
                           : '未检测到任何已配置的模型。请先在对应 CLI 本地配置文件或「设置与 CLI → 渠道与模型」中配置模型后重试。')}
               </p>
             </div>
@@ -403,12 +403,16 @@ import {
 } from './typography'
 
 export function Settings({
+  ompModels, ompLoading, onLoadOmp,
   missingCount, ccSwitch, enabledAgents, onToggleAgent, providers, onProviderChange,
   appVersion, appUpdate, checkingUpdate, onCheckUpdate, onShowUpdate,
   typography, onChangeTypography,
   busySendMode = 'queue', onChangeBusySendMode,
   quotaEnabled, hiddenQuotaProviders, onToggleQuotaProvider
 }: {
+  ompModels: ModelOption[]
+  ompLoading: boolean
+  onLoadOmp: () => void
   missingCount?: number
   ccSwitch?: CCSwitchSummary
   enabledAgents: Record<string, boolean>
@@ -634,7 +638,15 @@ export function Settings({
   }
 
   return (
-    <Dialog.Root onOpenChange={open => { if (open && !busy) { void refresh(false); void loadClaudeQuotaConfig(); if (!volcHidden) void loadVolc() } }}>
+    <Dialog.Root onOpenChange={open => {
+      if (!open) return
+      if (!busy) {
+        void refresh(false)
+        void loadClaudeQuotaConfig()
+        if (!volcHidden) void loadVolc()
+      }
+      if (tab === 'routes' && !ccSwitch?.providers.OhMyPi?.length) onLoadOmp()
+    }}>
       <Dialog.Trigger>
         <button type="button" className="settings-btn">
           <Settings2 size={15} />
@@ -654,7 +666,10 @@ export function Settings({
             <button type="button" role="tab" aria-selected={tab === 'apps'} className={tab === 'apps' ? 'active' : ''} onClick={() => setTab('apps')}>
               CLI 与安装
             </button>
-            <button type="button" role="tab" aria-selected={tab === 'routes'} className={tab === 'routes' ? 'active' : ''} onClick={() => setTab('routes')}>
+            <button type="button" role="tab" aria-selected={tab === 'routes'} className={tab === 'routes' ? 'active' : ''} onClick={() => {
+              setTab('routes')
+              if (!ccSwitch?.providers.OhMyPi?.length) onLoadOmp()
+            }}>
               渠道与模型
             </button>
             <button type="button" role="tab" aria-selected={tab === 'general'} className={tab === 'general' ? 'active' : ''} onClick={() => setTab('general')}>
@@ -1123,18 +1138,6 @@ export function Settings({
                   })}
                 </div>
 
-                {!(ccSwitch.providers.OhMyPi || []).length && (
-                  <div className="cc-eco-box">
-                    <div className="cc-eco-head">
-                      <AgentGlyph name="OhMyPi" size={13} />
-                      <strong>OhMyPi 模型配置</strong>
-                      <span>本地配置</span>
-                    </div>
-                    <p className="proxy-config-note">
-                      安装后请先运行一次 <code>omp</code>，或在 <code>~/.omp/agent/models.yml</code> 中配置模型；CC Switch 没有 OMP 供应商时，上方不会出现 OhMyPi 行。
-                    </p>
-                  </div>
-                )}
                 <div className="cc-eco-box">
                   <div className="cc-eco-head">
                     <Waypoints size={13} />
@@ -1149,6 +1152,22 @@ export function Settings({
                   )}
                 </div>
               </>
+            )}
+            {!ccSwitch?.providers.OhMyPi?.length && (
+              <div className="cc-eco-box">
+                <div className="cc-eco-head">
+                  <AgentGlyph name="OhMyPi" size={13} />
+                  <strong>OhMyPi 模型配置</strong>
+                  <span>{ompLoading ? '正在读取…' : '本地配置'}</span>
+                </div>
+                {ompModels.length > 0 ? (
+                  <div className="cc-eco-tags">
+                    {ompModels.map(m => <span key={m.id} className="cc-tag" title={m.id}>{m.label}</span>)}
+                  </div>
+                ) : !ompLoading && (
+                  <p className="proxy-config-note">未读取到本地模型。请在终端用 <code>omp models</code> 检查可用模型，登录后重新打开此页。</p>
+                )}
+              </div>
             )}
           </div>
         )}

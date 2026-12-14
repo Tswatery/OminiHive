@@ -21,6 +21,7 @@ import {
   parseHermesConfiguredModels,
   parseQwenConfiguredModels,
   parseGrokModelsOutput,
+  parseOmpModels,
   parsePiConfiguredModels,
   parseMiniMaxConfiguredModels,
   readFileIfExists
@@ -291,6 +292,60 @@ export async function modelList(agent,cwd){
   const list = await loadRawModelList(agent,cwd)
   return normalizeModelEfforts(agent,list)
 }
+export async function loadOmpModels(exe, ompDir = path.join(homedir(), '.omp', 'agent'), run = execFileResolved) {
+  const ompEfforts=['off','low','medium','high','xhigh','max']
+  const out=[]
+  const seen=new Set()
+  const pushModel=(id,label,isDefault=false)=>{
+    if(!id||seen.has(id))return
+    seen.add(id)
+    out.push({id,label:label||id,efforts:ompEfforts,isDefault})
+  }
+  try{
+    const cfgPath=path.join(ompDir,'config.yml')
+    const modelsPath=path.join(ompDir,'models.yml')
+    let defaultSpec=''
+    if(existsSync(cfgPath)){
+      const cfg=readFileSync(cfgPath,'utf8')
+      const roleBlock=cfg.match(/^modelRoles:\s*\r?\n((?:[ \t]+.*\r?\n?)*)/m)?.[1]||''
+      defaultSpec=roleBlock.match(/^\s*default:\s*['"]?([^\s'"#]+)['"]?/m)?.[1]||''
+    }
+    // OMP 19 can store logged-in providers outside the YAML files.
+    try {
+      const {stdout}=await run(exe,['models','--json','--no-extensions'],{
+        cwd: homedir(), timeout: 10000, maxBuffer: 8*1024*1024,
+        env: {...process.env,PATH:joinPathEnv(dirs)}
+      })
+      const models=parseOmpModels(stdout,defaultSpec)
+      if(models.length)return models
+    } catch {} // Older clients may only support the YAML configuration below.
+    const shortOf=spec=>spec.includes('/')?spec.split('/').slice(1).join('/'):spec
+    if(existsSync(modelsPath)){
+      const raw=readFileSync(modelsPath,'utf8')
+      let curProvider=''
+      for(const line of raw.split(/\r?\n/)){
+        const pm=line.match(/^  ([A-Za-z0-9._-]+):\s*$/)
+        if(pm){curProvider=pm[1];continue}
+        const mm=line.match(/^\s*-\s*id:\s*['"]?([^\s'"#]+)['"]?/)
+        if(mm){
+          const rawId=mm[1].trim()
+          const fullId=curProvider&&!rawId.includes('/')?`${curProvider}/${rawId}`:rawId
+          const isDef=Boolean(defaultSpec&&(fullId===defaultSpec||rawId===defaultSpec||rawId===shortOf(defaultSpec)))
+          pushModel(fullId,rawId,isDef)
+        }
+      }
+    }
+    if(defaultSpec && !out.some(m=>m.isDefault)){
+      pushModel(defaultSpec,shortOf(defaultSpec),true)
+    }
+    if(out.length){
+      if(!out.some(m=>m.isDefault))out[0].isDefault=true
+      return out
+    }
+  }catch{}
+  return []
+}
+
 async function loadRawModelList(agent,cwd){
   await initClients()
   if(!Object.hasOwn(names,agent)||!binary(agent))return []
@@ -453,49 +508,7 @@ async function loadRawModelList(agent,cwd){
     return []
   }
   if(agent==='OhMyPi'){
-    const ompEfforts=['off','low','medium','high','xhigh','max']
-    const out=[]
-    const seen=new Set()
-    const pushModel=(id,label,isDefault=false)=>{
-      if(!id||seen.has(id))return
-      seen.add(id)
-      out.push({id,label:label||id,efforts:ompEfforts,isDefault})
-    }
-    try{
-      const ompDir=path.join(homedir(),'.omp','agent')
-      const cfgPath=path.join(ompDir,'config.yml')
-      const modelsPath=path.join(ompDir,'models.yml')
-      let defaultSpec=''
-      if(existsSync(cfgPath)){
-        const cfg=readFileSync(cfgPath,'utf8')
-        const roleBlock=cfg.match(/^modelRoles:\s*\r?\n((?:[ \t]+.*\r?\n?)*)/m)?.[1]||''
-        defaultSpec=roleBlock.match(/^\s*default:\s*['"]?([^\s'"#]+)['"]?/m)?.[1]||''
-      }
-      const shortOf=spec=>spec.includes('/')?spec.split('/').slice(1).join('/'):spec
-      if(existsSync(modelsPath)){
-        const raw=readFileSync(modelsPath,'utf8')
-        let curProvider=''
-        for(const line of raw.split(/\r?\n/)){
-          const pm=line.match(/^  ([A-Za-z0-9._-]+):\s*$/)
-          if(pm){curProvider=pm[1];continue}
-          const mm=line.match(/^\s*-\s*id:\s*['"]?([^\s'"#]+)['"]?/)
-          if(mm){
-            const rawId=mm[1].trim()
-            const fullId=curProvider&&!rawId.includes('/')?`${curProvider}/${rawId}`:rawId
-            const isDef=Boolean(defaultSpec&&(fullId===defaultSpec||rawId===defaultSpec||rawId===shortOf(defaultSpec)))
-            pushModel(fullId,rawId,isDef)
-          }
-        }
-      }
-      if(defaultSpec && !out.some(m=>m.isDefault)){
-        pushModel(defaultSpec,shortOf(defaultSpec),true)
-      }
-      if(out.length){
-        if(!out.some(m=>m.isDefault))out[0].isDefault=true
-        return out
-      }
-    }catch{}
-    return []
+    return loadOmpModels(binary(agent))
   }
   if(agent==='WorkBuddy'){
     const out=[]
