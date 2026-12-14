@@ -5,8 +5,8 @@ import {
   claudeUsageFromTranscript, antigravityContextFromGenerators, claudeProjectDirName, createContextUsage,
   kimiUsageFromWire, kimiWindowFromConfig
 } from '../desktop/context-usage.mjs'
-import { mapCodexRateLimits, parseAgyUsage, agyRanModelTurn, versionAtLeast, mapVolcQuota, mapBagaQuota, createAgentQuota } from '../desktop/agent-quota.mjs'
-import { mapMemberApiPath, parseBagaWorkspace, resolveBagaConfig, createBagaQuotaClient } from '../desktop/baga-quota.mjs'
+import { mapCodexRateLimits, parseAgyUsage, agyRanModelTurn, versionAtLeast, mapVolcQuota, mapBagaQuota, createAgentQuota, readAgyQuota, runInProcessGroup } from '../desktop/agent-quota.mjs'
+import { mapMemberApiPath, parseBagaWorkspace, resolveBagaConfig, getBagaConfigStatus, saveBagaConfig, clearBagaConfig, createBagaQuotaClient } from '../desktop/baga-quota.mjs'
 
 test('claude context tokens sum input, cache and output', () => {
   assert.equal(claudeContextTokens({ input_tokens: 2, cache_creation_input_tokens: 1176, cache_read_input_tokens: 121537, output_tokens: 617 }), 123332)
@@ -727,3 +727,211 @@ test('quota provider visibility helpers parse, toggle, and filter safely', async
     ['Claude', 'Antigravity']
   )
 })
+
+test('baga multi-cockpit workspace separates groups with structured online state and supports settings save/clear', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = (await import('node:path')).default
+
+  const multi = parseBagaWorkspace({
+    cockpits: [
+      {
+        name: '天天向上',
+        instances: [{
+          id: 'a1',
+          display_name: '20套餐',
+          online: true,
+          enabled: 1,
+          quota: { snapshot_at: 1000, windows: { five_hour: { used_ratio: 0.03, resets_at: 2000 } } }
+        }]
+      },
+      {
+        name: 'daoping',
+        instances: [{
+          id: 'a2',
+          display_name: 'cw139-1',
+          online: false,
+          enabled: 1,
+          quota: { snapshot_at: 1000, windows: { seven_day: { used_ratio: 0.01, resets_at: 9000 } } }
+        }]
+      }
+    ]
+  }, 1000000)
+
+  assert.equal(multi.cockpit, '')
+  assert.equal(multi.account, '2 个账号')
+  assert.equal(multi.online, true)
+  assert.deepEqual(multi.groups.map(g => ({ name: g.name, online: g.online })), [
+    { name: '天天向上 / 20套餐', online: true },
+    { name: 'daoping / cw139-1', online: false }
+  ])
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'omh-baga-cfg-'))
+  try {
+    const repoCfg = path.join(dir, 'baga.config.json')
+    const cacheFile = path.join(dir, 'userData', 'baga-config.json')
+    writeFileSync(repoCfg, JSON.stringify({ baseUrl: 'https://legacy.example', username: 'old', password: 'secret' }))
+    const opts = { configPaths: [repoCfg], cacheFile, env: {} }
+
+    const initialStatus = getBagaConfigStatus(opts)
+    assert.equal(initialStatus.configured, true)
+    assert.equal(initialStatus.source, 'file')
+    assert.equal('password' in initialStatus, false)
+
+    // Only the same site and account can reuse a saved password.
+    for (const [baseUrl, username] of [['https://new.example', 'old'], ['https://legacy.example', 'other']]) {
+      assert.throws(() => saveBagaConfig(cacheFile, { baseUrl, username, password: '' }, opts), /重新输入密码/)
+    }
+    saveBagaConfig(cacheFile, { baseUrl: 'https://legacy.example/', username: 'old', password: '' }, opts)
+    assert.equal(resolveBagaConfig(opts).password, 'secret')
+    saveBagaConfig(cacheFile, { baseUrl: 'https://new.example/', username: 'lin', password: 'new-secret' }, opts)
+    const afterSave = resolveBagaConfig(opts)
+    assert.deepEqual(afterSave, { baseUrl: 'https://new.example', username: 'lin', password: 'new-secret' })
+    assert.equal(getBagaConfigStatus(opts).source, 'settings')
+
+    // Clearing config stays disconnected even though legacy repo file still exists.
+    clearBagaConfig(cacheFile)
+    assert.equal(resolveBagaConfig(opts), null)
+    assert.equal(getBagaConfigStatus(opts).configured, false)
+
+    // Disconnecting clears previously cached ready quota instead of leaving a stale card.
+    let available = true
+    const quotaStore = createAgentQuota({
+      binary: () => '',
+      env: async () => ({}),
+      bagaClient: {
+        read: async () => (available ? multi : { state: 'unavailable', message: '未配置' })
+      }
+    })
+    assert.equal((await quotaStore.readOne('Claude', true)).state, 'ready')
+    available = false
+    const afterDisconnect = await quotaStore.readOne('Claude', true)
+    assert.equal(afterDisconnect.state, 'unavailable')
+    assert.equal(afterDisconnect.stale, undefined)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('readAgyQuota prefers `agy usage --json` and falls back to `-p /usage` only on older CLIs', async () => {
+  const usageJson = JSON.stringify({
+    conversation_id: '', status: 'SUCCESS', num_turns: 0,
+    command: { name: 'usage', data: { groups: [
+      { name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.9 }] }
+    ] } }
+  })
+
+  // Modern agy: single `usage --json` invocation, no `-p /usage` session or `--version` probe.
+  const calls1 = []
+  const state1 = {}
+  const r1 = await readAgyQuota('agy', {}, state1, async (_exe, args) => {
+    calls1.push(args)
+    return { stdout: usageJson, stderr: '', code: 0, timedOut: false }
+  })
+  assert.equal(r1.state, 'ready')
+  assert.deepEqual(calls1, [['usage', '--json']])
+  assert.equal(state1.subcommandUnsupported, undefined)
+
+  // Older agy without `usage` subcommand: caches fallback and uses `--version` + `-p /usage`.
+  const calls2 = []
+  const state2 = {}
+  const r2 = await readAgyQuota('agy', {}, state2, async (_exe, args) => {
+    calls2.push(args)
+    if (args[0] === 'usage') return { stdout: '', stderr: 'Error: unknown command "usage" for "agy"', code: 1, timedOut: false }
+    if (args[0] === '--version') return { stdout: 'agy 1.2.0\n', stderr: '', code: 0, timedOut: false }
+    return { stdout: usageJson, stderr: '', code: 0, timedOut: false }
+  })
+  assert.equal(r2.state, 'ready')
+  assert.equal(state2.subcommandUnsupported, true)
+  assert.deepEqual(calls2, [
+    ['usage', '--json'],
+    ['--version'],
+    ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s']
+  ])
+})
+
+test('runInProcessGroup terminates lingering grandchild processes when the parent exits', { skip: process.platform === 'win32' }, async () => {
+  const script = `
+    const { spawn } = require('node:child_process');
+    const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    process.stdout.write(String(grand.pid) + '\\n');
+    process.exit(0);
+  `
+  const res = await runInProcessGroup(process.execPath, ['-e', script], { timeout: 5000 })
+  const grandPid = Number(res.stdout.trim())
+  assert.ok(Number.isInteger(grandPid) && grandPid > 1)
+  // Give the kernel a brief moment to reap the SIGTERM'd grandchild.
+  let alive = true
+  for (let i = 0; i < 20; i++) {
+    try {
+      process.kill(grandPid, 0)
+      await new Promise(r => setTimeout(r, 50))
+    } catch {
+      alive = false
+      break
+    }
+  }
+  if (alive) {
+    try { process.kill(grandPid, 'SIGKILL') } catch {}
+  }
+  assert.equal(alive, false, 'grandchild process in the same process group should be terminated')
+})
+
+test('agy never starts a print session for malformed output, transient failures or ambiguous help', async () => {
+  for (const result of [
+    { code: 0, stdout: '{}' },
+    { code: 1, stderr: 'network error\nUsage: agy usage [flags]' },
+    { code: 1, stderr: 'unrecognized account' },
+    { code: 1, stderr: 'unknown command "other"' },
+    { code: null, timedOut: true, stderr: 'unknown command "usage"' }
+  ]) {
+    const calls = []
+    const state = {}
+    const reading = await readAgyQuota('agy', {}, state, async (_, args) => {
+      calls.push(args[0])
+      if (args[0] === '--version') return { stdout: 'agy 1.2.0', code: 0 }
+      return { stdout: '', stderr: '', ...result }
+    })
+    assert.deepEqual(calls, ['usage'])
+    assert.equal(reading.state, 'error')
+    assert.equal(state.subcommandUnsupported, undefined)
+  }
+})
+
+for (const scenario of ['exit', 'timeout', 'inherited pipes']) {
+  test('quota reaps a SIGTERM-resistant grandchild after ' + scenario, { skip: process.platform === 'win32' }, async () => {
+    const grandchild = `
+      process.on('SIGTERM', () => {})
+      process.send('ready')
+      setTimeout(() => process.exit(), 10000)
+    `
+    const script = `
+      const { spawn } = require('node:child_process')
+      const output = ${scenario === 'inherited pipes' ? "'inherit'" : "'ignore'"}
+      const grand = spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], {
+        stdio: ['ignore', output, output, 'ipc']
+      })
+      grand.once('message', () => {
+        process.stdout.write(String(grand.pid), () => {
+          if (${scenario !== 'timeout'}) process.exit(0)
+        })
+      })
+    `
+    const res = await runInProcessGroup(process.execPath, ['-e', script], { timeout: scenario === 'timeout' ? 1000 : 3500 })
+    const pid = Number(res.stdout)
+    assert.ok(Number.isInteger(pid) && pid > 1)
+    try {
+      assert.equal(res.timedOut, scenario === 'timeout')
+      for (let i = 0; i < 50; i++) {
+        try { process.kill(pid, 0) } catch (error) {
+          assert.equal(error.code, 'ESRCH')
+          return
+        }
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+      assert.fail('grandchild survived escalation')
+    } finally {
+      try { process.kill(pid, 'SIGKILL') } catch {}
+    }
+  })
+}

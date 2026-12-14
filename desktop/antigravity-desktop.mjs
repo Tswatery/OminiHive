@@ -907,6 +907,7 @@ export async function runDesktopTurn({app, cwd, projectName = '', session, promp
     if ((previous.status && !previous.status.endsWith('_IDLE')) || previous.notFullyIdle) throw Error('这条 Antigravity 会话仍在运行，请等当前轮次结束。')
     offset = Number(previous.stepCount || 0)
     if (!offset && historyPrompt) prompt = historyPrompt
+    emit('session', id)
   } else {
     if (session) {
       if (!historyPrompt) throw Error('旧 Antigravity 会话缺少可用于交接的讨论记录。')

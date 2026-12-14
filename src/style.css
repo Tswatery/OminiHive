@@ -6245,9 +6245,40 @@ progress.quota-mini-progress::-moz-progress-bar {
   text-overflow: ellipsis;
 }
 
+.qp-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.qp-group-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.qp-group-block + .qp-group-block {
+  padding-top: 7px;
+  border-top: 1px dashed var(--border-subtle);
+}
+.qp-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+.qp-group-name {
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .qp-rows {
   display: grid;
-  grid-template-columns: minmax(34px, max-content) minmax(68px, 1fr) minmax(48px, max-content) minmax(68px, max-content);
+  grid-template-columns: minmax(34px, auto) minmax(72px, 1fr) minmax(46px, max-content) minmax(68px, max-content);
   column-gap: 8px;
   row-gap: 4px;
   align-items: center;
@@ -6261,9 +6292,13 @@ progress.quota-mini-progress::-moz-progress-bar {
   font-size: 11px;
 }
 .qp-win-name {
+  min-width: 0;
+  max-width: 116px;
   color: var(--text-secondary);
   font-weight: 520;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .qp-win-pct {
   text-align: right;
@@ -6282,6 +6317,33 @@ progress.quota-mini-progress::-moz-progress-bar {
 }
 .qp-win-reset.reset-done {
   color: color-mix(in srgb, var(--text-muted) 88%, #16a34a);
+}
+
+.claude-quota-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.claude-quota-form {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+.claude-quota-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.claude-quota-creds {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.claude-quota-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .qp-empty-line {
@@ -11007,8 +11069,85 @@ main {
 .direct-recipient { gap: 6px; font-size: 12px; }
 .dm-avatar { padding: 0; cursor: pointer; }
 .discussion-unread-count { min-width: 1.4em; border-radius: 1em; background: var(--accent-9); color: var(--accent-contrast); font-size: 10px; text-align: center; }
-.discussion-closed-count { min-width: 1.4em; border-radius: 1em; background: var(--gray-4); color: var(--gray-11); font-size: 10px; text-align: center; }
+.discussion-running-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-9); animation: pulse 1.4s ease-in-out infinite; }
 .discussion-picker-label { padding: 4px 7px 2px; font-size: 11px; color: var(--gray-10); font-weight: 500; }
 .discussion-picker-sep { height: 1px; margin: 4px 2px; background: var(--gray-5); }
 .discussion-picker small { margin-inline-start: auto; padding-left: 12px; color: var(--accent-11); }
 .discussion-picker small.muted { color: var(--gray-10); }
+
+/* ── Promoted concurrent replies: jump-back quote header & bottom jump pill ── */
+.msg-reply-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  margin: 0 0 5px;
+  padding: 2.5px 8px 2.5px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+  text-align: left;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.msg-reply-ref:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.msg-reply-ref svg {
+  flex: none;
+  opacity: 0.78;
+}
+.msg-reply-ref-label {
+  flex: none;
+  font-weight: 560;
+  color: var(--text-secondary);
+}
+.msg-reply-ref-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@keyframes msgJumpFlash {
+  0% { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+  100% { background: transparent; }
+}
+.msg-search-slot.jump-flash {
+  border-radius: 12px;
+  animation: msgJumpFlash 1.4s ease-out;
+}
+
+.promoted-bottom-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 18;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 560;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.14);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, background-color 0.14s ease;
+}
+.promoted-bottom-pill:hover {
+  transform: translateX(-50%) translateY(-1px);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.18);
+  background: var(--bg-main);
+}
+.dark .promoted-bottom-pill,
+[data-theme="dark"] .promoted-bottom-pill {
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+}

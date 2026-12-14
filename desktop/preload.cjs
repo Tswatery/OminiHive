@@ -4,7 +4,7 @@ for (const key of [
   'tree', 'messages', 'messagesDelta', 'syncRoom', 'add', 'room', 'directRoom', 'refreshDirectBackground', 'renameProject', 'reorderProjects', 'listSubdirs', 'setRoomSubdir', 'renameRoom', 'externalSessions', 'searchCodexSessions', 'importSharedChat', 'importSession',
   'send', 'resume', 'stop', 'remove',
   'cachedModels', 'models', 'clients', 'ccSwitch', 'updates', 'upgrade', 'appVersion', 'checkAppUpdate', 'downloadAppUpdate', 'installAppUpdate', 'appUpdateState', 'openExternal', 'openPath', 'revealPath', 'resolvePath', 'copyImage', 'copyText',
-  'volcQuota', 'volcLogin', 'agentQuota', 'agentQuotaCached', 'contextUsage', 'files', 'gitStatus', 'fileDiff', 'previewFile', 'agentSkills',
+  'volcQuota', 'volcLogin', 'agentQuota', 'agentQuotaCached', 'getClaudeQuotaConfig', 'setClaudeQuotaConfig', 'clearClaudeQuotaConfig', 'contextUsage', 'files', 'gitStatus', 'fileDiff', 'previewFile', 'agentSkills',
   'boardGet', 'boardSetScope', 'boardImportProject', 'boardSetEnabled', 'boardAddItem', 'boardUpdateItem', 'boardRemoveItem', 'boardDistill', 'roomFacts',
   'respondInteraction', 'focusAntigravity', 'setTheme', 'getProxyConfig', 'setProxyConfig'
 ]) {

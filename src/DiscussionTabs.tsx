@@ -18,14 +18,17 @@ export function DiscussionTabs({ tabs, selected, agents, picker, closedDirects, 
     strip.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [selected])
   const unreadCount = closedDirects.filter(d => d.unread).length
+  const runningCount = closedDirects.filter(d => d.running).length
   const closedAgents = new Set(closedDirects.map(d => d.agent))
   const openAgents = new Set(tabs.map(t => t.dm_agent).filter(Boolean))
   const otherAgents = agents.filter(a => !closedAgents.has(a))
   const addLabel = unreadCount
     ? `打开或恢复私聊，${unreadCount} 个有新回复`
-    : closedDirects.length
-      ? `打开或恢复私聊（${closedDirects.length} 个已收起）`
-      : '打开私聊'
+    : runningCount
+      ? `打开或恢复私聊（${runningCount} 个执行中）`
+      : closedDirects.length
+        ? `打开或恢复私聊（${closedDirects.length} 个已收起）`
+        : '打开私聊'
   return <div className="discussion-nav">
     <div ref={strip} className="discussion-tabs" role="tablist" aria-label="当前讨论" onKeyDown={e => {
       if ((e.target as HTMLElement).getAttribute('role') !== 'tab') return
@@ -51,7 +54,7 @@ export function DiscussionTabs({ tabs, selected, agents, picker, closedDirects, 
       <Popover.Trigger><button className="discussion-add" aria-label={addLabel} title={addLabel}><Plus size={15} />
         {unreadCount > 0
           ? <span className="discussion-unread-count" aria-label={unreadCount + ' 个私聊有新回复'}>{unreadCount}</span>
-          : closedDirects.length > 0 && <span className="discussion-closed-count" aria-label={closedDirects.length + ' 个已收起私聊'}>{closedDirects.length}</span>}
+          : runningCount > 0 && <span className="discussion-running-dot" aria-label={runningCount + ' 个已收起私聊执行中'} />}
       </button></Popover.Trigger>
       <Popover.Content className="discussion-picker" align="start">
         {closedDirects.length > 0 && <>

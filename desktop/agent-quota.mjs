@@ -2,13 +2,24 @@
 // Both reads spend no model turns: Codex asks its app-server, agy answers /usage as a slash command.
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
-import { spawnResolved, execFileResolved, killProcessTree } from './platform.mjs'
+import { execFileResolved, spawnResolved, killProcessTree } from './platform.mjs'
 
-const run = execFileResolved
 const SESSION_MINUTES = 300
 const WEEKLY_MINUTES = 10080
 const MONTHLY_MINUTES = 43200
 const MIN_AGY_USAGE_VERSION = '1.1.11'
+
+export async function runInProcessGroup(exe, args = [], options = {}) {
+  try {
+    const result = await execFileResolved(exe, args, { timeout: 20000, maxBuffer: 512 * 1024, ...options })
+    return { ...result, code: 0, timedOut: false, error: null }
+  } catch (error) {
+    return {
+      stdout: error.stdout || '', stderr: error.stderr || error.message || '',
+      code: Number.isInteger(error.code) ? error.code : null, timedOut: Boolean(error.timedOut), error
+    }
+  }
+}
 
 const VOLC_PERIOD_META = {
   session: { label: '5h', minutes: SESSION_MINUTES },
@@ -123,7 +134,8 @@ export function parseAgyUsage(stdout) {
     try { value = JSON.parse(t) } catch { continue }
     if (value?.status !== 'SUCCESS' || value?.command?.name !== 'usage') continue
     const groups = []
-    for (const g of value.command.data?.groups || []) {
+    if (!Array.isArray(value.command.data?.groups)) continue
+    for (const g of value.command.data.groups) {
       if (!g?.name || !Array.isArray(g.buckets)) continue
       const buckets = []
       for (const b of g.buckets) {
@@ -180,26 +192,32 @@ function readCodexQuota(exe, env) {
   return new Promise(resolve => {
     let child
     try {
-      child = spawnResolved(exe, ['app-server', '--stdio'], { env, stdio: 'pipe' })
+      child = spawnResolved(exe, ['app-server', '--stdio'], {
+        env, stdio: 'pipe', timeout: 20000,
+        onTimeout: () => done(failure('Codex', 'Codex 额度查询超时'))
+      })
     } catch (e) {
       resolve(failure('Codex', 'Codex CLI 无法启动'))
       return
     }
-    let settled = false, stderr = '', account = null
+    let settled = false, stderr = '', account = null, rl = null
     const done = result => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
-      killProcessTree(child, 'SIGTERM')
+      try { rl?.close() } catch {}
+      try { child.stdin?.end() } catch {}
+      killProcessTree(child)
       resolve(result)
     }
-    const timer = setTimeout(() => done(failure('Codex', 'Codex 额度查询超时')), 20000)
     const send = obj => { try { child.stdin.write(JSON.stringify(obj) + '\n') } catch {} }
     child.on('error', () => done(failure('Codex', 'Codex CLI 无法启动')))
     child.stdin.on('error', () => {})
     child.stderr.on('data', d => { stderr = (stderr + d).slice(-2000) })
-    child.on('close', () => done(failure('Codex', /login|auth|sign in/i.test(stderr) ? '请先登录 Codex（ChatGPT 账号）' : 'Codex 进程已退出')))
-    createInterface({ input: child.stdout }).on('line', line => {
+    child.on('close', () => {
+      done(failure('Codex', /login|auth|sign in/i.test(stderr) ? '请先登录 Codex（ChatGPT 账号）' : 'Codex 进程已退出'))
+    })
+    rl = createInterface({ input: child.stdout })
+    rl.on('line', line => {
       let msg
       try { msg = JSON.parse(line) } catch { return }
       if (msg.id === 1) {
@@ -225,35 +243,66 @@ function readCodexQuota(exe, env) {
   })
 }
 
-async function readAgyQuota(exe, env, state) {
+function classifyAgyFailure(stdout, stderr) {
+  const text = stdout + '\n' + stderr
+  if (/sign.?in|log.?in|unauthenticated|credential/i.test(text)) {
+    return failure('Antigravity', '请先运行 agy 登录 Google 账号', 'login')
+  }
+  if (/429|rate.?limit|resource.?exhausted/i.test(text)) {
+    return failure('Antigravity', 'Antigravity 额度接口限流，请稍后刷新')
+  }
+  return null
+}
+
+function isUnsupportedAgySubcommand(stdout, stderr, code) {
+  if (!Number.isInteger(code) || code <= 0) return false
+  const text = stdout + '\n' + stderr
+  return /(?:unknown|unrecognized|invalid)\s+(?:sub)?command\s*:?\s*['"`]?usage\b/i.test(text)
+}
+
+export async function readAgyQuota(exe, env, state = {}, execCmd = runInProcessGroup) {
   if (state.unsupported) return failure('Antigravity', '当前 agy 版本不支持 /usage，请升级 agy CLI', 'unavailable')
   const probeEnv = { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' }
-  // Older agy answers /usage as a billed prompt, so confirm the version before asking.
-  let version = ''
-  try {
-    const r = await run(exe, ['--version'], { env: probeEnv, timeout: 6000 })
-    version = (r.stdout || r.stderr || '').trim()
-  } catch {}
+
+  // Prefer the dedicated `agy usage --json` subcommand: it reads quota directly without
+  // spinning up a print session or launching configured MCP servers.
+  if (!state.subcommandUnsupported) {
+    const direct = await execCmd(exe, ['usage', '--json'], { env: probeEnv, timeout: 20000, maxBuffer: 512 * 1024 })
+    if (direct.timedOut) return failure('Antigravity', 'Antigravity 额度查询超时')
+    if (agyRanModelTurn(direct.stdout)) {
+      state.unsupported = true
+      return failure('Antigravity', 'agy 将额度查询当作模型请求，已暂停查询', 'unavailable')
+    }
+    const directReading = parseAgyUsage(direct.stdout)
+    if (directReading) {
+      return directReading.groups.length ? directReading : failure('Antigravity', 'agy 未报告此账号的额度', 'unavailable')
+    }
+    const directErr = classifyAgyFailure(direct.stdout, direct.stderr)
+    if (directErr) return directErr
+    if (!isUnsupportedAgySubcommand(direct.stdout, direct.stderr, direct.code)) {
+      return failure('Antigravity', 'Antigravity 未返回有效额度信息')
+    }
+    state.subcommandUnsupported = true
+  }
+
+  // Fallback for older agy builds without the `usage` subcommand: verify the minimum version
+  // before invoking `-p /usage`, since very old builds treat `/usage` as a billed prompt.
+  const verRes = await execCmd(exe, ['--version'], { env: probeEnv, timeout: 6000, maxBuffer: 64 * 1024 })
+  if (verRes.code !== 0 || verRes.timedOut) return failure('Antigravity', '无法确认 agy 版本')
+  const version = (verRes.stdout || verRes.stderr || '').trim()
   if (!versionAtLeast(version, MIN_AGY_USAGE_VERSION)) {
     return failure('Antigravity', `需要 agy ${MIN_AGY_USAGE_VERSION} 及以上版本${version ? '（当前 ' + version + '）' : ''}`, 'unavailable')
   }
-  let stdout = '', stderr = ''
-  try {
-    const r = await run(exe, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'], { env: probeEnv, timeout: 30000, maxBuffer: 512 * 1024 })
-    stdout = r.stdout; stderr = r.stderr
-  } catch (e) {
-    stdout = e.stdout || ''; stderr = e.stderr || ''
-  }
+  const res = await execCmd(exe, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'], { env: probeEnv, timeout: 30000, maxBuffer: 512 * 1024 })
+  const stdout = res.stdout || ''
+  const stderr = res.stderr || ''
   const reading = parseAgyUsage(stdout)
   if (reading) return reading.groups.length ? reading : failure('Antigravity', 'agy 未报告此账号的额度', 'unavailable')
   if (agyRanModelTurn(stdout)) {
     state.unsupported = true
     return failure('Antigravity', '当前 agy 版本不支持 /usage，请升级 agy CLI', 'unavailable')
   }
-  const text = stdout + '\n' + stderr
-  if (/sign.?in|log.?in|unauthenticated|credential/i.test(text)) return failure('Antigravity', '请先运行 agy 登录 Google 账号', 'login')
-  if (/429|rate.?limit|resource.?exhausted/i.test(text)) return failure('Antigravity', 'Antigravity 额度接口限流，请稍后刷新')
-  return failure('Antigravity', 'Antigravity 未返回额度信息')
+  return classifyAgyFailure(stdout, stderr) || failure('Antigravity', 'Antigravity 未返回额度信息')
 }
 
 export function mapBagaQuota(res) {
@@ -322,9 +371,12 @@ export function createAgentQuota({ binary, env, volcClient, bagaClient, file, ma
     const p = readers[provider]()
       .catch(() => failure(provider, '额度查询失败'))
       .then(result => {
-        // Keep the last good reading visible when a refresh fails transiently.
+        // Keep the last good reading visible when a refresh fails transiently,
+        // but clear it immediately when the provider is explicitly unavailable/disconnected.
         const prev = cache.get(provider)
-        const next = result.state !== 'ready' && prev?.state === 'ready' ? { ...prev, stale: true, message: result.message } : result
+        const next = result.state !== 'ready' && result.state !== 'unavailable' && prev?.state === 'ready'
+          ? { ...prev, stale: true, message: result.message }
+          : result
         cache.set(provider, next)
         persist()
         return next

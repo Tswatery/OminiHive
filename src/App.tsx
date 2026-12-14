@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Folder, FolderPlus, FolderOpen, MessageSquare, Plus, Square, Search, Pin,
-  PanelLeft, Compass, Copy, Check, CornerDownRight,
+  PanelLeft, Compass, Copy, Check, CornerDownRight, CornerUpLeft, ArrowDown,
   RotateCcw, Sparkles, ChevronRight, ChevronDown, ChevronUp, X, Hash, Users, FileText, UserPlus, ExternalLink, Sun, Moon, Pencil, Eye, FolderSearch, Image as ImageIcon, Terminal, MessageCircleQuestion
 } from 'lucide-react'
 import { Theme, Button } from '@radix-ui/themes'
@@ -33,6 +33,7 @@ import {
   parseHiddenQuotaProviders,
   QUOTA_HIDDEN_STORAGE_KEY,
   setQuotaProviderVisible,
+  type ClaudeQuotaConfigStatus,
   type ContextUsage,
   type ProviderQuota,
   type QuotaProvider
@@ -69,13 +70,14 @@ import { TypewriterTitle, isAutoTitle } from './TypewriterTitle'
 import { UpdateModal, type AppUpdateInfo, type AppUpdateProgress, type UpdatePhase } from './UpdateModal'
 import { NewRoomConsensusDialog } from './NewRoomConsensusDialog'
 import { applyTypography, loadTypography, saveTypography, type TypographyPrefs } from './typography'
+import { detectPromotedBottomReply, findDetachedReplyTarget, type ReplyTargetInfo } from './messageOrder'
 import './tokens.css'
 import './style.css'
 import { writeClipboardText } from './clipboard'
 
 type Project = { id: string; name: string; dir: string; sort_order?: number }
 type Room = { parent_room?: string | null; dm_agent?: Agent | null; id: string; project: string; title: string; subdir?: string; title_locked?: number; title_auto?: number; last_time?: number; last_agent?: string }
-type Msg = { id: string; author: string; body: string; log: string; status: string; time: number; duration?: number; attachments?: string; session?: string }
+type Msg = { id: string; author: string; body: string; log: string; status: string; time: number; duration?: number; attachments?: string; session?: string; reply_to?: string }
 type ImageDraft = { id: string; name: string; dataUrl: string; isImage: boolean }
 type RunningJob = { room: string; agent: Agent; startedAt?: number; lastActivityAt?: number; progress?: RunProgress }
 const FACTS_MIN_INTERVAL_MS = 1500
@@ -108,6 +110,9 @@ declare global {
       volcLogin(): Promise<QuotaResult>
       agentQuota(force: boolean, provider: ProviderQuota['provider']): Promise<ProviderQuota>
       agentQuotaCached(): Promise<ProviderQuota[]>
+      getClaudeQuotaConfig(): Promise<ClaudeQuotaConfigStatus>
+      setClaudeQuotaConfig(cfg: { baseUrl: string; username: string; password?: string }): Promise<{ config: ClaudeQuotaConfigStatus; quota: ProviderQuota }>
+      clearClaudeQuotaConfig(): Promise<{ config: ClaudeQuotaConfigStatus; quota: ProviderQuota }>
       contextUsage(roomId: string): Promise<Record<string, ContextUsage>>
       clients(): Promise<ClientInfo[]>
       ccSwitch(): Promise<CCSwitchSummary>
@@ -632,11 +637,14 @@ function RunningStatusPill({ startTime, lastActivityAt, hasWaiting, progress }: 
 }
 
 const AgentMessage = React.memo(function AgentMessage({
-  m, roomId, projectDir, isLatest, ctx, lastActivityAt, progress, bgTasks, fallbackSession, onDirect, onReturn, onStop, onRetry, onPinToBoard, onPreviewFile, onOpenLightbox, onFileContextMenu
+  m, roomId, projectDir, isLatest, ctx, lastActivityAt, progress, bgTasks, fallbackSession, replyTarget, onJumpToMessage, onDirect, onReturn, onStop, onRetry, onPinToBoard, onPreviewFile, onOpenLightbox, onFileContextMenu
 }: {
   m: Msg
   /** the room's current native session for this agent, for replies saved before messages carried one */
   fallbackSession?: string
+  /** triggering user message when this reply floated below intervening messages */
+  replyTarget?: ReplyTargetInfo | null
+  onJumpToMessage?: (msgId: string) => void
   /** context window reading, passed only to the newest message of each agent */
   ctx?: ContextUsage
   /** last substantive event timestamp while this agent is running */
@@ -726,6 +734,18 @@ const AgentMessage = React.memo(function AgentMessage({
         <Icon name={m.author} size={20} />
       </button> : <div className="msg-avatar"><Icon name={m.author} size={20} /></div>}
       <div className="msg-content">
+        {replyTarget && (
+          <button
+            type="button"
+            className="msg-reply-ref"
+            onClick={() => onJumpToMessage?.(replyTarget.id)}
+            title="点击定位到原始指令"
+          >
+            <CornerUpLeft size={11.5} aria-hidden="true" />
+            <span className="msg-reply-ref-label">回复</span>
+            <span className="msg-reply-ref-text">{replyTarget.preview}</span>
+          </button>
+        )}
         <div className="msg-head">
           <strong className="msg-author">{m.author}</strong>
           <time>{new Date(m.time).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</time>
@@ -979,6 +999,8 @@ const AgentMessage = React.memo(function AgentMessage({
   prev.progress === next.progress &&
   prev.bgTasks === next.bgTasks &&
   prev.fallbackSession === next.fallbackSession &&
+  prev.replyTarget?.id === next.replyTarget?.id &&
+  prev.replyTarget?.preview === next.replyTarget?.preview &&
   prev.m.session === next.m.session &&
   prev.m.id === next.m.id &&
   prev.m.author === next.m.author &&
@@ -1122,6 +1144,9 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
   const [findIdx, setFindIdx] = useState(0)
   const [visibleMsgLimit, setVisibleMsgLimit] = useState(40)
   const [quickJumpOpen, setQuickJumpOpen] = useState(false)
+  const [jumpFlashId, setJumpFlashId] = useState('')
+  const jumpFlashTimerRef = useRef<number | null>(null)
+  const [promotedNotice, setPromotedNotice] = useState<{ id: string; author: string; status: string } | null>(null)
   // auto-sends each room's head once its target agents are idle (dispatchPayload is hoisted)
   const sendQueue = useSendQueue<Agent>(tree?.running, item => dispatchPayload({ ...item, restoreOnFail: false }))
   const queuedByRoom = sendQueue.queuedByRoom
@@ -1730,6 +1755,7 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     let pending: RefreshFlags | null = null
     let byId = new Map<string, Msg>()
     let sigs: Record<string, string> = {}
+    let prevIds: string[] = []
     let lastTreeJson = ''
     let lastCtxJson = ''
     setCtxUsage({})
@@ -1770,7 +1796,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             nextById.set(msg.id, msg)
             nextSigs[msg.id] = sig
           }
-          let changed = delta.rows.length > 0 || delta.ids.length !== byId.size
+          const orderChanged = delta.ids.length !== prevIds.length || delta.ids.some((id, i) => id !== prevIds[i])
+          const changed = delta.rows.length > 0 || delta.ids.length !== byId.size || orderChanged
           const list: Msg[] = []
           for (const id of delta.ids) {
             const msg = nextById.get(id) || byId.get(id)
@@ -1778,9 +1805,20 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             if (!nextById.has(id)) { nextById.set(id, msg); nextSigs[id] = sigs[id] }
             list.push(msg)
           }
-          if (!changed) changed = list.some((m, i) => m.id !== delta.ids[i])
+          const promoted = prevIds.length > 0 ? detectPromotedBottomReply(prevIds, list) : null
+          prevIds = delta.ids
           byId = nextById
           sigs = nextSigs
+          if (promoted && scroll.current) {
+            const sc = scroll.current
+            const nearBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140
+            if (nearBottom) {
+              scrollToBottomPending.current = true
+              setPromotedNotice(null)
+            } else {
+              setPromotedNotice(promoted)
+            }
+          }
           if (changed || !messagesLoadedRef.current) { setMessages(list); messagesLoadedRef.current = true }
           setMessagesRoom(room)
         }
@@ -1825,6 +1863,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     setFindIdx(0)
     setVisibleMsgLimit(40)
     setError('')
+    setPromotedNotice(null)
+    setJumpFlashId('')
     scrollToBottomPending.current = true
   }, [room])
 
@@ -2729,11 +2769,36 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     setLightbox({ items, index: Math.max(0, Math.min(index, items.length - 1)) })
   }
 
+  function handleJumpToMessage(targetId: string) {
+    if (!targetId) return
+    const idx = roomMessages.findIndex(x => x.id === targetId)
+    if (idx < 0) return
+    const needed = roomMessages.length - idx + 4
+    const needsExpand = needed > visibleMsgLimit
+    if (needsExpand) setVisibleMsgLimit(needed)
+    const locate = () => {
+      const targetEl = scroll.current?.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(targetId)}"]`)
+      if (!targetEl) return
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      setJumpFlashId(targetId)
+      if (jumpFlashTimerRef.current !== null) window.clearTimeout(jumpFlashTimerRef.current)
+      jumpFlashTimerRef.current = window.setTimeout(() => {
+        setJumpFlashId(curr => (curr === targetId ? '' : curr))
+        jumpFlashTimerRef.current = null
+      }, 1500)
+    }
+    if (needsExpand) {
+      requestAnimationFrame(() => requestAnimationFrame(locate))
+    } else {
+      requestAnimationFrame(locate)
+    }
+  }
+
   // AgentMessage is memoized and ignores callback identity, so hand it stable wrappers
   // that always call the latest handlers (otherwise retry on an old message
   // would send with stale access modes / models captured at that message's last render).
-  const latestHandlers = useRef({ openDirect, bringToParent, room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu })
-  latestHandlers.current = { openDirect, bringToParent, room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu }
+  const latestHandlers = useRef({ openDirect, bringToParent, room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu, handleJumpToMessage })
+  latestHandlers.current = { openDirect, bringToParent, room, handleRetry, handlePinToBoard, handlePreviewFile, handleOpenLightbox, handleFileContextMenu, handleJumpToMessage }
   const messageHandlers = useMemo(() => ({
     onDirect: (a: Agent) => void latestHandlers.current.openDirect(a, true),
     onReturn: (text: string) => latestHandlers.current.bringToParent(text),
@@ -2742,7 +2807,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
     onPinToBoard: (content: string, sourceAgent: string, msgId: string) => { void latestHandlers.current.handlePinToBoard(content, sourceAgent, msgId) },
     onPreviewFile: (targetPath: string) => { void latestHandlers.current.handlePreviewFile(targetPath) },
     onOpenLightbox: (items: LightboxImageItem[], index: number) => latestHandlers.current.handleOpenLightbox(items, index),
-    onFileContextMenu: (e: React.MouseEvent, absPath: string, allowPreview = true, extra?: { dataUrl?: string }) => latestHandlers.current.handleFileContextMenu(e, absPath, allowPreview, extra)
+    onFileContextMenu: (e: React.MouseEvent, absPath: string, allowPreview = true, extra?: { dataUrl?: string }) => latestHandlers.current.handleFileContextMenu(e, absPath, allowPreview, extra),
+    onJumpToMessage: (targetId: string) => latestHandlers.current.handleJumpToMessage(targetId)
   }), [])
 
   const missingCount = tree ? agents.filter(a => !tree.agents[a]).length : 0
@@ -3174,6 +3240,11 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
         <div
           className="timeline"
           ref={scroll}
+          onScroll={e => {
+            if (!promotedNotice) return
+            const sc = e.currentTarget
+            if (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 100) setPromotedNotice(null)
+          }}
         >
           {messagesRoom === room && !roomMessages.length ? (
             <div className="welcome">
@@ -3290,12 +3361,16 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                         </button>
                       </div>
                     )}
-                    {visibleMessages.map(m => {
-                  const matchCls = activeFindMsgId === m.id
-                    ? 'msg-search-slot search-current'
-                    : findMatchSet.has(m.id)
-                      ? 'msg-search-slot search-match'
-                      : 'msg-search-slot'
+                    {visibleMessages.map((m, visibleIdx) => {
+                  const fullIdx = hiddenCount + visibleIdx
+                  const replyTarget = findDetachedReplyTarget(roomMessages, fullIdx)
+                  const matchCls =
+                    (activeFindMsgId === m.id
+                      ? 'msg-search-slot search-current'
+                      : findMatchSet.has(m.id)
+                        ? 'msg-search-slot search-match'
+                        : 'msg-search-slot') +
+                    (jumpFlashId === m.id ? ' jump-flash' : '')
                   return (
                     <div key={m.id} data-msg-id={m.id} className={matchCls}>
                       {m.author === '我' ? (
@@ -3317,6 +3392,8 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
                           lastActivityAt={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.lastActivityAt : undefined}
                           progress={m.status === '执行中' ? runningInRoom.find(j => j.agent === m.author)?.progress : undefined}
                           bgTasks={m.author === 'Antigravity' && lastByAgent.get('Antigravity') === m.id ? tree?.bgTasks?.[room] : undefined}
+                          replyTarget={replyTarget}
+                          onJumpToMessage={messageHandlers.onJumpToMessage}
                           onDirect={directAgent ? undefined : messageHandlers.onDirect}
                           onReturn={directAgent ? messageHandlers.onReturn : undefined}
                           onStop={messageHandlers.onStop}
@@ -3350,6 +3427,29 @@ function App({ dark, onToggleTheme }: { dark: boolean; onToggleTheme: () => void
             void handlePinToBoard(selected, '我', '', 'constraint')
           }}
         />
+        {promotedNotice && (
+          <button
+            type="button"
+            className="promoted-bottom-pill"
+            onClick={() => {
+              setPromotedNotice(null)
+              if (scroll.current) {
+                scroll.current.scrollTo({ top: scroll.current.scrollHeight, behavior: 'smooth' })
+              }
+            }}
+          >
+            <Icon name={promotedNotice.author} size={13} />
+            <span>
+              {promotedNotice.author}{' '}
+              {promotedNotice.status === '失败'
+                ? '执行失败'
+                : promotedNotice.status === '执行中'
+                  ? '需要确认'
+                  : '已回复'}
+            </span>
+            <ArrowDown size={12} aria-hidden="true" />
+          </button>
+        )}
         <OverlayScrollbar targetRef={scroll} hoverRef={timelineShellRef} variant="timeline" insetTop={8} insetBottom={8} />
         </div>
 

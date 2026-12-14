@@ -65,15 +65,25 @@ function serializeCookieJar(jar) {
   return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
 }
 
+function normalizeBaseUrl(raw) {
+  const trimmed = String(raw || '').trim().replace(/\/+$/, '')
+  if (!trimmed) return ''
+  let parsed
+  try { parsed = new URL(trimmed) } catch { return '' }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+  return trimmed
+}
+
 function readJsonConfigFile(filePath) {
   if (!filePath || !existsSync(filePath)) return null
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+    if (parsed?.disabled) return { disabled: true }
     const username = String(parsed?.username || '').trim()
     const password = String(parsed?.password || '')
-    const baseUrl = String(parsed?.baseUrl || DEFAULT_BAGA_BASE_URL).trim().replace(/\/+$/, '')
+    const baseUrl = normalizeBaseUrl(parsed?.baseUrl || DEFAULT_BAGA_BASE_URL)
     if (!baseUrl || !username || !password) return null
-    return { baseUrl, username, password }
+    return { baseUrl, username, password, userSaved: Boolean(parsed?.userSaved) }
   } catch {
     return null
   }
@@ -92,33 +102,93 @@ export function ancestorConfigCandidates(startPath, fileName = 'baga.config.json
   return out
 }
 
-export function resolveBagaConfig({ configPaths = [], cacheFile = '', env = process.env } = {}) {
+function resolveBagaConfigWithSource({ configPaths = [], cacheFile = '', env = process.env } = {}) {
   const envUser = String(env?.BAGA_USERNAME || '').trim()
   const envPass = String(env?.BAGA_PASSWORD || '')
-  const envBase = String(env?.BAGA_BASE_URL || DEFAULT_BAGA_BASE_URL).trim().replace(/\/+$/, '')
+  const envBase = normalizeBaseUrl(env?.BAGA_BASE_URL || DEFAULT_BAGA_BASE_URL)
   if (envBase && envUser && envPass) {
-    return { baseUrl: envBase, username: envUser, password: envPass }
+    return { source: 'env', config: { baseUrl: envBase, username: envUser, password: envPass } }
+  }
+
+  const cached = cacheFile ? readJsonConfigFile(cacheFile) : null
+  if (cached?.disabled) return { source: 'none', config: null }
+  if (cached?.userSaved) {
+    return {
+      source: 'settings',
+      config: { baseUrl: cached.baseUrl, username: cached.username, password: cached.password }
+    }
   }
 
   const candidates = [env?.BAGA_CONFIG_FILE, ...configPaths].filter(Boolean)
   for (const candidate of candidates) {
     const cfg = readJsonConfigFile(candidate)
-    if (cfg) {
+    if (cfg && !cfg.disabled) {
+      const clean = { baseUrl: cfg.baseUrl, username: cfg.username, password: cfg.password }
       if (cacheFile && path.resolve(candidate) !== path.resolve(cacheFile)) {
         try {
           mkdirSync(path.dirname(cacheFile), { recursive: true })
-          writeFileSync(cacheFile, JSON.stringify(cfg, null, 2), { encoding: 'utf8', mode: 0o600 })
+          writeFileSync(cacheFile, JSON.stringify(clean, null, 2), { encoding: 'utf8', mode: 0o600 })
         } catch {}
       }
-      return cfg
+      return { source: 'file', config: clean }
     }
   }
 
-  if (cacheFile) {
-    const cached = readJsonConfigFile(cacheFile)
-    if (cached) return cached
+  if (cached && !cached.disabled) {
+    return {
+      source: 'file',
+      config: { baseUrl: cached.baseUrl, username: cached.username, password: cached.password }
+    }
   }
-  return null
+  return { source: 'none', config: null }
+}
+
+export function resolveBagaConfig(opts = {}) {
+  return resolveBagaConfigWithSource(opts).config
+}
+
+/** Public status for the Settings UI (never exposes the saved password). */
+export function getBagaConfigStatus(opts = {}) {
+  const { source, config } = resolveBagaConfigWithSource(opts)
+  if (!config) {
+    return { configured: false, baseUrl: '', username: '', hasPassword: false, source: 'none' }
+  }
+  return {
+    configured: true,
+    baseUrl: config.baseUrl,
+    username: config.username,
+    hasPassword: Boolean(config.password),
+    source
+  }
+}
+
+/** Persist Baga cockpit credentials from Settings UI with owner-only permissions. */
+export function saveBagaConfig(cacheFile, input = {}, opts = {}) {
+  if (!cacheFile) throw Error('无法确定本地配置路径')
+  const baseUrl = normalizeBaseUrl(input?.baseUrl)
+  if (!baseUrl) throw Error('请输入有效的站点地址（以 http:// 或 https:// 开头）')
+  const username = String(input?.username || '').trim()
+  if (!username) throw Error('请输入登录用户名')
+  let password = String(input?.password || '')
+  if (!password) {
+    const existing = resolveBagaConfig({ ...opts, cacheFile })
+    if (existing && (existing.baseUrl !== baseUrl || existing.username !== username)) {
+      throw Error('更换站点或账号后，请重新输入密码')
+    }
+    password = existing?.password
+  }
+  if (!password) throw Error('请输入登录密码')
+  mkdirSync(path.dirname(cacheFile), { recursive: true })
+  const payload = { baseUrl, username, password, userSaved: true }
+  writeFileSync(cacheFile, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 })
+  return { baseUrl, username, password }
+}
+
+/** Clear/disconnect Baga cockpit quota so repo-level baga.config.json is not silently reloaded. */
+export function clearBagaConfig(cacheFile) {
+  if (!cacheFile) return
+  mkdirSync(path.dirname(cacheFile), { recursive: true })
+  writeFileSync(cacheFile, JSON.stringify({ disabled: true }, null, 2), { encoding: 'utf8', mode: 0o600 })
 }
 
 function parseBagaWindow(id, label, minutes, win, snapshotAt, nowSec) {
@@ -232,15 +302,17 @@ export function parseBagaWorkspace(workspace, updatedAt = Date.now()) {
     }
   }
 
+  const distinctCockpits = [...new Set(entries.map(e => e.cockpitName).filter(Boolean))]
   return {
     provider: 'Claude',
     state: 'ready',
     plan: entries[0].accountName || '',
-    cockpit: entries[0].cockpitName || '',
+    cockpit: distinctCockpits.length === 1 ? distinctCockpits[0] : '',
     account: `${entries.length} 个账号`,
     online: entries.some(e => e.online),
     groups: entries.map(e => ({
-      name: [e.cockpitName, e.accountName].filter(Boolean).join(' / ') + (e.online ? '（在线）' : '（离线）'),
+      name: [e.cockpitName, e.accountName].filter(Boolean).join(' / '),
+      online: e.online,
       buckets: e.buckets
     })),
     resetCredits: 0,

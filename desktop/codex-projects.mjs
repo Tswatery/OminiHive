@@ -72,21 +72,22 @@ export function withCodexAppServer({ exe, cwd, env = process.env, timeoutMs = 12
     const finish = val => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
       try { rl?.close() } catch {}
       try { child?.stdin?.end() } catch {}
       if (child) killProcessTree(child, 'SIGTERM')
       resolve(val)
     }
-    const timer = setTimeout(() => finish(null), timeoutMs)
-    timer.unref?.()
 
     try {
-      child = spawnResolved(exe, ['app-server', '--stdio'], { cwd: cwd || undefined, env, stdio: ['pipe', 'pipe', 'ignore'] })
+      child = spawnResolved(exe, ['app-server', '--stdio'], {
+        cwd: cwd || undefined, env, stdio: ['pipe', 'pipe', 'ignore'],
+        timeout: timeoutMs, onTimeout: () => finish(null)
+      })
     } catch {
       finish(null)
       return
     }
+    child.stdin.once('error', () => finish(null))
     child.once('error', () => finish(null))
     child.once('close', () => finish(null))
 

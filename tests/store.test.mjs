@@ -918,3 +918,138 @@ test('开场引用只取同一轮问答，共识快照按成功送达的原生�
     assert.match(s.startBatch(stateless, '再问', 'Pi')[0].prompt, /参考约定/)
   } finally { s.db.close(); unlockTree(folder); rmSync(folder, { recursive: true, force: true }) }
 })
+
+test('并发回复在完成、失败或等待审批时自动落底，手动停止与同批次兄弟回复不乱跳', () => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'hive-promote-'))
+  const s = new Store(':memory:')
+  try {
+    const r = s.room(s.project(folder))
+    // 1. Same-batch siblings: Codex finishes before Claude with no intervening messages -> no swap.
+    const batch = s.startBatch(r, '@Codex @Claude 对比一下', 'Codex', ['Codex', 'Claude'])
+    const [bCodex, bClaude] = batch
+    s.record(bCodex.id, r, 'Codex', 'text', 'Codex 先答完')
+    s.finish(bCodex.id, '完成')
+    assert.deepEqual(s.messages(r).map(m => m.author), ['我', 'Codex', 'Claude'])
+    s.record(bClaude.id, r, 'Claude', 'text', 'Claude 后答完')
+    s.finish(bClaude.id, '完成')
+    assert.deepEqual(s.messages(r).map(m => m.author), ['我', 'Codex', 'Claude'])
+
+    // 2. Long-running Codex buried behind new Antigravity chat -> waiting & finish promote to bottom.
+    const [slowCodex] = s.startBatch(r, '@Codex 跑一下六题摸底', 'Codex', ['Codex'])
+    const uCodex = s.messages(r).find(m => m.body.includes('跑一下六题摸底'))
+    assert.equal(s.messages(r).find(m => m.id === slowCodex.id)?.reply_to, uCodex.id)
+
+    const [ag1] = s.startBatch(r, '@Antigravity 我们先聊计划书', 'Antigravity', ['Antigravity'])
+    s.record(ag1.id, r, 'Antigravity', 'text', '计划书已更新')
+    s.finish(ag1.id, '完成')
+    // While still running, Codex stays right below its trigger message.
+    assert.equal(s.messages(r).at(-1).id, ag1.id)
+
+    // Snapshot delta signatures before promotion.
+    const beforeDelta = s.messagesDelta(r, {})
+    const known = Object.fromEntries(beforeDelta.rows.map(row => [row.id, row.sig]))
+
+    // Codex requests approval -> floats to bottom!
+    assert.equal(s.bumpMessageToBottom(slowCodex.id), true)
+    const afterWait = s.messages(r)
+    assert.equal(afterWait.at(-1).id, slowCodex.id)
+    assert.equal(afterWait.at(-1).reply_to, uCodex.id)
+    const waitDelta = s.messagesDelta(r, known)
+    assert.equal(waitDelta.ids.at(-1), slowCodex.id)
+    assert.ok(waitDelta.rows.some(row => row.id === slowCodex.id))
+
+    // User chats again, then Codex finishes -> floats to bottom again, and subsequent user msg goes after it!
+    const [ag2] = s.startBatch(r, '@Antigravity 再改一段', 'Antigravity', ['Antigravity'])
+    s.record(ag2.id, r, 'Antigravity', 'text', '改好了')
+    s.finish(ag2.id, '完成')
+    s.record(slowCodex.id, r, 'Codex', 'text', '六题摸底全部跑完')
+    s.finish(slowCodex.id, '完成')
+    assert.equal(s.messages(r).at(-1).id, slowCodex.id)
+
+    // 3. Failure promotes to bottom; manual stop stays in place; promote:false stays in place.
+    const [failClaude] = s.startBatch(r, '@Claude 试一个会失败的任务', 'Claude', ['Claude'])
+    const [stopKimi] = s.startBatch(r, '@Kimi 试一个手动停止的任务', 'Kimi', ['Kimi'])
+    const [lateBg] = s.startBatch(r, '@Antigravity 试一个晚回调', 'Antigravity', ['Antigravity'])
+    const [ag3] = s.startBatch(r, '@Antigravity 最新消息', 'Antigravity', ['Antigravity'])
+    s.finish(ag3.id, '完成')
+
+    s.finish(stopKimi.id, '已停止')
+    assert.notEqual(s.messages(r).at(-1).id, stopKimi.id)
+
+    s.finish(lateBg.id, '完成', { promote: false })
+    assert.notEqual(s.messages(r).at(-1).id, lateBg.id)
+
+    s.finish(failClaude.id, '失败')
+    assert.equal(s.messages(r).at(-1).id, failClaude.id)
+
+    // New message inserted after multiple promotions must still land strictly at the bottom.
+    const [afterAll] = s.startBatch(r, '@Codex 确认收尾', 'Codex', ['Codex'])
+    const tail = s.messages(r).slice(-2)
+    assert.equal(tail[0].author, '我')
+    assert.equal(tail[1].id, afterAll.id)
+  } finally {
+    s.db.close()
+    unlockTree(folder)
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('findLiveAttachMessage 优先接管最新轮次（含旧版未写 session 的中断消息），不劫持首轮也不复活已停止消息', () => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'hive-attach-'))
+  const s = new Store(':memory:')
+  try {
+    const r = s.room(s.project(folder))
+    // Turn 1 stamped session = c1; Turn 2 reused c1 without stamping session (legacy) and got interrupted on restart.
+    const [turn1] = s.startBatch(r, '@Antigravity 第一轮', 'Antigravity', ['Antigravity'])
+    s.record(turn1.id, r, 'Antigravity', 'session', 'c1')
+    s.record(turn1.id, r, 'Antigravity', 'text', '首轮正文')
+    s.finish(turn1.id, '完成')
+
+    const [turn2] = s.startBatch(r, '@Antigravity 第二轮', 'Antigravity', ['Antigravity'])
+    s.setStatus(turn2.id, '中断')
+    assert.equal(s.findLiveAttachMessage(r, 'Antigravity', 'c1')?.id, turn2.id)
+
+    // If the latest turn was explicitly stopped by the user, do not hijack turn1.
+    s.finish(turn2.id, '已停止')
+    assert.equal(s.findLiveAttachMessage(r, 'Antigravity', 'c1'), null)
+
+    // If a newer turn switched to another cascade c2, still allow re-attaching c1 to its own row.
+    const [turn3] = s.startBatch(r, '@Antigravity 切账号第三轮', 'Antigravity', ['Antigravity'])
+    s.record(turn3.id, r, 'Antigravity', 'session', 'c2')
+    assert.equal(s.findLiveAttachMessage(r, 'Antigravity', 'c2')?.id, turn3.id)
+    assert.equal(s.findLiveAttachMessage(r, 'Antigravity', 'c1')?.id, turn1.id)
+  } finally {
+    s.db.close()
+    unlockTree(folder)
+    rmSync(folder, { recursive: true, force: true })
+  }
+})
+
+test('Store 回填历史 sort_key 并通过 by_room_sort 索引排序，避免磁盘临时 B-tree 写入', () => {
+  const folder = mkdtempSync(path.join(tmpdir(), 'hive-sort-idx-'))
+  const file = path.join(folder, 'store.sqlite')
+  let s = new Store(file)
+  try {
+    const r = s.room(s.project(folder))
+    s.db.exec('DROP TRIGGER messages_fill_sort_key; DROP INDEX by_room_sort')
+    s.run("INSERT INTO messages(id,room,author,body,log,status,time) VALUES('m1',?,'我','hello','','完成',1)", r)
+    s.run("INSERT INTO messages(id,room,author,body,log,status,time,sort_key) VALUES('m2',?,'Codex','world','','完成',2,42)", r)
+    s.db.close()
+    s = new Store(file)
+    assert.equal(s.get("SELECT sort_key FROM messages WHERE id='m1'").sort_key, 1)
+    assert.equal(s.get("SELECT sort_key FROM messages WHERE id='m2'").sort_key, 42)
+    s.run("INSERT INTO messages(id,room,author,body,log,status,time) VALUES('m3',?,'我','new','','完成',3)", r)
+    const rows = s.messages(r)
+    assert.deepEqual(rows.map(m => m.id), ['m1', 'm3', 'm2'])
+    assert.ok(rows.every(m => Number.isInteger(m.sort_key) && m.sort_key > 0))
+
+    const plan = s.all('EXPLAIN QUERY PLAN SELECT * FROM messages WHERE room=? ORDER BY sort_key ASC, rowid ASC', r)
+    const detail = plan.map(p => String(p.detail || '')).join(' | ')
+    assert.match(detail, /by_room_sort/i)
+    assert.doesNotMatch(detail, /TEMP B-TREE/i)
+  } finally {
+    s.db.close()
+    unlockTree(folder)
+    rmSync(folder, { recursive: true, force: true })
+  }
+})

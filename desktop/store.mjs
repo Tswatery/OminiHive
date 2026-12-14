@@ -238,6 +238,18 @@ export class Store {
     try { this.db.exec('ALTER TABLE sessions ADD COLUMN last_seen_rowid INTEGER DEFAULT 0') } catch {}
     // Native client session (Codex thread / Claude session / Antigravity cascade) a reply belongs to.
     try { this.db.exec("ALTER TABLE messages ADD COLUMN session TEXT DEFAULT ''") } catch {}
+    // Display ordering key (defaults to rowid; bumped when a concurrent reply finishes or needs input).
+    try { this.db.exec('ALTER TABLE messages ADD COLUMN sort_key INTEGER') } catch {}
+    // Backfill legacy NULL sort_keys and index (room, sort_key) — SQLite implicitly appends rowid —
+    // so room reads ordered by (sort_key, rowid) never build temp B-trees on disk.
+    this.db.exec(`
+      UPDATE messages SET sort_key=rowid WHERE sort_key IS NULL;
+      CREATE INDEX IF NOT EXISTS by_room_sort ON messages(room, sort_key);
+      CREATE TRIGGER IF NOT EXISTS messages_fill_sort_key
+        AFTER INSERT ON messages WHEN NEW.sort_key IS NULL
+        BEGIN UPDATE messages SET sort_key = NEW.rowid WHERE rowid = NEW.rowid; END`)
+    // Triggering user message id so promoted replies can show a jump-back quote header.
+    try { this.db.exec("ALTER TABLE messages ADD COLUMN reply_to TEXT DEFAULT ''") } catch {}
     try { this.db.exec('ALTER TABLE rooms ADD COLUMN title_locked INTEGER DEFAULT 0') } catch {}
     // 0 = derived from the first message, 1 = synced from a native client, 2 = AI-generated summary.
     try { this.db.exec('ALTER TABLE rooms ADD COLUMN title_auto INTEGER DEFAULT 0') } catch {}
@@ -357,10 +369,10 @@ export class Store {
 
   latestExchange(room) {
     this.flushRoom(room)
-    const question = this.get("SELECT rowid,body FROM messages WHERE room=? AND author='我' ORDER BY rowid DESC LIMIT 1", room)
+    const question = this.get("SELECT id, COALESCE(sort_key, rowid) AS sk, body FROM messages WHERE room=? AND author='我' ORDER BY sort_key DESC, rowid DESC LIMIT 1", room)
     if (!question) return ''
     const reply = this.get(`SELECT author,substr(body,1,1201) AS body,status FROM messages
-      WHERE room=? AND rowid>? AND author!='我' AND body!='' ORDER BY rowid DESC LIMIT 1`, room, question.rowid)
+      WHERE room=? AND (reply_to=? OR sort_key>?) AND author!='我' AND body!='' ORDER BY sort_key DESC, rowid DESC LIMIT 1`, room, question.id, question.sk)
     const clip = (s, max) => s.length > max ? s.slice(0, max) + '…' : s
     const parts = ['我：' + clip(extractTaskFromUserBody(question.body), 500)]
     if (reply) parts.push(reply.author + (reply.status === '执行中' ? '（执行中）' : '') + '：' + clip(reply.body, 1200))
@@ -471,6 +483,8 @@ export class Store {
       // Imported sessions already carry the native client's title; don't regenerate it.
       this.run('INSERT INTO rooms(id,project,title,title_locked,title_auto) VALUES(?,?,?,0,?)', roomId, projectId, cleanTitle, String(title || '').trim() ? 1 : 0)
       const insertedIds = []
+      let nextSortKey = this._nextSortKey(roomId)
+      let lastUserId = ''
       for (let i = 0; i < turns.length; i++) {
         const t = turns[i]
         const text = String(t?.text || '').trim()
@@ -480,9 +494,11 @@ export class Store {
         const body = t.role === 'user' && nativeId ? `@${agent} ${text}` : text
         const log = t.role === 'user' ? '' : shared ? '从分享链接导入' : `导入自 ${agent} 客户端\n`
         const ts = Number(t.time) || (now + i)
+        const replyTo = t.role === 'user' ? '' : lastUserId
+        if (t.role === 'user') lastUserId = msgId
         this.run(
-          'INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments,session) VALUES(?,?,?,?,?,?,?,?,?,?)',
-          msgId, roomId, author, body, log, '完成', ts, 0, '', t.role === 'user' ? '' : String(nativeId || '')
+          'INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments,session,sort_key,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+          msgId, roomId, author, body, log, '完成', ts, 0, '', t.role === 'user' ? '' : String(nativeId || ''), nextSortKey++, replyTo
         )
         insertedIds.push(msgId)
       }
@@ -507,7 +523,7 @@ export class Store {
       rooms: this.all(`
         SELECT r.*,
                (SELECT MAX(m.time) FROM messages m WHERE m.room = r.id) AS last_time,
-               (SELECT m.author FROM messages m WHERE m.room = r.id AND m.author != '我' ORDER BY m.rowid DESC LIMIT 1) AS last_agent
+               (SELECT m.author FROM messages m WHERE m.room = r.id AND m.author != '我' ORDER BY m.sort_key DESC, m.rowid DESC LIMIT 1) AS last_agent
         FROM rooms r
         ORDER BY r.rowid DESC
       `),
@@ -515,15 +531,68 @@ export class Store {
     }
   }
 
+  _nextSortKey(room) {
+    const roomMax = this.get('SELECT MAX(sort_key) AS m FROM messages WHERE room=?', room)
+    const globalMax = this.get('SELECT MAX(rowid) AS m FROM messages')
+    return Math.max(Number(roomMax?.m) || 0, Number(globalMax?.m) || 0) + 1
+  }
+
+  /**
+   * Promote a message to the bottom of its room when an unrelated later message has intervened.
+   * Sibling replies sharing the same `reply_to` do not trigger unnecessary reordering.
+   */
+  bumpMessageToBottom(id) {
+    if (!id) return false
+    const row = this.get("SELECT room, COALESCE(sort_key, rowid) AS sk, COALESCE(reply_to, '') AS reply_to FROM messages WHERE id=?", id)
+    if (!row?.room) return false
+    const hasLaterUnrelated = row.reply_to
+      ? this.get(
+          "SELECT 1 FROM messages WHERE room=? AND sort_key > ? AND COALESCE(reply_to, '') != ? LIMIT 1",
+          row.room, row.sk, row.reply_to
+        )
+      : this.get(
+          'SELECT 1 FROM messages WHERE room=? AND sort_key > ? LIMIT 1',
+          row.room, row.sk
+        )
+    if (!hasLaterUnrelated) return false
+    const nextKey = this._nextSortKey(row.room)
+    this.run('UPDATE messages SET sort_key=?, rev=COALESCE(rev,0)+1 WHERE id=?', nextKey, id)
+    return true
+  }
+
+  /**
+   * Pick the message row to re-attach an in-flight desktop watcher to after restart.
+   * Prefer the latest message from `agent` if its session matches `cascadeId` or is unset
+   * (earlier turns did not stamp `messages.session` when reusing a cascade); only fall back
+   * to an older `session = cascadeId` row when the latest message belongs to another cascade.
+   */
+  findLiveAttachMessage(roomId, agent, cascadeId) {
+    const latest = this.get(
+      "SELECT id, status, COALESCE(session, '') AS session FROM messages WHERE room=? AND author=? ORDER BY sort_key DESC, rowid DESC LIMIT 1",
+      roomId, agent
+    )
+    if (latest && (!latest.session || latest.session === cascadeId)) {
+      return latest.status === '已停止' ? null : latest
+    }
+    if (cascadeId) {
+      const bySession = this.get(
+        "SELECT id, status, COALESCE(session, '') AS session FROM messages WHERE room=? AND author=? AND session=? ORDER BY sort_key DESC, rowid DESC LIMIT 1",
+        roomId, agent, cascadeId
+      )
+      if (bySession) return bySession.status === '已停止' ? null : bySession
+    }
+    return null
+  }
+
   messages(room) {
     this.flushRoom(room)
-    return this.all('SELECT * FROM messages WHERE room=? ORDER BY rowid', room)
+    return this.all('SELECT * FROM messages WHERE room=? ORDER BY sort_key ASC, rowid ASC', room)
   }
 
   /** Lightweight projection for context archive / external sync without multi-MB attachment blobs. */
   messagesForArchive(room) {
     this.flushRoom(room)
-    return this.all('SELECT id, room, author, body, log, status, time, duration, session FROM messages WHERE room=? ORDER BY rowid', room)
+    return this.all('SELECT id, room, author, body, log, status, time, duration, session, reply_to FROM messages WHERE room=? ORDER BY sort_key ASC, rowid ASC', room)
   }
 
   /**
@@ -535,8 +604,8 @@ export class Store {
     this.flushRoom(room)
     const sigs = this.all(
       `SELECT id, status || ':' || COALESCE(duration,0) || ':' || COALESCE(rev,0) || ':' ||
-              COALESCE(session,'') AS sig
-       FROM messages WHERE room=? ORDER BY rowid`,
+              COALESCE(session,'') || ':' || COALESCE(sort_key, rowid) AS sig
+       FROM messages WHERE room=? ORDER BY sort_key ASC, rowid ASC`,
       room
     )
     const changedIds = sigs.filter(r => known?.[r.id] !== r.sig).map(r => r.id)
@@ -855,7 +924,7 @@ export class Store {
     const dir = this.roomDir(room)
     if (!dir) return null
     const recent = this.all(
-      "SELECT id, author, log FROM messages WHERE room=? AND author!='我' AND status!='执行中' ORDER BY rowid DESC LIMIT 12",
+      "SELECT id, author, log FROM messages WHERE room=? AND author!='我' AND status!='执行中' ORDER BY sort_key DESC, rowid DESC LIMIT 12",
       room
     ).reverse()
     return { dir, recent }
@@ -917,7 +986,7 @@ export class Store {
       const background = items.length ? formatBoardPromptBlock({ ...board, items })
         : include && resumed ? '更新后的主讨论共识快照为空。' : ''
       const history = resumed ? [] : this.all(
-        "SELECT author,body FROM messages WHERE room=? AND status!='执行中' AND body!='' ORDER BY rowid DESC LIMIT 16", room
+        "SELECT author,body FROM messages WHERE room=? AND status!='执行中' AND body!='' ORDER BY sort_key DESC, rowid DESC LIMIT 16", room
       ).reverse()
       const transcript = history.map(m => m.author + '：' + m.body).join('\n\n').slice(-18000)
       const context = [background, transcript && '[本私聊最近记录]\n' + transcript].filter(Boolean).join('\n\n')
@@ -964,9 +1033,9 @@ export class Store {
         )
       : new Set()
 
-    // Fetch all valid non-running, non-empty messages from other authors in chronological order
+    // Fetch all valid non-running, non-empty messages from other authors in display/completion order
     const rows = this.all(
-      "SELECT rowid,id,author,body,log FROM messages WHERE room=? AND (author!=? OR log='从分享链接导入') AND status!='执行中' AND length(trim(body))>0 ORDER BY rowid ASC",
+      "SELECT rowid,id,author,body,log FROM messages WHERE room=? AND (author!=? OR log='从分享链接导入') AND status!='执行中' AND length(trim(body))>0 ORDER BY sort_key ASC, rowid ASC",
       room, agent
     )
 
@@ -1176,8 +1245,9 @@ export class Store {
     try {
       const hasMessages = this.get('SELECT 1 FROM messages WHERE room=? LIMIT 1', room)
       if (!hasMessages) this.run('UPDATE rooms SET title=? WHERE id=? AND COALESCE(title_locked,0)=0', summarizeTitle(task), room)
+      let nextSortKey = this._nextSortKey(room)
       const userMsgId = randomUUID()
-      const userInsert = this.run('INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments) VALUES(?,?,?,?,?,?,?,?,?)', userMsgId, room, '我', displayText, '', '完成', now, 0, attJson)
+      const userInsert = this.run('INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments,sort_key,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?)', userMsgId, room, '我', displayText, '', '完成', now, 0, attJson, nextSortKey++, '')
       const seenRowid = Number(userInsert.lastInsertRowid) || 0
       const roomMeta = this.get('SELECT title, COALESCE(title_locked, 0) AS title_locked FROM rooms WHERE id=?', room)
       const title = roomMeta?.title || ''
@@ -1187,7 +1257,7 @@ export class Store {
         const id = randomUUID()
         const { session, prompt, historyPrompt, contextMeta, sentMsgIds } = agentPrompts.get(agent)
         const initLog = buildContextMetaLog(contextMeta)
-        this.run('INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments) VALUES(?,?,?,?,?,?,?,?,?)', id, room, agent, '', initLog, '执行中', now + i + 1, 0, '')
+        this.run('INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments,sort_key,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?)', id, room, agent, '', initLog, '执行中', now + i + 1, 0, '', nextSortKey++, userMsgId)
         runs.push({
           id,
           agent,
@@ -1232,7 +1302,7 @@ export class Store {
     const freshSet = freshAgents instanceof Set ? freshAgents : new Set(Array.isArray(freshAgents) ? freshAgents : [])
     const promptOpts = { direct: Boolean(project.dm_agent), contextMode: options?.contextMode || 'shared', projectDir: workDir, board, gitFacts: options?.gitFacts || null }
 
-    const lastUserRow = this.get("SELECT rowid, body FROM messages WHERE room=? AND author='我' ORDER BY rowid DESC LIMIT 1", room)
+    const lastUserRow = this.get("SELECT id, rowid, body FROM messages WHERE room=? AND author='我' ORDER BY sort_key DESC, rowid DESC LIMIT 1", room)
     const fallbackTask = extractTaskFromUserBody(lastUserRow?.body || '') || SILENT_RESUME_PROMPT
     const seenRowid = Number(lastUserRow?.rowid) || 0
 
@@ -1260,12 +1330,14 @@ export class Store {
       const roomMeta = this.get('SELECT title, COALESCE(title_locked, 0) AS title_locked FROM rooms WHERE id=?', room)
       const title = roomMeta?.title || ''
       const titleLocked = Boolean(roomMeta?.title_locked)
+      let nextSortKey = this._nextSortKey(room)
+      const replyTo = lastUserRow?.id || ''
       for (let i = 0; i < agents.length; i++) {
         const agent = agents[i]
         const id = randomUUID()
         const { session, prompt, historyPrompt, contextMeta, sentMsgIds, resume } = agentPrompts.get(agent)
         const initLog = buildContextMetaLog(contextMeta)
-        this.run('INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments) VALUES(?,?,?,?,?,?,?,?,?)', id, room, agent, '', initLog, '执行中', now + i + 1, 0, '')
+        this.run('INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments,sort_key,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?)', id, room, agent, '', initLog, '执行中', now + i + 1, 0, '', nextSortKey++, replyTo)
         runs.push({
           id,
           agent,
@@ -1497,9 +1569,10 @@ export class Store {
 
   insertSyncedMessage(room, author, body, log = '', time = Date.now(), session = '') {
     const id = randomUUID()
+    const nextSortKey = this._nextSortKey(room)
     this.run(
-      'INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments,session) VALUES(?,?,?,?,?,?,?,?,?,?)',
-      id, room, author, body, log ? log + '\n' : '', '完成', time, 0, '', author === '我' ? '' : String(session || '')
+      'INSERT INTO messages(id,room,author,body,log,status,time,duration,attachments,session,sort_key,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+      id, room, author, body, log ? log + '\n' : '', '完成', time, 0, '', author === '我' ? '' : String(session || ''), nextSortKey, ''
     )
     this.syncArchive(room)
     return id
@@ -1525,12 +1598,15 @@ export class Store {
     this.run('UPDATE messages SET status=?, rev=COALESCE(rev,0)+1 WHERE id=?', status, id)
   }
 
-  finish(id, status) {
+  finish(id, status, { promote = true } = {}) {
     this.flushMessage(id)
     this.msgTrack.delete(id)
     const row = this.get('SELECT room, time FROM messages WHERE id=?', id)
     const duration = row?.time ? Math.max(0, Date.now() - row.time) : 0
     this.run('UPDATE messages SET status=?, duration=?, rev=COALESCE(rev,0)+1 WHERE id=?', status, duration, id)
+    if (promote && (status === '完成' || status === '失败')) {
+      this.bumpMessageToBottom(id)
+    }
     if (row?.room) this.syncArchive(row.room)
   }
 }

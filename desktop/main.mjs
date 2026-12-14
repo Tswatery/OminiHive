@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { createQuotaClient } from './volc-quota.mjs'
-import { createBagaQuotaClient, resolveBagaConfig, ancestorConfigCandidates } from './baga-quota.mjs'
+import { createBagaQuotaClient, resolveBagaConfig, ancestorConfigCandidates, getBagaConfigStatus, saveBagaConfig, clearBagaConfig } from './baga-quota.mjs'
 import { createContextUsage } from './context-usage.mjs'
 import { createAgentQuota } from './agent-quota.mjs'
 import { createAppUpdater } from './app-updater.mjs'
@@ -16,7 +16,7 @@ import { antigravityEnv, initProxyConfig, getProxyStatus, setProxyConfig } from 
 import { createCatalog } from './catalog.mjs'
 import { readSharedChat } from './shared-chat.mjs'
 import { Store, routeTargets } from './store.mjs'
-import { execute, availability, respondAgentInteraction, killAllAgentProcesses, syncCodexProject, setCodexThreadName } from './agents.mjs'
+import { execute, availability, respondAgentInteraction, syncCodexProject, setCodexThreadName } from './agents.mjs'
 import { respondDesktopInteraction, focusDesktopApp, cancelDesktopBackground, ensureDesktopProject, readDesktopTitle, setDesktopTitle, readDesktopContext, readDesktopActiveCascades, attachDesktopWatcher, desktopApp, readDesktopAccount, antigravityAccountKey } from './antigravity-desktop.mjs'
 import { initClients, inventory, updates, upgrade, isUpgrading, binary, dirs } from './clients.mjs'
 import { ccSwitchSummary } from './ccswitch.mjs'
@@ -26,6 +26,7 @@ import { syncRoomExternal, listCodexSessions, listExternalSessions, loadExternal
 import { generateTitleWithCodex, looksLikeSmartTitle, appendClaudeTitle } from './auto-title.mjs'
 import { distillRoomBoard } from './board-distill.mjs'
 import { formatWorkspaceFactsBlock } from './context-facts.mjs'
+import { startProcessGuard, shutdownProcesses } from './process-manager.mjs'
 import { IS_MAC, IS_WIN, joinPathEnv } from './platform.mjs'
 import { normalizeRunProgress } from './run-progress.mjs'
 
@@ -149,7 +150,8 @@ function createDesktopEventSink({
         store.setStatus(msgId, '执行中')
       } else {
         if (bgRunning.get(key)?.msgId === msgId) bgRunning.delete(key)
-        store.finish(msgId, String(value || '完成'))
+        // Late background callbacks finish asynchronously after the main turn; keep their original position.
+        store.finish(msgId, String(value || '完成'), { promote: false })
         // Background desktop turns finish after run() returned; name the room once they do.
         void autoNameRoom(room)
         onCompleted?.()
@@ -157,7 +159,13 @@ function createDesktopEventSink({
       changed()
       return
     }
-    if (type === 'log' && pendingInputs.track(room, { id: msgId, agent }, value)) changed({ tree: true })
+    if (type === 'log') {
+      const hadPending = pendingInputs.hasForMessage(msgId)
+      if (pendingInputs.track(room, { id: msgId, agent }, value)) {
+        const promoted = !hadPending && pendingInputs.hasForMessage(msgId) && store.bumpMessageToBottom(msgId)
+        changed(promoted ? { tree: true, messageRoom: room } : { tree: true })
+      }
+    }
     store.record(msgId, room, type === 'session' ? sessionKey : agent, type, value)
     changed(type === 'session' ? { tree: true, messageRoom: room } : { messageRoom: room })
   }
@@ -168,10 +176,11 @@ async function attachLiveAntigravityRoom(roomId, cascadeId) {
   const agent = 'Antigravity'
   const key = roomId + ':' + agent
   if (jobs.has(key) || bgRunning.has(key) || bgCancels.has(key) || attachingCascades.has(key)) return false
-  const targetMsg =
-    store.get("SELECT id, status FROM messages WHERE room=? AND author=? AND session=? ORDER BY time DESC, rowid DESC LIMIT 1", roomId, agent, cascadeId) ||
-    store.get("SELECT id, status FROM messages WHERE room=? AND author=? AND status!='已停止' ORDER BY time DESC, rowid DESC LIMIT 1", roomId, agent)
+  const targetMsg = store.findLiveAttachMessage(roomId, agent, cascadeId)
   if (!targetMsg || stoppedMsgIds.has(targetMsg.id) || targetMsg.status === '已停止') return false
+  if (!targetMsg.session && cascadeId) {
+    store.run('UPDATE messages SET session=?, rev=COALESCE(rev,0)+1 WHERE id=?', cascadeId, targetMsg.id)
+  }
   const family = store.get('SELECT parent_room FROM rooms WHERE id=?', roomId)?.parent_room || roomId
   const access = lastRoomAccess.get(key) || 'workspace'
   attachingCascades.add(key)
@@ -762,6 +771,7 @@ else app.whenReady().then(async () => {
       return new Response('Bad Request', { status: 400 })
     }
   })
+  startProcessGuard()
   initProxyConfig(app.getPath('userData'))
   await initClients()
   store = new Store(path.join(app.getPath('userData'), 'workspace.sqlite'))
@@ -774,15 +784,17 @@ else app.whenReady().then(async () => {
   const arkName = IS_WIN ? 'arkcli.exe' : 'arkcli'
   const arkBinary = app.isPackaged ? path.join(process.resourcesPath, arkName) : path.join(root, 'node_modules/.cache/ominihive', arkName)
   const quota = createQuotaClient(arkBinary)
+  const bagaCacheFile = path.join(app.getPath('userData'), 'baga-config.json')
+  const bagaResolveOpts = () => ({
+    configPaths: [
+      path.join(root, 'baga.config.json'),
+      ...ancestorConfigCandidates(path.dirname(process.execPath), 'baga.config.json', 7)
+    ],
+    cacheFile: bagaCacheFile,
+    env: process.env
+  })
   const bagaClient = createBagaQuotaClient({
-    resolveConfig: () => resolveBagaConfig({
-      configPaths: [
-        path.join(root, 'baga.config.json'),
-        ...ancestorConfigCandidates(path.dirname(process.execPath), 'baga.config.json', 7)
-      ],
-      cacheFile: path.join(app.getPath('userData'), 'baga-config.json'),
-      env: process.env
-    })
+    resolveConfig: () => resolveBagaConfig(bagaResolveOpts())
   })
   const agentQuota = createAgentQuota({
     binary,
@@ -903,6 +915,17 @@ else app.whenReady().then(async () => {
     const res = await quota.login()
     void agentQuota.readOne('Volcengine', true)
     return res
+  })
+  handle('getClaudeQuotaConfig', () => getBagaConfigStatus(bagaResolveOpts()))
+  handle('setClaudeQuotaConfig', async cfg => {
+    saveBagaConfig(bagaCacheFile, cfg, bagaResolveOpts())
+    const quotaRes = await agentQuota.readOne('Claude', true)
+    return { config: getBagaConfigStatus(bagaResolveOpts()), quota: quotaRes }
+  })
+  handle('clearClaudeQuotaConfig', async () => {
+    clearBagaConfig(bagaCacheFile)
+    const quotaRes = await agentQuota.readOne('Claude', true)
+    return { config: getBagaConfigStatus(bagaResolveOpts()), quota: quotaRes }
   })
   handle('contextUsage', room => {
     const id = String(room || '')
@@ -1134,7 +1157,7 @@ else app.whenReady().then(async () => {
 app.on('second-instance', () => win?.focus())
 app.on('before-quit', () => {
   for (const job of jobs.values()) job.controller.abort()
-  killAllAgentProcesses()
+  shutdownProcesses()
   try { store?.flushAll() } catch {}
 })
 app.on('window-all-closed', () => app.quit())

@@ -1,11 +1,10 @@
-import { spawn } from 'node:child_process'
 import { access, copyFile, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import path from 'node:path'
 import { homedir } from 'node:os'
 import {
-  IS_WIN, candidateExecutablePaths, resolveSpawnSpec, extractNodeScriptFromCmdShim,
+  IS_WIN, candidateExecutablePaths, spawnResolved, extractNodeScriptFromCmdShim,
   joinPathEnv, userAppDataDir, execFileResolved
 } from './platform.mjs'
 
@@ -236,15 +235,6 @@ function parseProgressLine(rawLine) {
 
 function runInstallProcess(file, args, options, onProgress, stage) {
   return new Promise((resolve, reject) => {
-    const spec = resolveSpawnSpec(file, args, options.env || process.env)
-    const childOpts = {
-      cwd: options.cwd,
-      env: spec.env,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe']
-    }
-    if (spec.windowsVerbatimArguments) childOpts.windowsVerbatimArguments = true
-    const child = spawn(spec.cmd, spec.args, childOpts)
     let stdoutBuf = Buffer.alloc(0)
     let stderrBuf = Buffer.alloc(0)
     let settled = false
@@ -255,12 +245,15 @@ function runInstallProcess(file, args, options, onProgress, stage) {
       stdout: decodeWindowsProcessChunk(stdoutBuf),
       stderr: decodeWindowsProcessChunk(stderrBuf)
     })
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      try { child.kill('SIGTERM') } catch {}
-      reject(Object.assign(Error('安装超时，请检查网络连接后重试'), output()))
-    }, timeoutMs)
+    const child = spawnResolved(file, args, {
+      cwd: options.cwd, env: options.env, role: 'installer',
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: timeoutMs,
+      onTimeout: () => {
+        if (settled) return
+        settled = true
+        reject(Object.assign(Error('安装超时，请检查网络连接后重试'), output()))
+      }
+    })
 
     const appendTail = (prev, buf) => {
       const next = Buffer.concat([prev, buf])
@@ -291,13 +284,11 @@ function runInstallProcess(file, args, options, onProgress, stage) {
     child.on('error', err => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
       reject(Object.assign(err, output()))
     })
     child.on('close', code => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
       if (code === 0) resolve(output())
       else reject(Object.assign(Error(`退出码 ${code}`), { code, ...output() }))
     })

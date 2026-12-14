@@ -68,6 +68,14 @@ export function createPendingInputTracker() {
     return removed
   }
 
+  function hasForMessage(msgId) {
+    if (!msgId) return false
+    for (const item of pending.values()) {
+      if (item.msgId === msgId) return true
+    }
+    return false
+  }
+
   function tree() {
     const byRoom = new Map()
     for (const item of pending.values()) {
@@ -76,5 +84,5 @@ export function createPendingInputTracker() {
     return [...byRoom.values()]
   }
 
-  return { track, clearForMessage, acknowledge, tree }
+  return { track, clearForMessage, acknowledge, hasForMessage, tree }
 }

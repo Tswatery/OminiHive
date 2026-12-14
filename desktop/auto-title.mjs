@@ -53,18 +53,23 @@ function runCodexExec({ exe, env, prompt, model, lean, timeoutMs }) {
     if (lean) args.push('--ignore-user-config', '--ignore-rules', '-c', 'project_doc_max_bytes=0')
     args.push('-')
     let child
+    let settled = false
     const done = text => {
-      clearTimeout(timer)
+      if (settled) return
+      settled = true
       if (child) killProcessTree(child, 'SIGTERM')
       try { rmSync(dir, { recursive: true, force: true }) } catch {}
       resolve(text)
     }
-    const timer = setTimeout(() => done(''), timeoutMs)
     try {
-      child = spawnResolved(exe, args, { cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'] })
+      child = spawnResolved(exe, args, {
+        cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'],
+        timeout: timeoutMs, onTimeout: () => done('')
+      })
     } catch {
       return done('')
     }
+    child.stdin.once('error', () => done(''))
     child.once('error', () => done(''))
     child.once('close', code => {
       let text = ''

@@ -316,6 +316,29 @@ test('markdown math pipeline renders inline and block LaTeX formulas via KaTeX w
   const inlineCode = render('保留行内代码 `$1/(N+1)$` 与 `report.docx`')
   assert.doesNotMatch(inlineCode, /class="katex"/)
   assert.match(inlineCode, /<code>\$1\/\(N\+1\)\$<\/code>/)
+
+  // Multiline \[ ... \] and inline-fenced multiline $$...$$ must render as display math
+  // without swallowing the following prose or headings into a KaTeX error block.
+  const multiBracket = render([
+    '计算组内相对优势：',
+    '',
+    '\\[',
+    'A_i=\\frac{R_i-\\operatorname{mean}(R)}',
+    '{\\operatorname{std}(R)+\\epsilon}',
+    '\\]',
+    '',
+    '高于平均水平的动作获得正向更新。',
+    '',
+    '### 3. 我们已经具备大部分基础设施'
+  ].join('\n'))
+  assert.match(multiBracket, /class="katex-display"/)
+  assert.doesNotMatch(multiBracket, /katex-error/)
+  assert.match(multiBracket, /<h3>3\. 我们已经具备大部分基础设施<\/h3>/)
+
+  const multiDollar = render('前缀\n$$x = \\frac{1}\n{2}$$\n后续段落')
+  assert.match(multiDollar, /class="katex-display"/)
+  assert.doesNotMatch(multiDollar, /katex-error/)
+  assert.match(multiDollar, /<p>后续段落<\/p>/)
 })
 
 test('remarkHtmlBr renders <br> tags in tables and paragraphs while keeping code and other HTML safe', async () => {
@@ -710,6 +733,47 @@ test('Codex ::browser-complete directives fold into browser steps without splitt
   // Directives inside fenced code blocks must stay untouched
   const withFence = '示例：\n```\n::browser-complete{title="保留代码块"}\n```\n::browser-complete{title="应被移除"}'
   assert.equal(stripCodexDirectives(withFence), '示例：\n```\n::browser-complete{title="保留代码块"}\n```')
+})
+
+test('promoted concurrent reply helpers detect detached reply targets and bottom promotions', async () => {
+  const { formatReplyPreview, findDetachedReplyTarget, detectPromotedBottomReply } = await import('../src/messageOrder.ts')
+
+  assert.equal(formatReplyPreview('@Codex @Claude 跑一下 v1.0 六题摸底\n并输出表格'), '跑一下 v1.0 六题摸底 并输出表格')
+  assert.equal(formatReplyPreview('   '), '原消息')
+
+  // Adjacent sibling replies in the same @batch do NOT show a detached reply header.
+  const sameBatch = [
+    { id: 'u1', author: '我', body: '@Codex @Claude 对比', status: '完成', time: 1 },
+    { id: 'a1', author: 'Codex', body: 'ok', status: '完成', time: 2, reply_to: 'u1' },
+    { id: 'a2', author: 'Claude', body: 'ok', status: '完成', time: 3, reply_to: 'u1' }
+  ]
+  assert.equal(findDetachedReplyTarget(sameBatch, 1), null)
+  assert.equal(findDetachedReplyTarget(sameBatch, 2), null)
+
+  // Promoted reply separated by later chat DOES resolve its triggering user message.
+  const promoted = [
+    { id: 'u1', author: '我', body: '@Codex 跑一下 v1.0 六题摸底', status: '完成', time: 10 },
+    { id: 'u2', author: '我', body: '@Antigravity 聊计划书', status: '完成', time: 20 },
+    { id: 'a2', author: 'Antigravity', body: '已改好', status: '完成', time: 21, reply_to: 'u2' },
+    { id: 'a1', author: 'Codex', body: '跑完了', status: '完成', time: 11, reply_to: 'u1' }
+  ]
+  assert.equal(findDetachedReplyTarget(promoted, 2), null)
+  assert.deepEqual(findDetachedReplyTarget(promoted, 3), {
+    id: 'u1',
+    preview: '跑一下 v1.0 六题摸底',
+    time: 10
+  })
+
+  // Detect promotion when an existing non-bottom message moves to the bottom.
+  assert.deepEqual(
+    detectPromotedBottomReply(['u1', 'a1', 'u2', 'a2'], promoted),
+    { id: 'a1', author: 'Codex', status: '完成' }
+  )
+  // Brand-new message appended at the bottom is NOT a promotion.
+  assert.equal(
+    detectPromotedBottomReply(['u1', 'u2', 'a2'], promoted),
+    null
+  )
 })
 
 test('Markdown paths preserve drive, file URL, UNC share and POSIX root without double decoding', () => {

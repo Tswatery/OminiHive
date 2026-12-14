@@ -5,7 +5,7 @@ import path from 'node:path'
 import { createInterface } from 'node:readline'
 
 import {names,dirs,binary,initClients} from './clients.mjs'
-import {joinPathEnv,spawnChildOptions,spawnResolved,execFileResolved,killProcessTree} from './platform.mjs'
+import {joinPathEnv,spawnResolved,execFileResolved,killProcessTree} from './platform.mjs'
 import {desktopApp,runDesktopTurn} from './antigravity-desktop.mjs'
 import {ensureCodexProject,syncCodexProjectStandalone,setCodexThreadNameStandalone} from './codex-projects.mjs'
 import {antigravityEnv} from './antigravity-env.mjs'
@@ -26,12 +26,6 @@ import {
   readFileIfExists
 } from './harness-models.mjs'
 
-// Every agent CLI runs in its own process group (detached). Track them so app quit can
-// terminate the whole group synchronously instead of leaving orphaned CLIs behind.
-const liveChildren=new Set()
-export function killAllAgentProcesses(signal='SIGTERM'){
-  for(const child of liveChildren){killProcessTree(child,signal)}
-}
 export {availability} from './clients.mjs'
 const ordered=EFFORT_LEVELS
 const pendingInteractions=new Map()
@@ -708,9 +702,9 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
   }
   if(effort && !codex) applyReasoningEffort({agent,effort,args,env,emit})
   const runStartedAt=Date.now()
-  const child=spawnResolved(exe,args,spawnChildOptions({cwd,env:await antigravityEnv(env),stdio:'pipe'}))
-  liveChildren.add(child)
-  child.once('close',()=>liveChildren.delete(child))
+  const childEnv = await antigravityEnv(env)
+  signal.throwIfAborted()
+  const child = spawnResolved(exe, args, { cwd, env: childEnv, stdio: 'pipe', role: 'agent' })
   const lines=createInterface({input:child.stdout})
   const pending=new Map()
   const runInteractionIds=new Set()
@@ -733,6 +727,7 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
   child.on('error',fail)
   child.stdin.on('error',e=>{if(e.code!=='EPIPE')fail(e)})
   child.on('close',code=>{
+    if (simpleCli) return
     // A clean exit after a successful turn (e.g. while we were waiting on background tasks) is a normal end.
     if(claudeResultOk && code===0){settleClaudeBgWait('后台任务已结束');finish();return}
     fail(Error('CLI 已退出（'+code+'）'+(stderr? ' '+stderr.slice(-500):'')))
@@ -1356,7 +1351,6 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
   try {
     if(simpleCli){
       const exitPromise=new Promise((resolve,reject)=>{
-        child.removeAllListeners('close')
         child.on('close',code=>{
           if(code===0&&!failure)resolve()
           else if(failure)reject(failure)
@@ -1522,8 +1516,6 @@ export async function execute({agent,cwd,projectName='',prompt,historyPrompt,res
       }
     }else{
       lines.close();stop()
-      const kill=setTimeout(()=>{killProcessTree(child,'SIGKILL')},1200)
-      kill.unref();child.once('close',()=>clearTimeout(kill))
     }
   }
 }

@@ -8,7 +8,7 @@ import { agentLabel } from './agentMeta'
 import { ScrollArea } from './OverlayScrollbar'
 import { Tip } from './Tip'
 import { cleanError } from './errors'
-import { QUOTA_PROVIDER_LABELS, QUOTA_PROVIDERS, type ProviderQuota, type QuotaProvider } from './usageFormat'
+import { QUOTA_PROVIDER_LABELS, QUOTA_PROVIDERS, type ClaudeQuotaConfigStatus, type ProviderQuota, type QuotaProvider } from './usageFormat'
 
 export type ModelOption = Option & { efforts: string[]; defaultEffort?: string; isDefault?: boolean }
 export type ClientInfo = {
@@ -449,6 +449,16 @@ export function Settings({
   const [volcQuota, setVolcQuota] = useState<ProviderQuota | null>(null)
   const [volcBusy, setVolcBusy] = useState(false)
   const [volcMsg, setVolcMsg] = useState<{ text: string; error?: boolean } | null>(null)
+  const [claudeCfg, setClaudeCfg] = useState<ClaudeQuotaConfigStatus | null>(null)
+  const [claudeQuota, setClaudeQuota] = useState<ProviderQuota | null>(null)
+  const [claudeEditOpen, setClaudeEditOpen] = useState(false)
+  const [claudeUrl, setClaudeUrl] = useState('')
+  const [claudeUser, setClaudeUser] = useState('')
+  const [claudePass, setClaudePass] = useState('')
+  const canReusePassword = claudeCfg?.hasPassword && claudeCfg.baseUrl === claudeUrl.trim().replace(/\/+$/, '')
+    && claudeCfg.username === claudeUser.trim()
+  const [claudeBusy, setClaudeBusy] = useState(false)
+  const [claudeMsg, setClaudeMsg] = useState<{ text: string; error?: boolean } | null>(null)
 
   useEffect(() => window.hive.onUpgrade(next => {
     setRows(curr => curr.map(row => row.agent === next.agent ? next : row))
@@ -497,6 +507,70 @@ export function Settings({
     try { setVolcQuota(await window.hive.agentQuota(force, 'Volcengine')) } catch {}
   }
 
+  async function loadClaudeQuotaConfig() {
+    try {
+      const st = await window.hive.getClaudeQuotaConfig()
+      setClaudeCfg(st)
+      setClaudeUrl(st.baseUrl || '')
+      setClaudeUser(st.username || '')
+      setClaudePass('')
+      if (st.configured && !hiddenQuotaProviders?.Claude) {
+        const q = await window.hive.agentQuota(false, 'Claude').catch(() => null)
+        if (q) setClaudeQuota(q)
+      } else {
+        setClaudeQuota(null)
+      }
+    } catch {}
+  }
+
+  async function saveClaudeQuota() {
+    setClaudeBusy(true)
+    setClaudeMsg(null)
+    try {
+      const { config, quota } = await window.hive.setClaudeQuotaConfig({
+        baseUrl: claudeUrl.trim(),
+        username: claudeUser.trim(),
+        password: claudePass
+      })
+      setClaudeCfg(config)
+      setClaudeQuota(quota)
+      setClaudePass('')
+      if (quota.state === 'ready') {
+        if (hiddenQuotaProviders?.Claude) onToggleQuotaProvider?.('Claude', true)
+        window.dispatchEvent(new Event('ominihive:quota-refresh'))
+        setClaudeEditOpen(false)
+        setClaudeMsg({ text: `已连接${quota.account ? ' · ' + quota.account : ''}，底部状态栏已同步。` })
+      } else {
+        window.dispatchEvent(new Event('ominihive:quota-refresh'))
+        setClaudeMsg({ text: quota.message || '配置已保存，但未能读取到额度。', error: true })
+      }
+    } catch (e) {
+      setClaudeMsg({ text: cleanError(e), error: true })
+    } finally {
+      setClaudeBusy(false)
+    }
+  }
+
+  async function disconnectClaudeQuota() {
+    setClaudeBusy(true)
+    setClaudeMsg(null)
+    try {
+      const { config, quota } = await window.hive.clearClaudeQuotaConfig()
+      setClaudeCfg(config)
+      setClaudeQuota(quota)
+      setClaudeUrl('')
+      setClaudeUser('')
+      setClaudePass('')
+      setClaudeEditOpen(false)
+      window.dispatchEvent(new Event('ominihive:quota-refresh'))
+      setClaudeMsg({ text: '已断开 Claude 驾驶舱额度连接。' })
+    } catch (e) {
+      setClaudeMsg({ text: cleanError(e), error: true })
+    } finally {
+      setClaudeBusy(false)
+    }
+  }
+
   async function loginVolc() {
     setVolcBusy(true)
     setVolcMsg(null)
@@ -534,6 +608,23 @@ export function Settings({
               ? '未连接'
               : '暂不可用'
 
+  const claudeHidden = Boolean(hiddenQuotaProviders?.Claude)
+  const claudeStatusLabel = claudeBusy
+    ? '连接测试中…'
+    : claudeHidden
+      ? '已隐藏'
+      : !claudeCfg
+        ? '检测中…'
+        : !claudeCfg.configured
+          ? '未配置'
+          : claudeQuota?.state === 'ready'
+            ? '已连接'
+            : claudeQuota?.state === 'login'
+              ? '认证失败'
+              : claudeQuota?.state === 'error'
+                ? '连接异常'
+                : '已配置'
+
   const quotaCandidates = quotaEnabled ? QUOTA_PROVIDERS.filter(p => quotaEnabled[p]) : []
   const shownQuotaCount = quotaCandidates.filter(p => !hiddenQuotaProviders?.[p]).length
 
@@ -543,7 +634,7 @@ export function Settings({
   }
 
   return (
-    <Dialog.Root onOpenChange={open => { if (open && !busy) { void refresh(false); if (!volcHidden) void loadVolc() } }}>
+    <Dialog.Root onOpenChange={open => { if (open && !busy) { void refresh(false); void loadClaudeQuotaConfig(); if (!volcHidden) void loadVolc() } }}>
       <Dialog.Trigger>
         <button type="button" className="settings-btn">
           <Settings2 size={15} />
@@ -793,6 +884,77 @@ export function Settings({
                 </p>
               </div>
             )}
+            <div className="proxy-config-card">
+              <div className="proxy-config-head">
+                <div className="proxy-config-title">
+                  <AgentGlyph name="Claude" size={15} />
+                  <strong>Claude 驾驶舱额度</strong>
+                  <span className="proxy-effective-badge">{claudeStatusLabel}</span>
+                </div>
+                <div className="claude-quota-head-actions">
+                  {claudeCfg?.configured && claudeCfg.source !== 'env' && (
+                    <Button size="1" variant="ghost" color="gray" disabled={claudeBusy} onClick={() => void disconnectClaudeQuota()}>
+                      断开
+                    </Button>
+                  )}
+                  <Button
+                    size="1"
+                    variant="soft"
+                    disabled={claudeBusy || claudeCfg?.source === 'env'}
+                    onClick={() => { setClaudeEditOpen(v => !v); setClaudeMsg(null) }}
+                  >
+                    {claudeEditOpen ? '收起' : claudeCfg?.configured ? '修改配置' : '配置'}
+                  </Button>
+                </div>
+              </div>
+              {claudeEditOpen && (
+                <div className="claude-quota-form">
+                  <div className="claude-quota-fields">
+                    <input
+                      type="url"
+                      className="proxy-url-input"
+                      placeholder="驾驶舱站点地址，例如 https://baga.example.com"
+                      value={claudeUrl}
+                      onChange={e => setClaudeUrl(e.target.value)}
+                    />
+                    <div className="claude-quota-creds">
+                      <input
+                        type="text"
+                        className="proxy-url-input"
+                        placeholder="用户名"
+                        autoComplete="username"
+                        value={claudeUser}
+                        onChange={e => setClaudeUser(e.target.value)}
+                      />
+                      <input
+                        type="password"
+                        className="proxy-url-input"
+                        placeholder={canReusePassword ? '密码（留空保持不变）' : '密码'}
+                        autoComplete="current-password"
+                        value={claudePass}
+                        onChange={e => setClaudePass(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter') void saveClaudeQuota() }}
+                      />
+                    </div>
+                  </div>
+                  <div className="claude-quota-actions">
+                    <Button size="1" variant="soft" loading={claudeBusy} onClick={() => void saveClaudeQuota()}>
+                      保存并测试连接
+                    </Button>
+                  </div>
+                </div>
+              )}
+              <p className="proxy-config-note">
+                {claudeCfg?.source === 'env'
+                  ? `当前由环境变量注入（${claudeCfg.baseUrl} · ${claudeCfg.username}）。`
+                  : claudeCfg?.configured
+                    ? `当前连接：${claudeCfg.baseUrl}（账号 ${claudeCfg.username}），凭据仅保存在本机应用目录。`
+                    : '可选配置兼容的 Claude 驾驶舱站点（如 Baga）来监控 5h / 7d 窗口额度；未配置时不显示。'}
+                {claudeMsg && (
+                  <span className={claudeMsg.error ? 'proxy-msg error' : 'proxy-msg ok'}> · {claudeMsg.text}</span>
+                )}
+              </p>
+            </div>
             <div className="proxy-config-card">
               <div className="proxy-config-head">
                 <div className="proxy-config-title">

@@ -81,6 +81,16 @@ function Meter({ bucket, mode, label, mini = false }: {
   )
 }
 
+function normalizeGroupMeta(g: ProviderQuota['groups'][number]): { label: string; online?: boolean } {
+  const raw = String(g.name || '').trim()
+  if (typeof g.online === 'boolean') {
+    return { label: raw.replace(/（(?:在线|离线)）$/, '').trim(), online: g.online }
+  }
+  if (raw.endsWith('（在线）')) return { label: raw.slice(0, -4).trim(), online: true }
+  if (raw.endsWith('（离线）')) return { label: raw.slice(0, -4).trim(), online: false }
+  return { label: raw }
+}
+
 function ProviderCard({ q, mode, loading, onLogin, onHide }: {
   q: ProviderQuota
   mode: Mode
@@ -91,16 +101,47 @@ function ProviderCard({ q, mode, loading, onLogin, onHide }: {
   const displayName = QUOTA_PROVIDER_LABELS[q.provider] || q.provider
   const modeLabel = mode === 'remaining' ? '剩余' : '已用'
   const now = Date.now()
-  const allRows = q.state === 'ready'
-    ? q.groups.flatMap(g =>
-        [...g.buckets]
-          .sort((a, b) => (a.minutes || 0) - (b.minutes || 0))
-          .map(raw => ({ group: g.name, b: effectiveBucket(raw, now) }))
-      )
+  const preparedGroups = q.state === 'ready'
+    ? q.groups
+        .map(g => {
+          const meta = normalizeGroupMeta(g)
+          const buckets = [...g.buckets]
+            .sort((a, b) => (a.minutes || 0) - (b.minutes || 0))
+            .map(raw => effectiveBucket(raw, now))
+          return { ...meta, buckets }
+        })
+        .filter(g => g.buckets.length > 0)
     : []
 
-  const hasCockpitMeta = Boolean(q.cockpit)
+  const useSectionGroups =
+    preparedGroups.length > 1 &&
+    preparedGroups.some(g => typeof g.online === 'boolean' || g.label.length > 12)
+
+  const allRows = preparedGroups.flatMap(g => g.buckets.map(b => ({ group: g.label, b })))
+
+  const hasCockpitMeta = Boolean(q.cockpit) || (Boolean(q.account) && typeof q.online === 'boolean')
+  const cockpitSummary = q.cockpit
+    ? `驾驶舱 ${q.cockpit}${q.account ? ` / ${q.account}` : ''}`
+    : (q.account || '')
   const badgeText = !hasCockpitMeta && q.plan ? planLabel(q.plan) : ''
+
+  const renderBucketRow = (groupLabel: string, b: QuotaBucket, compactName: boolean) => {
+    const pct = formatPct(b, mode, false)
+    const name = compactName ? (b.label || '默认') : (bucketName(groupLabel, b) || '默认')
+    const resetClock = b.resetsAt ? formatResetAt(b.resetsAt, false) : (b.resetPassed ? '已重置' : '—')
+    return (
+      <div
+        className="qp-win-row"
+        key={groupLabel + ':' + b.id}
+        title={windowTooltip(displayName, groupLabel, b)}
+      >
+        <span className="qp-win-name">{name}</span>
+        <Meter bucket={b} mode={mode} label={`${displayName} ${name} ${modeLabel} ${pct}%`} />
+        <b className={'qp-win-pct ' + tone(b)}>{pct}%</b>
+        <span className={'qp-win-reset' + (b.resetPassed && !b.resetsAt ? ' reset-done' : '')}>{resetClock}</span>
+      </div>
+    )
+  }
 
   return (
     <section className="qp-card" aria-label={displayName + ' 使用量'}>
@@ -108,8 +149,8 @@ function ProviderCard({ q, mode, loading, onLogin, onHide }: {
         <span className="qp-icon"><AgentIcon name={q.provider} size={14} /></span>
         <strong className="qp-provider-name">{displayName}</strong>
         {hasCockpitMeta ? (
-          <span className="qp-cockpit-meta" title={`驾驶舱 ${q.cockpit}${q.account ? ' / 账号 ' + q.account : ''}`}>
-            <span>驾驶舱 {q.cockpit}{q.account ? ` / 账号 ${q.account}` : ''}</span>
+          <span className="qp-cockpit-meta" title={cockpitSummary}>
+            <span>{cockpitSummary}</span>
             {typeof q.online === 'boolean' && (
               <span className={'qp-online-pill ' + (q.online ? 'on' : 'off')}>
                 <i aria-hidden="true" />
@@ -139,25 +180,32 @@ function ProviderCard({ q, mode, loading, onLogin, onHide }: {
 
       {q.state === 'ready' && allRows.length > 0 ? (
         <>
-        <div className="qp-rows">
-          {allRows.map(({ group, b }) => {
-            const pct = formatPct(b, mode, false)
-            const name = bucketName(group, b) || '默认'
-            const resetClock = b.resetsAt ? formatResetAt(b.resetsAt, false) : (b.resetPassed ? '已重置' : '—')
-            return (
-              <div
-                className="qp-win-row"
-                key={group + ':' + b.id}
-                title={windowTooltip(displayName, group, b)}
-              >
-                <span className="qp-win-name">{name}</span>
-                <Meter bucket={b} mode={mode} label={`${displayName} ${name} ${modeLabel} ${pct}%`} />
-                <b className={'qp-win-pct ' + tone(b)}>{pct}%</b>
-                <span className={'qp-win-reset' + (b.resetPassed && !b.resetsAt ? ' reset-done' : '')}>{resetClock}</span>
+        {useSectionGroups ? (
+          <div className="qp-group-list">
+            {preparedGroups.map((g, idx) => (
+              <div className="qp-group-block" key={g.label + ':' + idx}>
+                {g.label && (
+                  <div className="qp-group-head">
+                    <span className="qp-group-name" title={g.label}>{g.label}</span>
+                    {typeof g.online === 'boolean' && (
+                      <span className={'qp-online-pill ' + (g.online ? 'on' : 'off')}>
+                        <i aria-hidden="true" />
+                        {g.online ? '在线' : '离线'}
+                      </span>
+                    )}
+                  </div>
+                )}
+                <div className="qp-rows">
+                  {g.buckets.map(b => renderBucketRow(g.label, b, true))}
+                </div>
               </div>
-            )
-          })}
-        </div>
+            ))}
+          </div>
+        ) : (
+          <div className="qp-rows">
+            {allRows.map(({ group, b }) => renderBucketRow(group, b, false))}
+          </div>
+        )}
         {q.stale && (
           <div className="qp-stale-note" role="status">
             <span>{q.message || '上次刷新失败，正在显示旧读数。'}</span>

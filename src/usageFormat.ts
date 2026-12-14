@@ -36,6 +36,14 @@ export const QUOTA_PROVIDER_LABELS: Record<QuotaProvider, string> = {
 }
 export const QUOTA_HIDDEN_STORAGE_KEY = 'ominihive:quota-hidden'
 
+export type ClaudeQuotaConfigStatus = {
+  configured: boolean
+  baseUrl: string
+  username: string
+  hasPassword: boolean
+  source: 'env' | 'settings' | 'file' | 'none'
+}
+
 export type ProviderQuota = {
   provider: QuotaProvider
   state: 'ready' | 'login' | 'unavailable' | 'error'
@@ -44,7 +52,7 @@ export type ProviderQuota = {
   cockpit?: string
   account?: string
   online?: boolean
-  groups: { name: string; buckets: QuotaBucket[] }[]
+  groups: { name: string; online?: boolean; buckets: QuotaBucket[] }[]
   resetCredits?: number
   stale?: boolean
   updatedAt: number

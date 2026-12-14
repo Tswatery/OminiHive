@@ -149,17 +149,22 @@ function runCodexDistill({ exe, env, prompt, model = '', timeoutMs }) {
       if (lean) args.push('--ignore-user-config', '--ignore-rules', '-c', 'project_doc_max_bytes=0')
       args.push('-')
       let child
+      let settled = false
       const done = text => {
-        clearTimeout(timer)
+        if (settled) return
+        settled = true
         if (child) killProcessTree(child, 'SIGTERM')
         res(text)
       }
-      const timer = setTimeout(() => done(''), timeoutMs)
       try {
-        child = spawnResolved(exe, args, { cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'] })
+        child = spawnResolved(exe, args, {
+          cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'],
+          timeout: timeoutMs, onTimeout: () => done('')
+        })
       } catch {
         return done('')
       }
+      child.stdin.once('error', () => done(''))
       child.once('error', () => done(''))
       child.once('close', code => {
         let text = ''
@@ -187,18 +192,23 @@ function runStdoutCli({ exe, args, env, stdinText = '', timeoutMs }) {
   return new Promise(resolve => {
     let stdout = ''
     let child
+    let settled = false
     const done = text => {
-      clearTimeout(timer)
+      if (settled) return
+      settled = true
       if (child) killProcessTree(child, 'SIGTERM')
       resolve(text)
     }
-    const timer = setTimeout(() => done(stdout), timeoutMs)
     try {
-      child = spawnResolved(exe, args, { env, stdio: ['pipe', 'pipe', 'ignore'] })
+      child = spawnResolved(exe, args, {
+        env, stdio: ['pipe', 'pipe', 'ignore'],
+        timeout: timeoutMs, onTimeout: () => done(stdout)
+      })
     } catch {
       return done('')
     }
     child.stdout.on('data', chunk => { stdout += String(chunk) })
+    child.stdin.once('error', () => done(''))
     child.once('error', () => done(''))
     child.once('close', code => done(code === 0 ? stdout : ''))
     if (stdinText) child.stdin.end(stdinText)

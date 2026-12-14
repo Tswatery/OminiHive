@@ -1,8 +1,6 @@
-import { execFile, spawn } from 'node:child_process'
-import { promisify } from 'node:util'
+import { spawnManaged, stopProcess } from './process-manager.mjs'
 import { accessSync, constants, existsSync, readFileSync } from 'node:fs'
 
-const execFileAsync = promisify(execFile)
 import { homedir } from 'node:os'
 import path from 'node:path'
 
@@ -271,33 +269,44 @@ export function spawnResolved(exe, args = [], options = {}, platform = process.p
   const spec = resolveSpawnSpec(exe, args, options.env || process.env, platform)
   const opts = { ...options, env: spec.env, ...(platform === 'win32' ? { windowsHide: true } : {}) }
   if (spec.windowsVerbatimArguments) opts.windowsVerbatimArguments = true
-  return spawn(spec.cmd, spec.args, opts)
+  return spawnManaged(spec.cmd, spec.args, spawnChildOptions(opts, platform))
 }
+
+export { stopProcess as killProcessTree }
 
 export function execFileResolved(exe, args = [], options = {}, platform = process.platform) {
-  const spec = resolveSpawnSpec(exe, args, options.env || process.env, platform)
-  const opts = { ...options, env: spec.env, ...(platform === 'win32' ? { windowsHide: true } : {}) }
-  if (spec.windowsVerbatimArguments) opts.windowsVerbatimArguments = true
-  return execFileAsync(spec.cmd, spec.args, opts)
-}
-
-export function killProcessTree(child, signal = 'SIGTERM', platform = process.platform) {
-  if (!child?.pid) return
-  if (platform === 'win32') {
-    try {
-      const killer = spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore'
-      })
-      killer.unref?.()
-    } catch {
-      try { child.kill() } catch {}
+  return new Promise((resolve, reject) => {
+    const { maxBuffer = 1024 * 1024, ...opts } = options
+    const output = { stdout: '', stderr: '' }
+    let settled = false
+    function finish(error) {
+      if (settled) return
+      settled = true
+      if (error) reject(Object.assign(error, output))
+      else resolve(output)
     }
-    return
-  }
-  try {
-    process.kill(-child.pid, signal)
-  } catch {
-    try { child.kill(signal) } catch {}
-  }
+    const child = spawnResolved(exe, args, {
+      ...opts, stdio: ['ignore', 'pipe', 'pipe'],
+      onTimeout: () => finish(Object.assign(Error('timeout'), { timedOut: true, killed: true }))
+    }, platform)
+    for (const name of ['stdout', 'stderr']) {
+      let bytes = 0
+      child[name].setEncoding('utf8')
+      child[name].on('data', text => {
+        if (settled) return
+        bytes += Buffer.byteLength(text)
+        if (bytes > maxBuffer) {
+          stopProcess(child)
+          finish(Object.assign(Error(name + ' maxBuffer exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }))
+          return
+        }
+        output[name] += text
+      })
+    }
+    child.once('error', finish)
+    child.once('close', (code, signal) => {
+      if (code === 0) finish()
+      else finish(Object.assign(Error(output.stderr || 'CLI 已退出（' + (signal || code) + '）'), { code, signal }))
+    })
+  })
 }
